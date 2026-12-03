@@ -33,6 +33,7 @@ from .media import (
     plan_chunks,
     prepare_chunk_media,
     refine_chunk_boundaries_with_asr,
+    resolve_job_bgm_mode,
     stitch_chunks,
 )
 from .render import (
@@ -191,6 +192,7 @@ def _is_chunk_completed(
     bilingual: bool,
     both_subs: bool,
     expected_chunk: dict[str, Any] | None = None,
+    expected_bgm_mode: str | None = None,
 ) -> bool:
     """Check whether a chunk has valid rendered MP4(s), matching boundaries, and a clean sync_report."""
     sub_mp4 = chunk_dir / "output_dub_sub.mp4"
@@ -220,6 +222,8 @@ def _is_chunk_completed(
         if int(sm.get("overflow_cues", 1)) != 0 or int(sm.get("truncated_tail_cues", 1)) != 0:
             return False
         cfg = rep.get("config") or {}
+        if expected_bgm_mode is not None and cfg.get("bgm_mode") != expected_bgm_mode:
+            return False
         if not both_subs and bilingual and not bool(cfg.get("bilingual", False)):
             return False
         return True
@@ -343,12 +347,22 @@ def _dub_mix_and_render(
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
     llm_config: LLMConfig | None = None,
+    audio_consistency: str = "global",
+    effective_bgm_mode_override: str | None = None,
 ) -> dict[str, Any]:
     actual_dur_ms = int(src_info["duration_ms"])
     resolved_voice = resolve_voice(voice)
-    effective_bgm_mode = (
-        str((bgm_profile or {}).get("recommended_mode") or "none") if bgm_mode == "auto" else bgm_mode
-    )
+    effective_bgm_mode = bgm_mode
+    if bgm_mode == "auto":
+        effective_bgm_mode = (
+            effective_bgm_mode_override if audio_consistency == "global" else None
+        ) or resolve_job_bgm_mode(
+            job_dir,
+            bgm_mode=bgm_mode,
+            audio_consistency=audio_consistency,
+            bgm_profile=bgm_profile,
+            full_source_path=Path(meta["source"]) if meta.get("source_type") == "local" else None,
+        )
     enc_info = resolve_video_encoder(video_encoder)
     encoder_label = f"{enc_info['name']} ({enc_info['codec']})"
     if enc_info.get("fallback_reason"):
@@ -947,6 +961,8 @@ def _execute_chunk_stage(
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
+    audio_consistency: str = "global",
+    effective_bgm_mode_override: str | None = None,
 ) -> dict[str, Any]:
     """Steps 5-8 (glossary + living terms + 2-layer story memory -> sync dub -> mix -> render & review)."""
     cid = chunk["chunk_id"]
@@ -1079,6 +1095,8 @@ def _execute_chunk_stage(
         tts_concurrency=tts_concurrency,
         enable_term_notes=enable_term_notes,
         before_render_wait=before_render_wait,
+        audio_consistency=audio_consistency,
+        effective_bgm_mode_override=effective_bgm_mode_override,
     )
     asr_summary: dict[str, Any] = {
         "provider": asr_data.get("provider"),
@@ -1122,6 +1140,8 @@ def _run_single_chunk(
     video_encoder: str = "auto",
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
+    audio_consistency: str = "global",
+    effective_bgm_mode_override: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     _log(f"=== Running {chunk['chunk_id']} ({chunk['title']}) ===")
@@ -1137,6 +1157,16 @@ def _run_single_chunk(
         force_glossary=force_glossary,
         full_source_path=full_source_path,
     )
+    if effective_bgm_mode_override is None:
+        effective_bgm_mode_override = resolve_job_bgm_mode(
+            job_dir,
+            bgm_mode=bgm_mode,
+            audio_consistency=audio_consistency,
+            bgm_profile=prep["bgm_profile"],
+            full_source_path=full_source_path or (
+                Path(meta["source"]) if meta.get("source_type") == "local" else None
+            ),
+        )
     res = _execute_chunk_stage(
         job_dir,
         chunk,
@@ -1159,6 +1189,8 @@ def _run_single_chunk(
         video_encoder=video_encoder,
         tts_concurrency=tts_concurrency,
         enable_term_notes=enable_term_notes,
+        audio_consistency=audio_consistency,
+        effective_bgm_mode_override=effective_bgm_mode_override,
     )
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)
     return res
@@ -1182,6 +1214,7 @@ def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
         tts_provider=args.tts_provider,
         tts_rate=args.tts_rate,
         bgm_mode=args.bgm_mode,
+        audio_consistency=getattr(args, "audio_consistency", "global"),
         bilingual=args.bilingual,
         both_subs=args.both_subs,
         sub_box=args.sub_box,
@@ -1208,6 +1241,12 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
     start = args.from_chunk
     end = args.to_chunk if args.to_chunk is not None else len(chunks) - 1
     target_chunks = chunks[start : end + 1]
+    audio_consistency = getattr(args, "audio_consistency", "global")
+    effective_bgm_mode_override: str | None = None
+    if args.bgm_mode != "auto":
+        effective_bgm_mode_override = args.bgm_mode
+    elif audio_consistency == "global" and (job_dir / "bgm_decision.json").exists():
+        effective_bgm_mode_override = resolve_job_bgm_mode(job_dir)
 
     skip_flags: list[bool] = [
         (not args.force_rerun)
@@ -1216,6 +1255,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
             bilingual=args.bilingual,
             both_subs=args.both_subs,
             expected_chunk=ch,
+            expected_bgm_mode=effective_bgm_mode_override,
         )
         for ch in target_chunks
     ]
@@ -1236,6 +1276,31 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
             )
         else:
             full_source_path = _resolve_full_source_path(job_dir, None)
+
+    if audio_consistency == "global" and effective_bgm_mode_override is None:
+        mode = resolve_job_bgm_mode(
+            job_dir,
+            bgm_mode=args.bgm_mode,
+            audio_consistency=audio_consistency,
+            full_source_path=full_source_path or (
+                Path(meta["source"]) if meta.get("source_type") == "local" else None
+            ),
+        )
+        if (job_dir / "bgm_decision.json").exists():
+            effective_bgm_mode_override = mode
+            # Legacy completed chunks must match the new lock before auto-resume
+            # can skip them, otherwise an old mixed output would survive the fix.
+            skip_flags = [
+                sk and _is_chunk_completed(
+                    job_dir / "chunks" / ch["chunk_id"],
+                    bilingual=args.bilingual,
+                    both_subs=args.both_subs,
+                    expected_chunk=ch,
+                    expected_bgm_mode=mode,
+                )
+                for ch, sk in zip(target_chunks, skip_flags)
+            ]
+            any_pending = any(not sk for sk in skip_flags)
 
     t_chunks = time.perf_counter()
     results: list[dict[str, Any]] = []
@@ -1321,6 +1386,17 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                     full_source_path=full_source_path,
                 )
 
+            if effective_bgm_mode_override is None or audio_consistency == "per-chunk":
+                effective_bgm_mode_override = resolve_job_bgm_mode(
+                    job_dir,
+                    bgm_mode=args.bgm_mode,
+                    audio_consistency=audio_consistency,
+                    bgm_profile=prep["bgm_profile"],
+                    full_source_path=full_source_path or (
+                        Path(meta["source"]) if meta.get("source_type") == "local" else None
+                    ),
+                )
+
             # Right before chunk k starts network IO (Step 5 LLM + Step 6 Edge-TTS),
             # submit chunk k+1's local slice + CPU ASR prefetch to the single background thread.
             next_pos = next_pending_after[pos]
@@ -1365,6 +1441,8 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 tts_provider=args.tts_provider,
                 tts_rate=args.tts_rate,
                 bgm_mode=args.bgm_mode,
+                audio_consistency=audio_consistency,
+                effective_bgm_mode_override=effective_bgm_mode_override,
                 bilingual=args.bilingual,
                 both_subs=args.both_subs,
                 sub_box=args.sub_box,
@@ -1457,6 +1535,14 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         asr_model = f"{prov}:{msz}" if prov else msz
 
     _log(f"=== Re-rendering {chunk['chunk_id']} ({chunk['title']}) from cues_editable.json ===")
+    audio_consistency = getattr(args, "audio_consistency", "global")
+    effective_bgm_mode = resolve_job_bgm_mode(
+        job_dir,
+        bgm_mode=args.bgm_mode,
+        audio_consistency=audio_consistency,
+        bgm_profile=bgm_profile,
+        full_source_path=Path(meta["source"]) if meta.get("source_type") == "local" else None,
+    )
     res = _dub_mix_and_render(
         job_dir=job_dir,
         chunk_dir=chunk_dir,
@@ -1468,6 +1554,8 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         glossary_data=glossary_data,
         bgm_profile=bgm_profile,
         bgm_mode=args.bgm_mode,
+        audio_consistency=audio_consistency,
+        effective_bgm_mode_override=effective_bgm_mode,
         voice=args.voice,
         tts_provider=args.tts_provider,
         tts_rate=args.tts_rate,
@@ -1503,6 +1591,9 @@ def cmd_stitch(args: argparse.Namespace) -> dict[str, Any]:
         "stitched_chunks": report.get("stitched_chunks"),
         "missing_chunks": report.get("missing_chunks"),
         "media_info": report.get("media_info"),
+        "bgm_modes_seen": report.get("bgm_modes_seen"),
+        "bgm_mode_consistent": report.get("bgm_mode_consistent"),
+        "bgm_consistency_warning": report.get("bgm_consistency_warning"),
     }
 
 
@@ -1525,7 +1616,13 @@ def _add_dub_render_flags(p: argparse.ArgumentParser) -> None:
         "--bgm-mode",
         default="auto",
         choices=["auto", "none", "duck-original", "separate-cpu"],
-        help="BGM handling mode (default: auto via detect_bgm_profile)",
+        help="BGM handling mode (default: auto via job-wide detection)",
+    )
+    p.add_argument(
+        "--audio-consistency",
+        choices=["global", "per-chunk"],
+        default="global",
+        help="Auto BGM policy: lock one mode per job or detect per chunk (default: global)",
     )
     p.add_argument("--bilingual", action="store_true", help="Render strict 2-line ZH+EN bilingual hardsubs")
     p.add_argument(

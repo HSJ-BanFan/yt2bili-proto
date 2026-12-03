@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
 import subprocess
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,11 @@ from .utils import (
 )
 
 BOUNDARY_POLICY_VERSION = 1
+
+_BGM_WINDOW_MS = 50
+_BGM_FLOOR_DB = -44.0
+_BGM_MIN_WINDOWS = 5
+_BGM_STEADY_RATIO = 0.6
 
 _IGNORED_AUDIO_SUFFIXES = {".part", ".ytdl", ".tmp", ".json", ".txt"}
 _PREFERRED_AUDIO_SUFFIXES = (".m4a", ".webm", ".opus", ".mp3", ".aac", ".ogg", ".wav", ".mp4", ".mkv")
@@ -858,11 +865,47 @@ def extract_chunk_audio_from_full(full_audio: Path, chunk: dict[str, Any], wav_o
     return wav_out
 
 
+def _rms_dbfs(arr: np.ndarray) -> float:
+    if arr.size == 0:
+        return -96.0
+    rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+    return max(-96.0, 20.0 * math.log10(max(rms, 1e-10)))
+
+
+def _window_rms_db(samples: np.ndarray, sample_rate: int) -> np.ndarray:
+    window = max(1, round(sample_rate * _BGM_WINDOW_MS / 1000))
+    usable = samples.size // window * window
+    if not usable:
+        return np.array([], dtype=np.float64)
+    frames = samples[:usable].reshape(-1, window).astype(np.float64)
+    power = np.mean(frames ** 2, axis=1)
+    return np.maximum(-96.0, 10.0 * np.log10(np.maximum(power, 1e-20)))
+
+
+def _background_metrics(frame_db: np.ndarray) -> dict[str, Any]:
+    median = float(np.median(frame_db)) if frame_db.size else -96.0
+    p90 = float(np.percentile(frame_db, 90)) if frame_db.size else -96.0
+    steady_ratio = float(np.mean(frame_db > _BGM_FLOOR_DB)) if frame_db.size else 0.0
+    return {
+        "bg_median_db": round(median, 2),
+        "bg_p90_db": round(p90, 2),
+        "bg_steady_ratio": round(steady_ratio, 4),
+        "has_significant_bgm": bool(
+            frame_db.size >= _BGM_MIN_WINDOWS
+            and median > _BGM_FLOOR_DB
+            and steady_ratio >= _BGM_STEADY_RATIO
+        ),
+    }
+
+
 def detect_bgm_profile(wav_16k: Path, speech_spans_ms: list[tuple[int, int]]) -> dict[str, Any]:
-    """Estimate background music/ambience level by comparing speech vs non-speech RMS dBFS.
+    """Detect a sustained non-speech bed, rejecting isolated clicks and vocal bursts.
 
     Excludes a 150ms margin on both sides of every speech span so trailing breaths and room
-    reverb do not inflate the measured background floor.
+    reverb do not inflate the measured background floor. Only contiguous 50ms background
+    windows contribute to the median and duty cycle; gaps are never joined across speech.
+    Five windows (250ms) suffice for a steady bed, avoiding the old 1500ms duration cliff.
+    Aggregate RMS and the speech ratio remain diagnostics for older report consumers.
     """
     with wave.open(str(wav_16k), "rb") as wf:
         n_channels = wf.getnchannels()
@@ -883,6 +926,7 @@ def detect_bgm_profile(wav_16k: Path, speech_spans_ms: list[tuple[int, int]]) ->
             "has_significant_bgm": False,
             "recommended_mode": "none",
             "reason": "empty audio",
+            **_background_metrics(np.array([], dtype=np.float64)),
         }
 
     samples = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
@@ -909,38 +953,33 @@ def detect_bgm_profile(wav_16k: Path, speech_spans_ms: list[tuple[int, int]]) ->
     non_speech_samples = int(np.count_nonzero(bg_mask))
     non_speech_ms = int(round(non_speech_samples * 1000.0 / sample_rate))
 
-    def _rms_dbfs(arr: np.ndarray) -> float:
-        if arr.size == 0:
-            return -96.0
-        rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
-        if rms <= 1e-10:
-            return -96.0
-        return max(-96.0, float(20.0 * np.log10(rms)))
-
     speech_rms_db = round(_rms_dbfs(samples[speech_mask]), 2)
     bg_rms_db = round(_rms_dbfs(samples[bg_mask]), 2)
     bg_to_speech_db = round(bg_rms_db - speech_rms_db, 2)
 
-    has_significant_bgm = bool(
-        non_speech_ms >= 1500 and bg_rms_db > -38.0 and bg_to_speech_db > -22.0
-    )
+    edges = np.flatnonzero(np.diff(np.r_[False, bg_mask, False]))
+    windows = [_window_rms_db(samples[lo:hi], sample_rate) for lo, hi in edges.reshape(-1, 2)]
+    frame_db = np.concatenate(windows) if windows else np.array([], dtype=np.float64)
+    metrics = _background_metrics(frame_db)
+    if not frame_db.size and non_speech_samples:
+        # Preserve useful diagnostics for tiny/fragmented gaps without confirming a bed.
+        metrics["bg_median_db"] = bg_rms_db
+        metrics["bg_p90_db"] = bg_rms_db
+    has_significant_bgm = metrics["has_significant_bgm"]
     recommended_mode = "duck-original" if has_significant_bgm else "none"
 
     if has_significant_bgm:
         reason = (
-            f"significant BGM/ambience detected (bg={bg_rms_db:.1f} dBFS, "
-            f"speech={speech_rms_db:.1f} dBFS, ratio={bg_to_speech_db:.1f} dB "
+            f"sustained BGM/ambience detected (median={metrics['bg_median_db']:.1f} dBFS, "
+            f"steady={metrics['bg_steady_ratio']:.0%}, "
             f"across {non_speech_ms}ms non-speech)"
         )
-    elif non_speech_ms < 1500:
-        reason = f"insufficient non-speech audio ({non_speech_ms}ms < 1500ms) to confirm BGM"
-    elif bg_rms_db <= -38.0:
-        reason = f"quiet non-speech floor (bg={bg_rms_db:.1f} dBFS <= -38.0 dBFS)"
+    elif frame_db.size < _BGM_MIN_WINDOWS:
+        reason = f"insufficient contiguous non-speech windows ({frame_db.size} < {_BGM_MIN_WINDOWS})"
+    elif metrics["bg_median_db"] <= _BGM_FLOOR_DB:
+        reason = f"quiet non-speech median floor ({metrics['bg_median_db']:.1f} dBFS); transient peaks ignored"
     else:
-        reason = (
-            f"low background-to-speech ratio ({bg_to_speech_db:.1f} dB <= -22.0 dB; "
-            f"bg={bg_rms_db:.1f} dBFS, speech={speech_rms_db:.1f} dBFS)"
-        )
+        reason = f"intermittent non-speech peaks (steady bed fraction={metrics['bg_steady_ratio']:.0%})"
 
     return {
         "speech_rms_db": float(speech_rms_db),
@@ -950,7 +989,182 @@ def detect_bgm_profile(wav_16k: Path, speech_spans_ms: list[tuple[int, int]]) ->
         "has_significant_bgm": has_significant_bgm,
         "recommended_mode": recommended_mode,
         "reason": reason,
+        **metrics,
     }
+
+
+def probe_bgm_floor(full_source_path: Path) -> dict[str, Any]:
+    """Probe at most twelve evenly spaced 8s excerpts without ASR or ML dependencies.
+
+    A bimodal level distribution separates a quieter bed from foreground speech using
+    its lower mode. For continuous music/ambience with little level separation, use all
+    frames. WAV excerpts are read by seeking; video excerpts use bounded FFmpeg decode.
+    """
+    segments: list[np.ndarray] = []
+    if full_source_path.suffix.lower() == ".wav":
+        with wave.open(str(full_source_path), "rb") as wf:
+            if wf.getsampwidth() != 2:
+                raise ValueError("Expected 16-bit PCM WAV for BGM floor probe")
+            sr, channels, total = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+            length = min(total, sr * 8)
+            count = min(12, max(1, math.ceil(total / max(1, length))))
+            for start in np.linspace(0, max(0, total - length), count, dtype=int):
+                wf.setpos(int(start))
+                samples = np.frombuffer(wf.readframes(length), dtype=np.int16).astype(np.float32) / 32768
+                if channels > 1:
+                    samples = samples.reshape(-1, channels).mean(axis=1)
+                segments.append(_window_rms_db(samples, sr))
+    else:
+        duration_ms = int(ffprobe_media(full_source_path)["duration_ms"])
+        length_ms = min(duration_ms, 8000)
+        count = min(12, max(1, math.ceil(duration_ms / max(1, length_ms))))
+        for start_ms in np.linspace(0, max(0, duration_ms - length_ms), count):
+            proc = subprocess.run(
+                [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{start_ms / 1000:.3f}",
+                    "-i", str(full_source_path), "-t", f"{length_ms / 1000:.3f}",
+                    "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1",
+                ],
+                capture_output=True, check=True, timeout=120,
+            )
+            samples = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768
+            segments.append(_window_rms_db(samples, 16000))
+    all_frames = np.concatenate(segments) if segments else np.array([], dtype=np.float64)
+    low_frames = all_frames
+    if all_frames.size:
+        p10, p80 = np.percentile(all_frames, [10, 80])
+        if p80 - p10 >= 8:
+            # Dense narration can occupy >80% of frames; the lower decile reaches
+            # room-floor gaps that the lower quintile would mistake for soft speech.
+            low_frames = all_frames[all_frames <= p10 + 4]
+    metrics = _background_metrics(low_frames)
+    return {
+        **metrics,
+        "recommended_mode": "duck-original" if metrics["has_significant_bgm"] else "none",
+        "non_speech_ms": int(low_frames.size * _BGM_WINDOW_MS),
+        "sampled_ms": int(all_frames.size * _BGM_WINDOW_MS),
+        "reason": "bounded full-source lower-mode floor probe",
+    }
+
+
+def resolve_job_bgm_mode(
+    job_dir: Path,
+    *,
+    bgm_mode: str = "auto",
+    audio_consistency: str = "global",
+    bgm_profile: dict[str, Any] | None = None,
+    full_source_path: Path | None = None,
+) -> str:
+    """Resolve and atomically persist one immutable auto mode for every chunk in a job.
+
+    Explicit modes and per-chunk auto bypass the lock. A non-speech-weighted 60% quorum
+    over cached profiles requires continuity metrics when present; legacy profiles retain
+    their recommendations. The full-source probe contributes video-wide evidence before
+    chunk zero is rendered. With no evidence, leave the decision unlocked until preparation.
+    """
+    if bgm_mode != "auto":
+        return bgm_mode
+    if audio_consistency == "per-chunk":
+        return str((bgm_profile or {}).get("recommended_mode") or "none")
+    if audio_consistency != "global":
+        raise ValueError(f"Unknown audio consistency policy: {audio_consistency}")
+
+    decision_path = job_dir / "bgm_decision.json"
+    if decision_path.exists():
+        return _read_locked_bgm_mode(decision_path)
+
+    profile_paths = sorted((job_dir / "chunks").glob("*/bgm_profile.json"))
+    profiles = [read_json(path) for path in profile_paths]
+    if bgm_profile is not None and bgm_profile not in profiles:
+        profiles.append(bgm_profile)
+    positive_ms = 0
+    total_ms = 0
+    for profile in profiles:
+        weight = max(0, int(profile.get("non_speech_ms") or 0))
+        continuous = profile.get("recommended_mode") == "duck-original"
+        if "bg_median_db" in profile and "bg_steady_ratio" in profile:
+            continuous = continuous and (
+                float(profile["bg_median_db"]) > _BGM_FLOOR_DB
+                and float(profile["bg_steady_ratio"]) >= _BGM_STEADY_RATIO
+            )
+        total_ms += weight
+        positive_ms += weight if continuous else 0
+    quorum = positive_ms / total_ms if total_ms else 0.0
+    mode = "duck-original" if quorum >= 0.6 else "none"
+
+    if full_source_path is None:
+        for name in ("full_source.mp4", "full_source.wav", "full_audio.wav"):
+            candidate = job_dir / name
+            if candidate.exists():
+                full_source_path = candidate
+                break
+        if full_source_path is None:
+            full_source_path = _find_existing_full_audio(job_dir, min_bytes=10_000)
+    probe = None
+    probe_error = None
+    if full_source_path is not None and full_source_path.exists():
+        try:
+            probe = probe_bgm_floor(full_source_path)
+        except (OSError, EOFError, ValueError, KeyError, wave.Error, subprocess.SubprocessError) as exc:
+            probe_error = str(exc)
+            logging.getLogger(__name__).warning("BGM full-source probe failed: %s", exc)
+        if probe and probe["sampled_ms"] >= _BGM_MIN_WINDOWS * _BGM_WINDOW_MS:
+            # The probe spans the video; a single prepared chunk cannot outvote it.
+            # A prepared majority can still preserve beds that the sparse probe missed.
+            mode = "duck-original" if (
+                probe["has_significant_bgm"] or (len(profiles) > 1 and quorum >= 0.6)
+            ) else "none"
+    if not profiles and (probe is None or probe["sampled_ms"] < _BGM_MIN_WINDOWS * _BGM_WINDOW_MS):
+        return mode
+    return _persist_bgm_decision(
+        decision_path,
+        {
+            "version": 1,
+            "audio_consistency": "global",
+            "locked": True,
+            "effective_bgm_mode": mode,
+            "profile_count": len(profiles),
+            "non_speech_ms": total_ms,
+            "bgm_quorum": round(quorum, 4),
+            "full_source_probe": probe,
+            "probe_error": probe_error,
+            "reason": "video-wide floor probe and non-speech-weighted continuity quorum",
+        },
+    )
+
+
+def _read_locked_bgm_mode(decision_path: Path) -> str:
+    decision = read_json(decision_path)
+    mode = decision.get("effective_bgm_mode")
+    if mode not in ("none", "duck-original") or decision.get("locked") is not True:
+        raise ValueError(f"Invalid locked BGM decision: {decision_path}")
+    return str(mode)
+
+
+def _persist_bgm_decision(decision_path: Path, decision: dict[str, Any]) -> str:
+    """Serialize first writers so concurrent run-chunk processes share the winning lock."""
+    ensure_dir(decision_path.parent)
+    lock_path = decision_path.with_suffix(".lock")
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            if decision_path.exists():
+                return _read_locked_bgm_mode(decision_path)
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"BGM decision writer busy or interrupted: {lock_path}")
+            time.sleep(0.02)
+        else:
+            os.close(fd)
+            break
+    try:
+        if decision_path.exists():
+            return _read_locked_bgm_mode(decision_path)
+        write_json(decision_path, decision)
+        return str(decision["effective_bgm_mode"])
+    finally:
+        lock_path.unlink(missing_ok=True)
 
 
 def _concat_pcm_wavs_48k(wav_paths: list[Path], out_wav: Path) -> Path:
@@ -1043,6 +1257,22 @@ def stitch_chunks(
     if not ready:
         raise RuntimeError(f"No completed chunks found ({target_filename})")
 
+    bgm_modes_seen = set()
+    for output in ready:
+        report_path = output.parent / "sync_report.json"
+        if report_path.exists():
+            mode = read_json(report_path).get("config", {}).get("bgm_mode")
+            if mode:
+                bgm_modes_seen.add(str(mode))
+    bgm_mode_consistent = len(bgm_modes_seen) <= 1
+    bgm_consistency_warning = None
+    if not bgm_mode_consistent:
+        bgm_consistency_warning = (
+            f"Mixed BGM modes across stitched chunks: {', '.join(sorted(bgm_modes_seen))}; "
+            "audio may switch at chunk boundaries. Re-render with --audio-consistency global."
+        )
+        logging.getLogger(__name__).warning(bgm_consistency_warning)
+
     concat_list = job_dir / concat_filename
     lines = []
     for p in ready:
@@ -1126,6 +1356,9 @@ def stitch_chunks(
             "stitched_chunks": [p.parent.name for p in ready],
             "missing_chunks": missing,
             "media_info": media_info,
+            "bgm_modes_seen": sorted(bgm_modes_seen),
+            "bgm_mode_consistent": bgm_mode_consistent,
+            "bgm_consistency_warning": bgm_consistency_warning,
         },
     )
     return out_path
