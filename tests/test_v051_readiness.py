@@ -597,6 +597,9 @@ class TestTieredStrictnessAndTier1Repair(unittest.TestCase):
 
             self.assertEqual(report["glossary_scope"], "global_pass0")
             self.assertTrue(report["glossary_frozen"])
+            self.assertTrue(bool(report.get("glossary_fingerprint")))
+            self.assertEqual(report["term_hard_violations"], [])
+            self.assertEqual(report["sync_metrics"]["term_hard_violations"], 0)
             self.assertEqual(len(report["tier1_term_repairs"]), 1)
             self.assertEqual(len(report["term_soft_warnings"]), 1)
             self.assertEqual(report["term_soft_warnings"][0]["source"], "prototype")
@@ -608,6 +611,80 @@ class TestTieredStrictnessAndTier1Repair(unittest.TestCase):
             self.assertIn("global_pass0", html_txt)
             self.assertIn("Tier-1 术语自动修复记录", html_txt)
             self.assertIn("软性术语提示", html_txt)
+
+    def test_sync_report_and_review_html_surface_hard_term_violations(self) -> None:
+        gd = translator.ensure_glossary_schema(
+            {
+                "scope": "global_pass0",
+                "frozen": True,
+                "style": "自然流畅",
+                "glossary": {"diagram": "diagram"},
+                "term_entries": {
+                    "diagram": {
+                        "source": "diagram",
+                        "target": "diagram",
+                        "policy": "keep_with_note",
+                        "strictness": "hard",
+                        "note": "架构图",
+                    },
+                },
+            }
+        )
+        synced_cues = [
+            {
+                "id": 1,
+                "sentence_id": 1,
+                "start_ms": 0,
+                "end_ms": 2000,
+                "actual_start_ms": 0,
+                "actual_end_ms": 1900,
+                "base_window_ms": 2000,
+                "allowed_window_ms": 2000,
+                "final_tts_ms": 1900,
+                "applied_tempo": 1.0,
+                "en_clean": "Look at this diagram carefully.",
+                "zh_draft": "仔细看这张架构图。",
+                "zh_initial": "仔细看这张图表。",
+                "final_zh": "仔细看这张图表。",
+                "sync_status": "natural",
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            src_mp4 = cdir / "source.mp4"
+            clean_mp4 = cdir / "output_dub_clean.mp4"
+            sub_mp4 = cdir / "output_dub_sub.mp4"
+            for p in (src_mp4, clean_mp4, sub_mp4):
+                p.write_bytes(b"mp4")
+            fake_info = {
+                "duration_ms": 2000,
+                "video_duration_ms": 2000,
+                "audio_duration_ms": 2000,
+                "width": 1920,
+                "height": 1080,
+                "fps": 60.0,
+            }
+            with mock.patch("yt2bili_proto.render.ffprobe_media", return_value=fake_info):
+                report, review_path = render.verify_and_build_review_html(
+                    meta={"title": "Video"},
+                    chunk={"chunk_index": 9, "chunk_id": "chunk_009", "title": "C9", "source_start_ms": 0, "source_end_ms": 2000},
+                    glossary_data=gd,
+                    synced_cues=synced_cues,
+                    source_video=src_mp4,
+                    clean_mp4=clean_mp4,
+                    sub_mp4=sub_mp4,
+                    chunk_dir=cdir,
+                    bgm_mode="none",
+                    voice="zh-CN-YunxiNeural",
+                    asr_model="parakeet",
+                )
+
+            self.assertEqual(len(report["term_hard_violations"]), 1)
+            self.assertEqual(report["sync_metrics"]["term_hard_violations"], 1)
+            self.assertIn("diagram", report["term_hard_violations"][0]["reason"])
+            html_txt = review_path.read_text(encoding="utf-8")
+            self.assertIn("硬性术语违规", html_txt)
+            self.assertIn(report["glossary_fingerprint"], html_txt)
 
 
 class TestRunAllPass0Orchestration(unittest.TestCase):
@@ -728,6 +805,300 @@ class TestRunAllPass0Orchestration(unittest.TestCase):
                 out2 = cli.cmd_run_all(ns)
             self.assertEqual(p0_mock.call_count, 0)
             self.assertNotIn("glossary_pass0", out2)
+
+
+class TestVisualCutSubframePrecision(unittest.TestCase):
+    def test_detect_window_visual_cuts_refines_coarse_10fps_cut_to_native_frame0(self) -> None:
+        import numpy as np
+
+        w, h = 160, 90
+        coarse_frames = np.concatenate(
+            [
+                np.full((5, h, w), 12, dtype=np.uint8),
+                np.full((5, h, w), 210, dtype=np.uint8),
+            ],
+            axis=0,
+        ).tobytes()
+        # Simulate 60fps native micro-window around coarse_ms=1685076:
+        # frames 0..3 old scene (Excalidraw), frame 4..5 new scene (GLOSSARY.md) at pts_time=1685.1167s
+        fine_frames = np.concatenate(
+            [
+                np.full((4, h, w), 12, dtype=np.uint8),
+                np.full((2, h, w), 210, dtype=np.uint8),
+            ],
+            axis=0,
+        ).tobytes()
+        pts_lines = "\n".join(
+            f"[Parsed_showinfo_0 @ 000] n:  {idx} pts:{100 + idx} pts_time:{t:.4f}"
+            for idx, t in enumerate([1685.0500, 1685.0667, 1685.0833, 1685.1000, 1685.1167, 1685.1333])
+        ).encode("utf-8")
+
+        def _fake_subproc_run(cmd, **kwargs):
+            vf_idx = cmd.index("-vf") + 1
+            vf = cmd[vf_idx]
+            if "fps=" in vf:
+                return mock.MagicMock(returncode=0, stdout=coarse_frames, stderr=b"")
+            self.assertIn("-copyts", cmd)
+            self.assertIn("showinfo", vf)
+            return mock.MagicMock(returncode=0, stdout=fine_frames, stderr=pts_lines)
+
+        with tempfile.TemporaryDirectory() as td:
+            vpath = Path(td) / "full_source.mp4"
+            vpath.write_bytes(b"mp4")
+            with mock.patch("yt2bili_proto.media.subprocess.run", side_effect=_fake_subproc_run):
+                cuts = media._detect_window_visual_cuts_ms(
+                    vpath,
+                    window_start_ms=1_684_576,
+                    window_dur_ms=1000,
+                    fps=10.0,
+                )
+
+        # Coarse cut would have been 1684576 + 5*100 = 1685076; native ceil(1685.1167*1000) = 1685117
+        self.assertEqual(cuts, [1_685_117])
+
+
+class TestPass0BatchFailureProtection(unittest.TestCase):
+    def test_pass0_raises_and_preserves_existing_glossary_on_batch_failure(self) -> None:
+        chunks_cues = [
+            (
+                {"chunk_index": 0, "chunk_id": "chunk_000", "title": "Intro"},
+                [{"id": 1, "text_en": "AlphaTool uses BetaSpec and GammaEngine in production."}],
+            ),
+            (
+                {"chunk_index": 1, "chunk_id": "chunk_001", "title": "Core"},
+                [{"id": 2, "text_en": "AlphaTool compiles BetaSpec, GammaEngine, and DeltaGraph."}],
+            ),
+        ]
+        initial_gd = translator.ensure_glossary_schema(
+            {
+                "scope": "chunk_local",
+                "frozen": False,
+                "style": "Keep initial",
+                "glossary": {"InitialTerm": "初始术语"},
+            }
+        )
+        cfg = translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="m1")
+
+        for bad_response in ("not valid json at all", json.dumps({"decisions": "wrong_type"}), ConnectionError("timeout")):
+            with tempfile.TemporaryDirectory() as td:
+                gpath = Path(td) / "glossary.json"
+                gpath.write_text(json.dumps(initial_gd, ensure_ascii=False, indent=2), encoding="utf-8")
+                initial_raw = gpath.read_text(encoding="utf-8")
+
+                call_n = 0
+
+                def _fake_llm(*args, **kwargs):
+                    nonlocal call_n
+                    call_n += 1
+                    if call_n == 1:
+                        return json.dumps(
+                            {
+                                "domain": "Software",
+                                "style": "自然口语",
+                                "decisions": [
+                                    {"source": "AlphaTool", "action": "keep", "strictness": "hard", "target": "AlphaTool"}
+                                ],
+                            }
+                        )
+                    if isinstance(bad_response, Exception):
+                        raise bad_response
+                    return bad_response
+
+                with (
+                    mock.patch("yt2bili_proto.translator._call_llm_api", side_effect=_fake_llm),
+                    self.assertRaises(RuntimeError) as ctx,
+                ):
+                    translator.build_global_pass0_glossary(
+                        chunks_cues,
+                        meta={"title": "Demo", "uploader": "Matt", "chapters": [], "description": ""},
+                        glossary_path=gpath,
+                        force=True,
+                        llm_config=cfg,
+                        batch_size=2,
+                        max_candidates=4,
+                        from_chunk=0,
+                        to_chunk=1,
+                    )
+
+                self.assertIn("batch 2/2", str(ctx.exception))
+                self.assertEqual(gpath.read_text(encoding="utf-8"), initial_raw)
+                saved = json.loads(gpath.read_text(encoding="utf-8"))
+                self.assertFalse(saved.get("frozen", False))
+
+
+class TestSkipFlagsAndGlossaryFingerprint(unittest.TestCase):
+    def test_is_chunk_completed_requires_matching_glossary_fingerprint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td) / "chunk_009"
+            cdir.mkdir(parents=True)
+            (cdir / "output_dub_sub.mp4").write_bytes(b"\x00" * 60_000)
+            chunk = {"chunk_index": 9, "chunk_id": "chunk_009", "source_start_ms": 1000, "source_end_ms": 9000}
+            report_base = {
+                "chunk": chunk,
+                "config": {"bilingual": True},
+                "glossary_fingerprint": "fp_old",
+                "sync_metrics": {"overflow_cues": 0, "truncated_tail_cues": 0},
+            }
+            (cdir / "sync_report.json").write_text(json.dumps(report_base), encoding="utf-8")
+
+            self.assertTrue(
+                cli._is_chunk_completed(
+                    cdir,
+                    bilingual=True,
+                    both_subs=False,
+                    expected_chunk=chunk,
+                    expected_glossary_fingerprint="fp_old",
+                )
+            )
+            self.assertFalse(
+                cli._is_chunk_completed(
+                    cdir,
+                    bilingual=True,
+                    both_subs=False,
+                    expected_chunk=chunk,
+                    expected_glossary_fingerprint="fp_new",
+                )
+            )
+            # Legacy report without glossary_fingerprint must be treated as stale when Pass-0 fingerprint exists
+            report_legacy = {k: v for k, v in report_base.items() if k != "glossary_fingerprint"}
+            (cdir / "sync_report.json").write_text(json.dumps(report_legacy), encoding="utf-8")
+            self.assertFalse(
+                cli._is_chunk_completed(
+                    cdir,
+                    bilingual=True,
+                    both_subs=False,
+                    expected_chunk=chunk,
+                    expected_glossary_fingerprint="fp_old",
+                )
+            )
+
+    def test_cmd_run_all_refreshes_skip_flags_after_pass0_and_cleans_stale_annotated_terms(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            jobs_dir = Path(td)
+            job_dir = jobs_dir / "demo_job"
+            job_dir.mkdir(parents=True)
+            (job_dir / "meta.json").write_text(
+                json.dumps({"video_id": "v1", "title": "Demo", "chapters": [], "source_type": "local", "source": "x.mp4"}),
+                encoding="utf-8",
+            )
+            chunks = [
+                {"chunk_index": 0, "chunk_id": "chunk_000", "title": "C0", "source_start_ms": 0, "source_end_ms": 20000},
+                {"chunk_index": 1, "chunk_id": "chunk_001", "title": "C1", "source_start_ms": 20000, "source_end_ms": 40000},
+                {"chunk_index": 2, "chunk_id": "chunk_002", "title": "C2", "source_start_ms": 40000, "source_end_ms": 60000},
+            ]
+            (job_dir / "chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
+
+            old_gd = translator.ensure_glossary_schema(
+                {
+                    "scope": "global_pass0",
+                    "frozen": True,
+                    "frozen_range": {"from_chunk": 2, "to_chunk": 2, "chunk_ids": ["chunk_002"]},
+                    "glossary": {"OldTerm": "旧术语"},
+                }
+            )
+            old_fp = translator.compute_glossary_fingerprint(old_gd)
+            (job_dir / "glossary.json").write_text(json.dumps(old_gd), encoding="utf-8")
+
+            # chunk_002 already looks complete under old_fp, while chunk_001 is incomplete
+            c2_dir = job_dir / "chunks" / "chunk_002"
+            c2_dir.mkdir(parents=True)
+            (c2_dir / "output_dub_sub.mp4").write_bytes(b"\x00" * 60_000)
+            (c2_dir / "sync_report.json").write_text(
+                json.dumps(
+                    {
+                        "chunk": chunks[2],
+                        "config": {"bilingual": True},
+                        "glossary_fingerprint": old_fp,
+                        "sync_metrics": {"overflow_cues": 0, "truncated_tail_cues": 0, "needs_review_cues": 0},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # annotated_terms has a valid entry in chunk_000 (< start=1) and stale entries in chunks 1 and 2
+            (job_dir / "annotated_terms.json").write_text(
+                json.dumps({"KeepEarly": 0, "StaleMid": 1, "OldTerm": 2}),
+                encoding="utf-8",
+            )
+
+            executed_cids: list[str] = []
+
+            def _fake_prep(jdir, ch, **kwargs):
+                return {
+                    "chunk_dir": jdir / "chunks" / ch["chunk_id"],
+                    "source_video": jdir / "chunks" / ch["chunk_id"] / "source.mp4",
+                    "src_info": {"duration_ms": 20000, "width": 1920, "height": 1080},
+                    "wav_16k": jdir / "chunks" / ch["chunk_id"] / "audio_16k.wav",
+                    "scenes": [],
+                    "asr_data": {"provider": "parakeet", "words": []},
+                    "cues": [{"id": 1, "text_en": f"Using NewTerm in {ch['chunk_id']}."}],
+                    "bgm_profile": {"recommended_mode": "none"},
+                    "used_full_source": True,
+                    "prep_elapsed_s": 0.01,
+                }
+
+            def _fake_pass0(chunks_cues, **kwargs):
+                new_gd = translator.ensure_glossary_schema(
+                    {
+                        "scope": "global_pass0",
+                        "frozen": True,
+                        "frozen_range": {"from_chunk": 1, "to_chunk": 2, "chunk_ids": ["chunk_001", "chunk_002"]},
+                        "glossary": {"NewTerm": "新术语"},
+                    }
+                )
+                kwargs["glossary_path"].write_text(json.dumps(new_gd), encoding="utf-8")
+                return new_gd
+
+            def _fake_exec(jdir, ch, **kwargs):
+                executed_cids.append(ch["chunk_id"])
+                return {"ok": True, "chunk_id": ch["chunk_id"], "sync_metrics": {"needs_review_cues": 0}}
+
+            ns = cli.argparse.Namespace(
+                jobs_dir=str(jobs_dir),
+                job="demo_job",
+                from_chunk=1,
+                to_chunk=2,
+                no_full_source=True,
+                force_rerun=False,
+                no_prefetch=True,
+                no_global_glossary_pass=False,
+                asr_engine="auto",
+                asr_model="small",
+                asr_device="auto",
+                voice="tech",
+                tts_provider="edge",
+                tts_rate="+0%",
+                tts_concurrency=1,
+                bgm_mode="none",
+                bilingual=True,
+                both_subs=False,
+                sub_box=False,
+                no_term_notes=False,
+                video_encoder="auto",
+                max_height=1080,
+                no_scene_detect=True,
+                force_glossary=False,
+                llm_base_url="http://127.0.0.1:9999/v1",
+                llm_model="m1",
+                llm_api_key_env=None,
+                tier2_base_url=None,
+                tier2_model=None,
+                tier2_api_key_env=None,
+                two_pass_reflect=False,
+            )
+
+            with (
+                mock.patch("yt2bili_proto.cli._prepare_chunk_stage", side_effect=_fake_prep),
+                mock.patch("yt2bili_proto.cli.build_global_pass0_glossary", side_effect=_fake_pass0),
+                mock.patch("yt2bili_proto.cli._execute_chunk_stage", side_effect=_fake_exec),
+            ):
+                out = cli.cmd_run_all(ns)
+
+            self.assertEqual(executed_cids, ["chunk_001", "chunk_002"])
+            self.assertEqual(out["executed"], 2)
+            self.assertEqual(out["skipped"], 0)
+            cleaned_am = json.loads((job_dir / "annotated_terms.json").read_text(encoding="utf-8"))
+            self.assertEqual(cleaned_am, {"KeepEarly": 0})
 
 
 if __name__ == "__main__":

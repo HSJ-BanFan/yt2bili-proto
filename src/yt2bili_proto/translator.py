@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -628,6 +629,42 @@ def _infer_term_strictness(source: str, policy: str, explicit: str | None = None
     if len(words) >= 2:
         return "hard"
     return "soft"
+
+
+def compute_glossary_fingerprint(glossary_data: dict[str, Any] | None) -> str:
+    """Compute a deterministic SHA-256 fingerprint over canonical glossary, term_entries, scope, and freeze state."""
+    if not isinstance(glossary_data, dict):
+        return sha256_obj({"empty": True})[:16]
+    gd = ensure_glossary_schema(copy.deepcopy(glossary_data))
+    entries_payload = {
+        str(k): {
+            "source": str(ent.get("source") or k),
+            "target": str(ent.get("target") or ""),
+            "policy": str(ent.get("policy") or "translate"),
+            "strictness": str(ent.get("strictness") or "soft"),
+            "note": str(ent.get("note") or ""),
+            "aliases": sorted(str(a).strip() for a in (ent.get("aliases") or []) if str(a).strip()),
+            "status": str(ent.get("status") or "confirmed"),
+        }
+        for k, ent in sorted((gd.get("term_entries") or {}).items(), key=lambda kv: str(kv[0]))
+        if isinstance(ent, dict)
+    }
+    raw_fr = gd.get("frozen_range")
+    frozen_range_norm: dict[str, Any] | None = None
+    if isinstance(raw_fr, dict):
+        frozen_range_norm = {
+            "from_chunk": raw_fr.get("from_chunk"),
+            "to_chunk": raw_fr.get("to_chunk"),
+            "chunk_ids": [str(x) for x in (raw_fr.get("chunk_ids") or [])],
+        }
+    payload = {
+        "glossary": {str(k): str(v) for k, v in sorted((gd.get("glossary") or {}).items(), key=lambda kv: str(kv[0]))},
+        "term_entries": entries_payload,
+        "scope": str(gd.get("scope") or "chunk_local"),
+        "frozen": bool(gd.get("frozen", False)),
+        "frozen_range": frozen_range_norm,
+    }
+    return sha256_obj(payload)[:16]
 
 
 def is_glossary_frozen_for_range(
@@ -1714,23 +1751,38 @@ def build_global_pass0_glossary(
                 cue_count=len(batch),
             )
             parsed = _parse_json_lenient(raw)
-        except Exception:
-            parsed = None
+        except Exception as exc:
+            raise RuntimeError(
+                f"Pass-0 global glossary classification failed on batch {b_idx + 1}/{len(batches)}: {exc}"
+            ) from exc
 
         if isinstance(parsed, dict):
+            decisions_raw = parsed.get("decisions")
+            if not isinstance(decisions_raw, list):
+                raise RuntimeError(
+                    f"Pass-0 global glossary classification returned invalid structure on batch {b_idx + 1}/{len(batches)}: "
+                    "missing list 'decisions'"
+                )
             if not glossary_data.get("domain") and isinstance(parsed.get("domain"), str) and parsed["domain"].strip():
                 glossary_data["domain"] = parsed["domain"].strip()
                 any_changed = True
             if not glossary_data.get("style") and isinstance(parsed.get("style"), str) and parsed["style"].strip():
                 glossary_data["style"] = parsed["style"].strip()
                 any_changed = True
-            decisions = parsed.get("decisions") or []
-        elif isinstance(parsed, list):
+            decisions = decisions_raw
+        elif isinstance(parsed, list) and len(parsed) > 0:
             decisions = parsed
         else:
-            decisions = []
+            raise RuntimeError(
+                f"Pass-0 global glossary classification returned invalid/empty JSON payload on batch {b_idx + 1}/{len(batches)}"
+            )
 
-        if isinstance(decisions, list) and decisions:
+        if decisions and not any(isinstance(d, dict) for d in decisions):
+            raise RuntimeError(
+                f"Pass-0 global glossary classification returned non-object decisions on batch {b_idx + 1}/{len(batches)}"
+            )
+
+        if decisions:
             added, chg = _apply_term_classification_decisions(
                 glossary_data,
                 decisions,

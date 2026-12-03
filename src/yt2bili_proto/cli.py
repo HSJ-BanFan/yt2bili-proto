@@ -44,6 +44,7 @@ from .translator import (
     LLMConfig,
     VOICE_SPEECH_RATE_SPS,
     build_global_pass0_glossary,
+    compute_glossary_fingerprint,
     enrich_chunk_glossary_before_translate,
     ensure_glossary_schema,
     extract_or_load_glossary,
@@ -172,8 +173,9 @@ def _is_chunk_completed(
     bilingual: bool,
     both_subs: bool,
     expected_chunk: dict[str, Any] | None = None,
+    expected_glossary_fingerprint: str | None = None,
 ) -> bool:
-    """Check whether a chunk has valid rendered MP4(s), matching boundaries, and a clean sync_report."""
+    """Check whether a chunk has valid rendered MP4(s), matching boundaries, glossary fingerprint, and a clean sync_report."""
     sub_mp4 = chunk_dir / "output_dub_sub.mp4"
     if not (sub_mp4.exists() and sub_mp4.stat().st_size > 50_000):
         return False
@@ -194,6 +196,9 @@ def _is_chunk_completed(
                 int(rep_ch.get("source_start_ms", -1)) != int(expected_chunk["source_start_ms"])
                 or int(rep_ch.get("source_end_ms", -1)) != int(expected_chunk["source_end_ms"])
             ):
+                return False
+        if expected_glossary_fingerprint:
+            if str(rep.get("glossary_fingerprint") or "") != str(expected_glossary_fingerprint):
                 return False
         sm = rep.get("sync_metrics")
         if not isinstance(sm, dict):
@@ -554,6 +559,7 @@ def _dub_mix_and_render(
     prior_annotated_terms = {k for k, idx in annotated_map.items() if idx < cur_chunk_idx}
 
     def _persist_annotated_terms(notes_file: Path) -> list[dict[str, Any]]:
+        nonlocal annotated_map
         notes_list: list[dict[str, Any]] = []
         if notes_file.exists():
             try:
@@ -562,17 +568,19 @@ def _dub_mix_and_render(
                     notes_list = loaded
             except Exception:
                 notes_list = []
+        cleaned_map = {k: idx for k, idx in annotated_map.items() if idx != cur_chunk_idx}
+        updated = len(cleaned_map) != len(annotated_map)
         if enable_term_notes and notes_list:
             from .translator import _norm_term_key
 
-            updated = False
             for ann in notes_list:
                 nk = _norm_term_key(str(ann.get("source") or ann.get("term") or ""))
-                if nk and (nk not in annotated_map or cur_chunk_idx < annotated_map[nk]):
-                    annotated_map[nk] = cur_chunk_idx
+                if nk and (nk not in cleaned_map or cur_chunk_idx < cleaned_map[nk]):
+                    cleaned_map[nk] = cur_chunk_idx
                     updated = True
-            if updated:
-                write_json(annotated_terms_path, annotated_map)
+        annotated_map = cleaned_map
+        if updated:
+            write_json(annotated_terms_path, annotated_map)
         return notes_list
 
     term_notes: list[dict[str, Any]] = []
@@ -1241,13 +1249,42 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
         fallback_cfg=llm_cfg,
     )
 
+    # Two-Phase Pass-0 Global Glossary Blueprint (default-on for multi-chunk runs unless --no-global-glossary-pass)
+    use_global_pass0 = (not getattr(args, "no_global_glossary_pass", False)) and len(target_chunks) > 1
+    glossary_path = job_dir / "glossary.json"
+    existing_gd: dict[str, Any] | None = None
+    if glossary_path.exists():
+        try:
+            existing_gd = ensure_glossary_schema(read_json(glossary_path))
+        except Exception:
+            existing_gd = None
+
+    prev_glossary_fp = compute_glossary_fingerprint(existing_gd) if existing_gd is not None else None
+    prev_frozen_range = existing_gd.get("frozen_range") if existing_gd is not None else None
+    existing_frozen_covers = (
+        existing_gd is not None
+        and is_glossary_frozen_for_range(existing_gd, target_chunks)
+        and not args.force_glossary
+    )
+
+    if use_global_pass0 and existing_frozen_covers:
+        prelim_fp: str | None = prev_glossary_fp
+    elif not use_global_pass0 and not args.force_glossary and existing_gd is not None and bool(existing_gd.get("frozen")):
+        prelim_fp = prev_glossary_fp
+    elif args.force_glossary or use_global_pass0:
+        prelim_fp = "__pending_glossary_rebuild__"
+    else:
+        prelim_fp = None
+
     skip_flags: list[bool] = [
         (not args.force_rerun)
+        and (prelim_fp != "__pending_glossary_rebuild__")
         and _is_chunk_completed(
             job_dir / "chunks" / ch["chunk_id"],
             bilingual=args.bilingual,
             both_subs=args.both_subs,
             expected_chunk=ch,
+            expected_glossary_fingerprint=prelim_fp,
         )
         for ch in target_chunks
     ]
@@ -1269,26 +1306,18 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
         else:
             full_source_path = _resolve_full_source_path(job_dir, None)
 
-    # Two-Phase Pass-0 Global Glossary Blueprint (default-on for multi-chunk runs unless --no-global-glossary-pass)
-    use_global_pass0 = (not getattr(args, "no_global_glossary_pass", False)) and len(target_chunks) > 1
-    glossary_path = job_dir / "glossary.json"
     prepped_by_pos: dict[int, dict[str, Any]] = {}
     pass0_summary: dict[str, Any] | None = None
     pass0_active = False
+    active_glossary_fp: str | None = prelim_fp if prelim_fp != "__pending_glossary_rebuild__" else None
 
     if use_global_pass0:
-        existing_gd: dict[str, Any] | None = None
-        if glossary_path.exists() and not args.force_glossary:
-            try:
-                existing_gd = ensure_glossary_schema(read_json(glossary_path))
-            except Exception:
-                existing_gd = None
-
-        if existing_gd is not None and is_glossary_frozen_for_range(existing_gd, target_chunks) and not args.force_glossary:
+        if existing_frozen_covers and existing_gd is not None:
             pass0_active = True
+            active_glossary_fp = prev_glossary_fp
             _log(
                 f"[Pass-0] Reusing frozen global glossary ({len(existing_gd.get('glossary') or {})} terms, "
-                f"scope={existing_gd.get('scope')})"
+                f"scope={existing_gd.get('scope')}, fp={active_glossary_fp})"
             )
             pass0_summary = {
                 "ran": False,
@@ -1297,6 +1326,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 "frozen": bool(existing_gd.get("frozen")),
                 "term_count": len(existing_gd.get("glossary") or {}),
                 "frozen_range": existing_gd.get("frozen_range"),
+                "glossary_fingerprint": active_glossary_fp,
             }
         elif any_pending or args.force_glossary:
             _log(
@@ -1330,10 +1360,11 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 to_chunk=end,
             )
             pass0_active = True
+            active_glossary_fp = compute_glossary_fingerprint(pass0_gd)
             pass0_usage = pass0_tracker.summary()
             _log(
                 f"[Pass-0] Froze glossary.json ({len(pass0_gd.get('glossary') or {})} terms, "
-                f"scope={pass0_gd.get('scope')}, calls={pass0_usage['total_calls']})"
+                f"scope={pass0_gd.get('scope')}, fp={active_glossary_fp}, calls={pass0_usage['total_calls']})"
             )
             pass0_summary = {
                 "ran": True,
@@ -1342,8 +1373,50 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 "frozen": bool(pass0_gd.get("frozen")),
                 "term_count": len(pass0_gd.get("glossary") or {}),
                 "frozen_range": pass0_gd.get("frozen_range"),
+                "glossary_fingerprint": active_glossary_fp,
                 "llm_usage": pass0_usage,
             }
+
+            # Refresh skip_flags AFTER active global glossary fingerprint is finalized
+            skip_flags = [
+                (not args.force_rerun)
+                and _is_chunk_completed(
+                    job_dir / "chunks" / ch["chunk_id"],
+                    bilingual=args.bilingual,
+                    both_subs=args.both_subs,
+                    expected_chunk=ch,
+                    expected_glossary_fingerprint=active_glossary_fp,
+                )
+                for ch in target_chunks
+            ]
+
+            # Clean stale annotated_terms.json ownership when Pass-0 rebuilt/changed glossary
+            glossary_changed = (prev_glossary_fp != active_glossary_fp) or (
+                prev_frozen_range != pass0_gd.get("frozen_range")
+            )
+            annotated_terms_path = job_dir / "annotated_terms.json"
+            if glossary_changed and annotated_terms_path.exists():
+                try:
+                    raw_am = read_json(annotated_terms_path)
+                    if isinstance(raw_am, dict):
+                        rerun_indices = {
+                            int(ch.get("chunk_index", 0))
+                            for p_idx, ch in enumerate(target_chunks)
+                            if not skip_flags[p_idx]
+                        }
+                        cleaned_am = {
+                            str(k): int(v)
+                            for k, v in raw_am.items()
+                            if int(v) < start and int(v) not in rerun_indices
+                        }
+                        if cleaned_am != raw_am:
+                            write_json(annotated_terms_path, cleaned_am)
+                            _log(
+                                f"[Pass-0] Cleaned stale annotated_terms.json entries for chunk >= {start} "
+                                f"({len(raw_am)} -> {len(cleaned_am)})"
+                            )
+                except Exception:
+                    pass
 
     t_chunks = time.perf_counter()
     results: list[dict[str, Any]] = []

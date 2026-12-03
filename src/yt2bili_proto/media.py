@@ -447,6 +447,64 @@ def compute_chunk_media_fingerprint(
     return {**payload, "fingerprint": digest}
 
 
+def _refine_visual_cut_native_ms(
+    video_path: Path,
+    *,
+    coarse_ms: int,
+    radius_ms: int = 180,
+    mad_threshold: float = 5.0,
+) -> int:
+    """Refine a coarse 10fps visual cut to the exact native-framerate new-scene frame 0 timestamp (ceil ms)."""
+    w, h = 160, 90
+    frame_bytes = w * h
+    fine_start_ms = max(0, int(coarse_ms) - max(60, int(radius_ms)))
+    fine_end_ms = int(coarse_ms) + max(60, int(radius_ms))
+    fine_start_s = fine_start_ms / 1000.0
+    fine_end_s = fine_end_ms / 1000.0
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-ss",
+        f"{fine_start_s:.3f}",
+        "-copyts",
+        "-i",
+        str(video_path),
+        "-to",
+        f"{fine_end_s:.3f}",
+        "-vf",
+        f"showinfo,scale={w}:{h},format=gray",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=20)
+        if proc.returncode != 0 or not proc.stdout:
+            return coarse_ms
+        stderr_txt = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else str(proc.stderr)
+        pts_list = [
+            float(m.group(1))
+            for m in re.finditer(r"n:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([0-9.]+)", stderr_txt)
+        ]
+        n_raw = len(proc.stdout) // frame_bytes
+        nf = min(len(pts_list), n_raw)
+        if nf < 2:
+            return coarse_ms
+        arr = np.frombuffer(proc.stdout[: nf * frame_bytes], dtype=np.uint8).reshape((nf, h, w)).astype(np.float32)
+        mads = np.mean(np.abs(np.diff(arr, axis=0)), axis=(1, 2))
+        peak_idx = int(np.argmax(mads))
+        if float(mads[peak_idx]) < mad_threshold:
+            return coarse_ms
+        target_pts_s = pts_list[peak_idx + 1]
+        if abs(pts_list[0] - fine_start_s) <= 1.0:
+            refined_ms = int(math.ceil(target_pts_s * 1000.0))
+        else:
+            refined_ms = int(math.ceil(fine_start_ms + (target_pts_s - pts_list[0]) * 1000.0))
+        return max(fine_start_ms, min(fine_end_ms, refined_ms))
+    except Exception:
+        return coarse_ms
+
+
 def _detect_window_visual_cuts_ms(
     video_path: Path,
     *,
@@ -455,7 +513,7 @@ def _detect_window_visual_cuts_ms(
     fps: float = 10.0,
     mad_threshold: float = 7.5,
 ) -> list[int]:
-    """Fast lightweight visual hard-cut detector on a short window via 10fps 160x90 grayscale frame MAD."""
+    """Two-stage visual hard-cut detector: fast 10fps scan + native-FPS sub-frame PTS refinement."""
     if not video_path.exists() or window_dur_ms <= 200:
         return []
     w, h = 160, 90
@@ -489,16 +547,30 @@ def _detect_window_visual_cuts_ms(
             return []
         arr = np.frombuffer(raw[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, h, w)).astype(np.float32)
         mads = np.mean(np.abs(np.diff(arr, axis=0)), axis=(1, 2))
-        cuts: list[int] = []
+        coarse_cuts: list[int] = []
         step_ms = int(round(1000.0 / fps))
         for i, val in enumerate(mads):
             if float(val) >= mad_threshold:
-                # Local peak suppression within 250ms
                 t_ms = window_start_ms + (i + 1) * step_ms
-                if cuts and (t_ms - cuts[-1]) < 250:
+                if coarse_cuts and (t_ms - coarse_cuts[-1]) < 250:
                     continue
-                cuts.append(int(t_ms))
-        return cuts
+                coarse_cuts.append(int(t_ms))
+        if not coarse_cuts:
+            return []
+
+        fine_radius = max(150, int(round(step_ms * 1.8)))
+        refined_cuts: list[int] = []
+        for c_ms in coarse_cuts:
+            exact_ms = _refine_visual_cut_native_ms(
+                video_path,
+                coarse_ms=c_ms,
+                radius_ms=fine_radius,
+                mad_threshold=max(4.5, mad_threshold * 0.65),
+            )
+            if refined_cuts and (exact_ms - refined_cuts[-1]) < 250:
+                continue
+            refined_cuts.append(int(exact_ms))
+        return refined_cuts
     except Exception:
         return []
 

@@ -1972,9 +1972,12 @@ def verify_and_build_review_html(
     glossary_frozen = bool(glossary_data.get("frozen", False))
 
     term_soft_warnings_list: list[dict[str, Any]] = []
+    term_hard_violations_list: list[dict[str, Any]] = []
+    glossary_fingerprint = ""
     if glossary_data:
-        from .translator import audit_group_terminology
+        from .translator import audit_group_terminology, compute_glossary_fingerprint
 
+        glossary_fingerprint = compute_glossary_fingerprint(glossary_data)
         grouped_cues: list[list[dict[str, Any]]] = []
         for c in synced_cues:
             sid = c.get("sentence_id") if c.get("sentence_id") is not None else c.get("id")
@@ -1987,16 +1990,29 @@ def verify_and_build_review_html(
             g_en = [str(c.get("en_clean") or c.get("text_en") or "") for c in g_cues]
             g_zh = [str(c.get("final_zh") or c.get("zh_initial") or c.get("zh_draft") or "") for c in g_cues]
             audit = audit_group_terminology(g_en, g_zh, glossary_data)
+            cue_ids = [int(c["id"]) for c in g_cues if "id" in c]
+            for h_iss in audit.get("hard_issues") or []:
+                term_hard_violations_list.append(
+                    {
+                        "sentence_id": sid,
+                        "cue_ids": cue_ids,
+                        "reason": h_iss,
+                    }
+                )
             for det in audit.get("soft_warning_details") or []:
                 term_soft_warnings_list.append(
                     {
                         "sentence_id": sid,
-                        "cue_ids": [int(c["id"]) for c in g_cues if "id" in c],
+                        "cue_ids": cue_ids,
                         "source": det["source"],
                         "target": det["target"],
                         "reason": det["reason"],
                     }
                 )
+    else:
+        from .translator import compute_glossary_fingerprint
+
+        glossary_fingerprint = compute_glossary_fingerprint(None)
 
     report: dict[str, Any] = {
         "video_title": meta.get("title"),
@@ -2014,7 +2030,9 @@ def verify_and_build_review_html(
         "llm_usage": llm_usage,
         "glossary_scope": glossary_scope,
         "glossary_frozen": glossary_frozen,
+        "glossary_fingerprint": glossary_fingerprint,
         "tier1_term_repairs": tier1_repairs_list,
+        "term_hard_violations": term_hard_violations_list,
         "term_soft_warnings": term_soft_warnings_list,
         "sync_metrics": {
             "cue_count": len(synced_cues),
@@ -2037,6 +2055,7 @@ def verify_and_build_review_html(
             "term_note_count": len(term_notes_list),
             "term_conflict_count": len(term_conflicts_list),
             "tier1_term_repairs": tier1_repair_cnt,
+            "term_hard_violations": len(term_hard_violations_list),
             "term_soft_warnings": len(term_soft_warnings_list),
             "glossary_scope": glossary_scope,
             "bgm_profile": bgm_profile,
@@ -2219,6 +2238,17 @@ def verify_and_build_review_html(
             f"<div style='font-size:12px;color:#79c0ff;margin:8px 0 4px;'>Tier-1 术语自动修复记录（共 {len(tier1_repairs_list)} 组，采纳 {tier1_repair_cnt} 组）：</div>"
             f"<div>{rep_items}</div>"
         )
+    hard_violations_html = ""
+    if term_hard_violations_list:
+        hv_items = "".join(
+            f"<span class='pill' style='border-color:#f85149;color:#ff7b72;'>G{html.escape(str(hv.get('sentence_id', '')))}: "
+            f"{html.escape(str(hv.get('reason', '')))}</span>"
+            for hv in term_hard_violations_list
+        )
+        hard_violations_html = (
+            f"<div style='font-size:12px;color:#ff7b72;margin:8px 0 4px;'>终稿硬性术语违规（共 {len(term_hard_violations_list)} 项，需复核清零）：</div>"
+            f"<div>{hv_items}</div>"
+        )
     soft_warnings_html = ""
     if term_soft_warnings_list:
         sw_items = "".join(
@@ -2273,6 +2303,13 @@ def verify_and_build_review_html(
             f"<div class='card card-alert'><div class='k'>待人工复核 (needs_review)</div>"
             f"<div class='v val-bad'>{m['needs_review_cues']} 句</div>"
             f"<div class='s'>存在无法自动达标/连贯性告警句，请重点核对</div></div>"
+        )
+    hard_violation_card_html = ""
+    if m["term_hard_violations"] > 0:
+        hard_violation_card_html = (
+            f"<div class='card card-alert'><div class='k'>硬性术语违规 (term_hard_violations)</div>"
+            f"<div class='v val-bad'>{m['term_hard_violations']} 项</div>"
+            f"<div class='s'>终稿存在硬性锁定术语漂移或括号泄漏，需复核</div></div>"
         )
 
     slid_sub_str = f" · 滑界 {m['boundary_slid_cues']} 句" if m["boundary_slid_cues"] > 0 else ""
@@ -2354,6 +2391,7 @@ def verify_and_build_review_html(
     <div class="card"><div class="k">平均 / 最高语速</div><div class="v">{m['avg_tempo']}x / {m['max_tempo']}x</div><div class="s">≤1.0x {m['pct_no_speedup']}% · ≤1.15x {m['pct_within_1_15x']}%</div></div>
     <div class="card"><div class="k">单行字幕条数 (最大行宽)</div><div class="v {width_card_cls}">{m['single_line_card_count']} 条 ({m['max_zh_card_width']}字)</div><div class="s">严格单行不折行 (WrapStyle=2)</div></div>
     {review_alert_card_html}
+    {hard_violation_card_html}
     {llm_card_html}
   </div>
 
@@ -2377,9 +2415,10 @@ def verify_and_build_review_html(
   </div>
 
   <div class="glossary">
-    <div style="font-size:13px;color:#8b949e;margin-bottom:6px;">全片共享术语表（作用域：{html.escape(glossary_scope)}{' · 已冻结' if glossary_frozen else ''} · 风格：{html.escape(str(glossary_data.get('style', '')))}）</div>
+    <div style="font-size:13px;color:#8b949e;margin-bottom:6px;">全片共享术语表（作用域：{html.escape(glossary_scope)}{' · 已冻结' if glossary_frozen else ''} · 指纹：{html.escape(glossary_fingerprint)} · 风格：{html.escape(str(glossary_data.get('style', '')))}）</div>
     {glossary_pills}
     {term_notes_html}
+    {hard_violations_html}
     {tier1_repairs_html}
     {soft_warnings_html}
     {term_conflicts_html}
