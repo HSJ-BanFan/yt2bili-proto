@@ -1,0 +1,114 @@
+# Copy to yt2bili.toml and replace the example endpoint/model names.
+# yt2bili.toml and yt2bili.local.toml are ignored by Git.
+# Discovery: --config PATH > YT2BILI_CONFIG > ./yt2bili.toml > no file.
+# Values: explicit CLI flags > YT2BILI_* environment > TOML > built-in defaults.
+# Omitted CLI options never override the file. Environment/CLI role parameters
+# also override file stage parameters. Within TOML, stages override their role.
+# These are example tuning values. With no file, all historical defaults remain.
+# Never store api_key or Authorization here. Use api_key_env only, and export
+# credentials in your shell. For example, api_key_env = "OPENAI_API_KEY".
+# extra_body accepts JSON data but rejects request control/credential keys,
+# including model, messages, api_key, authorization, stream, max_tokens, temperature.
+
+[llm.tier1]
+base_url = "https://api.example.com/v1"
+model = "your-tier1-model"
+api_key_env = "OPENAI_API_KEY"
+timeout = 60                    # Positive seconds, accepts int or float.
+temperature = 0.15              # 0.0 through 2.0. Explicit 0.0 is preserved.
+max_tokens = 2400               # Minimum budget before per-cue scaling/cap.
+retries = 3                     # Total attempts, at least 1.
+# Omit these capability flags to auto-detect the endpoint and model.
+# supports_temperature = true   # false omits temperature from requests.
+# enable_thinking_false = false # true disables thinking on Index endpoints.
+# user_agent = "yt2bili-proto/1.0"
+extra_body = {}                 # Example safe field: { seed = 42 }
+
+[llm.tier2]
+enabled = true                 # false disables Tier-2 even with a model set.
+base_url = ""                  # Omitted/empty inherits resolved Tier-1 URL.
+model = "your-tier2-model"      # Omitted/empty leaves Tier-2 disabled.
+api_key_env = ""               # Omitted/empty inherits resolved Tier-1 key.
+timeout = 90
+temperature = 0.15
+max_tokens = 8192
+max_tokens_per_cue = 600
+max_tokens_cap = 16384
+retries = 2
+max_batch_size = 10
+max_cues_per_batch = 12
+# supports_temperature = true
+extra_body = {}
+
+[llm.fallback]
+# Single-cue timing fallback. An omitted section retains free Index-Homura-9B.
+# Override with --fallback-base-url, --fallback-model, --fallback-api-key-env
+# or YT2BILI_FALLBACK_BASE_URL / MODEL / API_KEY environment variables.
+base_url = "https://index-translate.bilibili.com/v1/chat/completions"
+model = "Index-Homura-9B"
+api_key_env = ""
+timeout = 60
+temperature = 0.15
+max_tokens = 220
+retries = 3
+enable_thinking_false = true
+extra_body = {}
+
+# Stage tables are optional. Glossary extraction, enrichment, and future Pass-0
+# stages inherit llm.tier1 unless a stage setting overrides a role setting.
+# Missing stage fields preserve the stage's historical defaults when the role
+# has no value for that field. No new Pass-0 stage is introduced by this file.
+# Adaptive budget = min(cap, max(max_tokens, cues * per_cue + offset)).
+# The cap and offset are optional. Batch sizes are positive integers.
+
+[llm.stages.glossary]
+max_tokens = 1400
+temperature = 0.1
+retries = 3
+
+[llm.stages.enrich_glossary]
+max_tokens = 1600
+temperature = 0.1
+retries = 2
+
+[llm.stages.translate_block]
+max_tokens = 1600
+max_tokens_per_cue = 170
+max_tokens_offset = 360         # Nonnegative, including 0.
+max_tokens_cap = 6144
+temperature = 0.2
+retries = 2
+# max_batch_size = 24           # Default: 6 for Index, 24 for other endpoints.
+
+[llm.stages.translate_fallback_single]
+max_tokens = 256
+temperature = 0.1
+retries = 3
+
+[llm.stages.reflect_polish]
+max_tokens = 1800
+temperature = 0.15
+retries = 2
+# max_batch_size = 8
+
+[llm.stages.batch_surgical_rewrite]
+max_tokens = 8192
+max_tokens_per_cue = 600
+max_tokens_cap = 16384
+temperature = 0.15
+retries = 2
+max_batch_size = 10
+
+[llm.stages.batch_group_rewrite]
+max_tokens = 8192
+max_tokens_per_cue = 600
+max_tokens_cap = 16384
+temperature = 0.15
+retries = 2
+max_cues_per_batch = 12
+
+[llm.stages.timing_fallback]
+# homura_fallback is an alias. Specify only one of these table names.
+max_tokens = 220
+temperature = 0.15
+retries = 3

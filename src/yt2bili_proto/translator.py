@@ -4,31 +4,28 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import time
 import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
 from .utils import count_spoken_syllables, extract_numbers_and_codes, read_json, sha256_obj, write_json
 
-INDEX_API_URL = "https://index-translate.bilibili.com/v1/chat/completions"
-INDEX_USER_AGENT = "Index-Translate-Client/1.0"
-TRANSLATE_MODEL = "Index-Translate-35B-A3B"
-HOMURA_MODEL = "Index-Homura-9B"
-
-ENV_LLM_BASE_URL = "YT2BILI_LLM_BASE_URL"
-ENV_LLM_API_KEY = "YT2BILI_LLM_API_KEY"
-ENV_LLM_MODEL = "YT2BILI_LLM_MODEL"
-
-ENV_TIER2_BASE_URL = "YT2BILI_TIER2_BASE_URL"
-ENV_TIER2_API_KEY = "YT2BILI_TIER2_API_KEY"
-ENV_TIER2_MODEL = "YT2BILI_TIER2_MODEL"
+from .config import (
+    ENV_LLM_API_KEY, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
+    ENV_TIER2_API_KEY, ENV_TIER2_BASE_URL, ENV_TIER2_MODEL,
+    HOMURA_MODEL, INDEX_API_URL, INDEX_CALL_DEFAULTS, INDEX_USER_AGENT, TRANSLATE_MODEL,
+    LLMConfig, StageLLMParams,
+    _is_index_endpoint, _model_supports_temperature, _normalize_chat_url,
+    resolve_fallback_config, resolve_llm_config, resolve_tier2_config,
+    resolve_stage_params, sanitize_llm_config_for_report, sanitize_llm_error, stage_call_kwargs,
+    validate_extra_body,
+)
 
 _THOUGHT_TAG_RE = re.compile(r"<(?:thought|think)>.*?</(?:thought|think)>", re.DOTALL | re.IGNORECASE)
 
@@ -88,19 +85,6 @@ VOICE_SPEECH_RATE_SPS: dict[str, float] = {
 }
 
 
-@dataclass(frozen=True)
-class LLMConfig:
-    """OpenAI-compatible chat completion endpoint configuration with automatic capability guards."""
-
-    base_url: str = INDEX_API_URL
-    api_key: str = ""
-    model: str = TRANSLATE_MODEL
-    user_agent: str = INDEX_USER_AGENT
-    enable_thinking_false: bool = True
-    supports_temperature: bool = True
-    timeout: int = 60
-
-
 @dataclass
 class LLMCallTracker:
     """Lightweight call & latency ledger for measuring and controlling LLM economy."""
@@ -152,23 +136,6 @@ class LLMCallTracker:
         }
 
 
-def _is_index_endpoint(url: str) -> bool:
-    return "index-translate.bilibili.com" in (url or "").lower()
-
-
-def _model_supports_temperature(model_name: str) -> bool:
-    """Detect reasoning/codex models (e.g. anycodex/gpt-6.1-sol, o1/o3/o4) that reject `temperature` with HTTP 400."""
-    low = (model_name or "").strip().lower()
-    if not low:
-        return True
-    base = low.rsplit("/", 1)[-1]
-    if low.startswith("anycodex/"):
-        return False
-    if re.match(r"^(?:gpt-6|o1|o3|o4)(?:[-.]|$)", base):
-        return False
-    return True
-
-
 def _strip_thought_tags(text: str) -> str:
     """Defensively strip leaked <thought>...</thought> or <think>...</think> blocks (e.g. Gemma-4 / R1)."""
     if not text:
@@ -179,95 +146,19 @@ def _strip_thought_tags(text: str) -> str:
     return cleaned.strip()
 
 
-def _normalize_chat_url(url: str) -> str:
-    clean = (url or "").strip().rstrip("/")
-    if not clean:
-        return INDEX_API_URL
-    if not clean.endswith("/chat/completions"):
-        clean = f"{clean}/chat/completions"
-    return clean
-
-
-def resolve_llm_config(
-    base_url: str | None = None,
-    api_key: str | None = None,
-    model: str | None = None,
-    *,
-    timeout: int = 60,
-) -> LLMConfig:
-    """Resolve Tier-1 LLMConfig from explicit args -> YT2BILI_LLM_* env vars -> Bilibili Index default."""
-    raw_url = (base_url if base_url is not None and base_url.strip() else None) or os.environ.get(
-        ENV_LLM_BASE_URL, ""
-    ).strip()
-    resolved_url = _normalize_chat_url(raw_url) if raw_url else INDEX_API_URL
-
-    resolved_key = (
-        api_key.strip()
-        if api_key is not None and api_key.strip()
-        else os.environ.get(ENV_LLM_API_KEY, "").strip()
+def _llm_cache_settings(cfg: LLMConfig) -> dict[str, str]:
+    safe = sanitize_llm_config_for_report(cfg)
+    configured = (
+        cfg.stage_overrides or cfg.extra_body
+        or any(getattr(cfg, f.name) is not None for f in fields(StageLLMParams))
+        or cfg.base_url != safe["base_url"]
+        or cfg.supports_temperature != _model_supports_temperature(cfg.model)
+        or cfg.enable_thinking_false != _is_index_endpoint(cfg.base_url)
     )
-
-    resolved_model = (
-        model.strip()
-        if model is not None and model.strip()
-        else os.environ.get(ENV_LLM_MODEL, "").strip()
-    ) or TRANSLATE_MODEL
-
-    is_index = _is_index_endpoint(resolved_url)
-    return LLMConfig(
-        base_url=resolved_url,
-        api_key=resolved_key,
-        model=resolved_model,
-        user_agent=INDEX_USER_AGENT if is_index else "yt2bili-proto/1.0",
-        enable_thinking_false=is_index,
-        supports_temperature=_model_supports_temperature(resolved_model),
-        timeout=timeout,
-    )
-
-
-def resolve_tier2_config(
-    *,
-    tier2_base_url: str | None = None,
-    tier2_api_key: str | None = None,
-    tier2_model: str | None = None,
-    fallback_base_url: str | None = None,
-    fallback_api_key: str | None = None,
-    timeout: int = 90,
-) -> LLMConfig | None:
-    """Resolve optional Tier-2 surgical escalation model (e.g. anycodex/gpt-6.1-sol). Returns None if unconfigured."""
-    model = (
-        tier2_model.strip()
-        if tier2_model is not None and tier2_model.strip()
-        else os.environ.get(ENV_TIER2_MODEL, "").strip()
-    )
-    if not model:
-        return None
-
-    raw_url = (
-        (tier2_base_url if tier2_base_url is not None and tier2_base_url.strip() else None)
-        or os.environ.get(ENV_TIER2_BASE_URL, "").strip()
-        or (fallback_base_url or "").strip()
-    )
-    if not raw_url:
-        return None
-    resolved_url = _normalize_chat_url(raw_url)
-
-    key = (
-        tier2_api_key.strip()
-        if tier2_api_key is not None and tier2_api_key.strip()
-        else os.environ.get(ENV_TIER2_API_KEY, "").strip()
-        or (fallback_api_key or "").strip()
-    )
-    is_index = _is_index_endpoint(resolved_url)
-    return LLMConfig(
-        base_url=resolved_url,
-        api_key=key,
-        model=model,
-        user_agent=INDEX_USER_AGENT if is_index else "yt2bili-proto/1.0",
-        enable_thinking_false=is_index,
-        supports_temperature=_model_supports_temperature(model),
-        timeout=timeout,
-    )
+    if configured:
+        # Persist only a hash of inference settings, never request extras or keys.
+        return {"llm_settings": sha256_obj({"config": safe, "base_url": cfg.base_url, "extra_body": cfg.extra_body})}
+    return {}
 
 
 def _call_llm_api(
@@ -275,9 +166,9 @@ def _call_llm_api(
     *,
     llm_config: LLMConfig | None = None,
     model_override: str | None = None,
-    temperature: float = 0.1,
-    max_tokens: int = 2400,
-    retries: int = 3,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    retries: int | None = None,
     retry_on_timeout: bool = True,
     tracker: LLMCallTracker | None = None,
     tier: str = "tier1",
@@ -287,13 +178,21 @@ def _call_llm_api(
     cfg = llm_config or resolve_llm_config()
     endpoint = _normalize_chat_url(cfg.base_url)
     model_name = model_override or cfg.model
-    allow_temp = cfg.supports_temperature and _model_supports_temperature(model_name)
+    allow_temp = cfg.supports_temperature
+    if model_override is not None:
+        allow_temp = allow_temp and _model_supports_temperature(model_name)
+    params = stage_call_kwargs(cfg, stage, cue_count)
+    temperature = temperature if temperature is not None else params["temperature"]
+    max_tokens = max_tokens if max_tokens is not None else params["max_tokens"]
+    retries = retries if retries is not None else params["retries"]
+    validate_extra_body(cfg.extra_body)
 
     payload: dict[str, Any] = {
         "model": model_name,
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tokens,
     }
+    payload.update(cfg.extra_body)
     if allow_temp:
         payload["temperature"] = temperature
     if cfg.enable_thinking_false and _is_index_endpoint(endpoint):
@@ -320,7 +219,7 @@ def _call_llm_api(
                     tracker.record(
                         tier=tier,
                         stage=stage,
-                        model=model_name,
+                        model=sanitize_llm_error(model_name, cfg),
                         cue_count=cue_count,
                         latency_s=time.time() - t0,
                         prompt_chars=len(prompt),
@@ -360,24 +259,26 @@ def _call_llm_api(
         tracker.record(
             tier=tier,
             stage=stage,
-            model=model_name,
+            model=sanitize_llm_error(model_name, cfg),
             cue_count=cue_count,
             latency_s=time.time() - t0,
             prompt_chars=len(prompt),
             response_chars=0,
             ok=False,
         )
-    raise RuntimeError(f"LLM API call failed ({model_name} @ {endpoint}): {last_err}")
+    safe_endpoint = sanitize_llm_config_for_report(cfg)["base_url"]
+    message = f"LLM API call failed ({model_name} @ {safe_endpoint}): {last_err}"
+    raise RuntimeError(sanitize_llm_error(message, cfg)) from None
 
 
 def _call_index_api(
     model: str,
     prompt: str,
     *,
-    temperature: float = 0.1,
-    max_tokens: int = 2048,
-    retries: int = 3,
-    timeout: int = 60,
+    temperature: float = INDEX_CALL_DEFAULTS.temperature,
+    max_tokens: int = INDEX_CALL_DEFAULTS.max_tokens,
+    retries: int = INDEX_CALL_DEFAULTS.retries,
+    timeout: float = LLMConfig.timeout,
     tracker: LLMCallTracker | None = None,
     stage: str = "homura",
     cue_count: int = 1,
@@ -1166,9 +1067,7 @@ def enrich_chunk_glossary_before_translate(
         raw = _call_llm_api(
             prompt,
             llm_config=cfg,
-            temperature=0.1,
-            max_tokens=1600,
-            retries=2,
+            **stage_call_kwargs(cfg, "enrich_glossary", len(candidates)),
             tracker=tracker,
             tier="tier1",
             stage="glossary_pre_block_classify",
@@ -1388,8 +1287,7 @@ Transcript excerpt:
     raw = _call_llm_api(
         prompt,
         llm_config=cfg,
-        temperature=0.1,
-        max_tokens=1400,
+        **stage_call_kwargs(cfg, "glossary", len(sample_cues)),
         tracker=tracker,
         tier="tier1",
         stage="glossary",
@@ -1771,7 +1669,7 @@ def translate_cues_in_blocks(
         if isinstance(ent, dict)
     }
     style = glossary_data.get("style") or "自然口语化中文讲解"
-    eff_block_size = block_size if block_size is not None else (6 if _is_index_endpoint(cfg.base_url) else 24)
+    eff_block_size = block_size if block_size is not None else resolve_stage_params(cfg, "translate_block").max_batch_size
 
     prev_tail = (prev_context_cues or [])[-3:]
     budgets = {
@@ -1780,7 +1678,8 @@ def translate_cues_in_blocks(
     cache_key = sha256_obj(
         {
             "schema_v": 6,
-            "base_url": cfg.base_url,
+            "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
+            **_llm_cache_settings(cfg),
             "model": cfg.model,
             "cues": [(c["id"], _cue_group_id(c), c["text_en"], budgets[int(c["id"])]) for c in cues],
             "glossary": glossary,
@@ -1896,9 +1795,7 @@ def translate_cues_in_blocks(
             raw = _call_llm_api(
                 prompt,
                 llm_config=cfg,
-                temperature=0.15,
-                max_tokens=min(6144, max(1600, len(block) * 170 + 360)),
-                retries=2 if len(block) > 1 else 3,
+                **stage_call_kwargs(cfg, "translate_block", len(block)),
                 retry_on_timeout=(len(block) == 1),
                 tracker=tracker,
                 tier="tier1",
@@ -1981,8 +1878,7 @@ def translate_cues_in_blocks(
                     _call_llm_api(
                         single_prompt,
                         llm_config=cfg,
-                        temperature=0.1,
-                        max_tokens=256,
+                        **stage_call_kwargs(cfg, "translate_fallback_single"),
                         tracker=tracker,
                         tier="tier1",
                         stage="translate_fallback_single",
@@ -2016,7 +1912,7 @@ def translate_cues_in_blocks(
         {
             "cache_key": cache_key,
             "model": cfg.model,
-            "base_url": cfg.base_url,
+            "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             "chunk_summary": latest_summary,
             "new_terms_added": added_new_terms,
             "cues": out_cues,
@@ -2322,18 +2218,20 @@ def reflect_polish_cues(
     glossary_data: dict[str, Any],
     out_path: Path,
     llm_config: LLMConfig | None = None,
-    block_size: int = 8,
+    block_size: int | None = None,
     tracker: LLMCallTracker | None = None,
 ) -> list[dict[str, Any]]:
     """Optional dedicated reflection pass (enabled via --two-pass-reflect or when using basic Tier-1)."""
     cfg = llm_config or resolve_llm_config()
+    block_size = block_size if block_size is not None else resolve_stage_params(cfg, "reflect_polish").max_batch_size
     glossary = glossary_data.get("glossary") or {}
     style = glossary_data.get("style") or "自然口语化中文讲解"
 
     cache_key = sha256_obj(
         {
             "schema_v": 2,
-            "base_url": cfg.base_url,
+            "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
+            **_llm_cache_settings(cfg),
             "model": cfg.model,
             "cues": [
                 (c["id"], c.get("en_clean") or c.get("text_en", ""), c.get("zh_draft") or c.get("zh_initial", ""))
@@ -2383,9 +2281,7 @@ def reflect_polish_cues(
             raw = _call_llm_api(
                 prompt,
                 llm_config=cfg,
-                temperature=0.15,
-                max_tokens=1800,
-                retries=2 if len(block) > 1 else 3,
+                **stage_call_kwargs(cfg, "reflect_polish", len(block)),
                 retry_on_timeout=(len(block) == 1),
                 tracker=tracker,
                 tier="tier1",
@@ -2445,7 +2341,7 @@ def reflect_polish_cues(
         item["zh_initial"] = polished_map[cid]
         out_cues.append(item)
 
-    write_json(out_path, {"cache_key": cache_key, "model": cfg.model, "base_url": cfg.base_url, "cues": out_cues})
+    write_json(out_path, {"cache_key": cache_key, "model": cfg.model, "base_url": sanitize_llm_config_for_report(cfg)["base_url"], "cues": out_cues})
     return out_cues
 
 
@@ -2455,7 +2351,7 @@ def batch_rewrite_cues_tier2(
     glossary: dict[str, str],
     tier2_config: LLMConfig,
     tracker: LLMCallTracker | None = None,
-    max_batch_size: int = 10,
+    max_batch_size: int | None = None,
 ) -> dict[int, str]:
     """Tier-2 surgical escalation with balanced auto sub-batching (<= max_batch_size) and half-split fallback.
 
@@ -2465,7 +2361,7 @@ def batch_rewrite_cues_tier2(
     if not flagged_items:
         return {}
 
-    cap = max(1, int(max_batch_size))
+    cap = max(1, int(max_batch_size if max_batch_size is not None else resolve_stage_params(tier2_config, "batch_surgical_rewrite").max_batch_size))
     last_leaf_err: Exception | None = None
 
     def _run_subbatch(sub_items: list[dict[str, Any]]) -> dict[int, str]:
@@ -2524,9 +2420,7 @@ def batch_rewrite_cues_tier2(
             raw = _call_llm_api(
                 prompt,
                 llm_config=tier2_config,
-                temperature=0.15,
-                max_tokens=max(2048, len(sub_items) * 280),
-                retries=2,
+                **stage_call_kwargs(tier2_config, "batch_surgical_rewrite", len(sub_items)),
                 retry_on_timeout=(len(sub_items) == 1),
                 tracker=tracker,
                 tier="tier2",
@@ -2625,7 +2519,7 @@ def batch_rewrite_groups_tier2(
     tier2_config: LLMConfig,
     glossary_data: dict[str, Any] | None = None,
     tracker: LLMCallTracker | None = None,
-    max_cues_per_batch: int = 12,
+    max_cues_per_batch: int | None = None,
 ) -> dict[int, str]:
     """Whole-group joint Tier-2 rewrite preserving locked cues verbatim and sub-batching strictly on group boundaries."""
     if not flagged_groups:
@@ -2739,9 +2633,7 @@ def batch_rewrite_groups_tier2(
             raw = _call_llm_api(
                 prompt,
                 llm_config=tier2_config,
-                temperature=0.15,
-                max_tokens=max(2048, len(all_cues) * 280),
-                retries=2,
+                **stage_call_kwargs(tier2_config, "batch_group_rewrite", len(all_cues)),
                 retry_on_timeout=(len(sub_groups) == 1),
                 tracker=tracker,
                 tier="tier2",
@@ -2787,7 +2679,8 @@ def batch_rewrite_groups_tier2(
 
         return sub_out
 
-    batches = _pack_groups_for_tier2(flagged_groups, max_cues_per_batch)
+    cap = max_cues_per_batch if max_cues_per_batch is not None else resolve_stage_params(tier2_config, "batch_group_rewrite").max_cues_per_batch
+    batches = _pack_groups_for_tier2(flagged_groups, cap)
     merged: dict[int, str] = {}
     for batch in batches:
         merged.update(_run_group_subbatch(batch))
@@ -2808,6 +2701,7 @@ def rewrite_cue_for_timing(
     prev_zh: str = "",
     next_zh: str = "",
     tracker: LLMCallTracker | None = None,
+    fallback_config: LLMConfig | None = None,
 ) -> str:
     """Free Bilibili Index-Homura-9B fallback for single-cue bidirectional syllable rewriting."""
     if direction not in ("shorten", "expand"):
@@ -2860,11 +2754,12 @@ def rewrite_cue_for_timing(
 原英文：{text_en}
 当前偏短译文：{zh_initial}"""
 
-    raw = _call_index_api(
-        HOMURA_MODEL,
+    cfg = fallback_config if fallback_config is not None else LLMConfig(model=HOMURA_MODEL)
+    raw = _call_llm_api(
         prompt,
-        temperature=0.15,
-        max_tokens=220,
+        llm_config=cfg,
+        **stage_call_kwargs(cfg, "timing_fallback"),
+        tier="tier2-free" if _is_index_endpoint(cfg.base_url) else "fallback",
         tracker=tracker,
         stage=f"homura_{direction}",
         cue_count=1,

@@ -74,7 +74,7 @@ uv run yt2bili-proto run-all \
   --bgm-mode auto \
   --video-encoder auto \
   --tts-concurrency 3 \
-  --llm-base-url http://127.0.0.1:3425/v1 \
+  --llm-base-url https://api.example.com/v1 \
   --llm-model google/models/gemini-3.5-flash-lite \
   --tier2-model anycodex/gpt-6.1-sol
 ```
@@ -108,13 +108,29 @@ uv run yt2bili-proto stitch --job mattpocock_v3_long --clean
 
 By default, glossary extraction and duration-budgeted bulk translation use Bilibili's free `Index-Translate-35B-A3B` endpoint, while syllable-bounded timing rewrites fall back to `Index-Homura-9B`.
 
+Copy [yt2bili.example.toml](yt2bili.example.toml) to `yt2bili.toml` and set your endpoints and model names. The local config files are ignored by Git. With no file, the existing endpoints, token budgets, retry counts, and optional Tier-2 behavior remain unchanged.
+
+`run-chunk`, `run-all`, and `re-render` load `--config PATH`, then `YT2BILI_CONFIG`, then `./yt2bili.toml` in the current directory. A missing explicit or environment-selected path is an error. Unknown sections, unknown fields, invalid types, and out-of-range parameters are rejected.
+
+Explicit CLI flags override `YT2BILI_*` environment variables, which override TOML, which overrides built-in defaults. Omitted flags have no effect. Stage settings override role settings within TOML. CLI and environment role parameters also override file stage settings.
+
+```bash
+uv run yt2bili-proto run-chunk --job myjob --config yt2bili.local.toml
+```
+
+Use `[llm.tier1]`, `[llm.tier2]`, and `[llm.fallback]` for endpoints and role parameters. Tier-2 inherits the resolved Tier-1 URL and key when omitted or empty. Set `enabled = false` to disable Tier-2. The fallback defaults to `Index-Homura-9B` and supports `YT2BILI_FALLBACK_BASE_URL`, `YT2BILI_FALLBACK_MODEL`, and `YT2BILI_FALLBACK_API_KEY`.
+
+Set credentials through `api_key_env = "OPENAI_API_KEY"` and export that variable in your shell. Plaintext `api_key` is forbidden in TOML. `extra_body` rejects credential and request control keys. Reports contain safe model and endpoint metadata, with credentials and URL query strings removed.
+
+The example lists all eight stage tables and their fields. Token budgets scale with cue count before applying the cap. Use `--llm-temperature`, `--tier2-max-tokens`, or the corresponding `YT2BILI_LLM_TEMPERATURE` and `YT2BILI_TIER2_MAX_TOKENS` variables for temporary overrides. Numeric fields, capability flags, and batch limits support the `llm`, `tier2`, and `fallback` prefixes. Boolean environment values accept `true`, `false`, `1`, or `0`.
+
 For highest quality and minimum LLM calls on long videos, pair a fast Tier-1 translator (e.g. `google/models/gemini-3.5-flash-lite`) with a batched Tier-2 surgical fixer (e.g. `anycodex/gpt-6.1-sol`) via CLI flags or environment variables:
 
 ```bash
-# Via CLI flags (recommended tiered Magpie setup):
+# Via CLI flags:
 uv run yt2bili-proto run-chunk --job myjob --chunk 0 \
   --asr-engine auto --voice tech --bgm-mode auto --both-subs \
-  --llm-base-url http://127.0.0.1:3425/v1 \
+  --llm-base-url https://api.example.com/v1 \
   --llm-model google/models/gemini-3.5-flash-lite \
   --tier2-model anycodex/gpt-6.1-sol
 
