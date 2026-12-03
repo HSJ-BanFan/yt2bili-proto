@@ -18,6 +18,8 @@ import edge_tts
 import numpy as np
 
 from .translator import (
+    HOMURA_MODEL,
+    INDEX_API_URL,
     LLMCallTracker,
     LLMConfig,
     batch_rewrite_cues_tier2,
@@ -713,6 +715,7 @@ def sync_cues_and_assemble(
     max_rewrites: int = 2,
     editable_overrides: dict[int, dict[str, Any]] | None = None,
     tier2_config: LLMConfig | None = None,
+    fallback_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
 ) -> tuple[list[dict[str, Any]], Path]:
     """Group-aware bidirectional A/V sync: Concurrent TTS -> Zero-LLM Boundary Sliding -> Whole-Group Tier-2 (or Homura fallback) -> Parallel Rubberband -> Honest `needs_review` canvas."""
@@ -1185,6 +1188,10 @@ def sync_cues_and_assemble(
                             st["homura_direction"] = c_req["direction"]
                             st["rewrite_provider"] = f"tier2:{tier2_config.model}"
 
+    fallback_provider = "homura-9b"
+    if fallback_config is not None and (fallback_config.model != HOMURA_MODEL or fallback_config.base_url != INDEX_API_URL):
+        fallback_provider = f"fallback:{fallback_config.model}"
+
     # Phase 2B: Free Index-Homura-9B fallback (only when Tier-2 wasn't configured, or for any stubborn cue still > max_tempo)
     for flat_idx, st in enumerate(states):
         if st["manual_override"] or max_rewrites <= 0:
@@ -1215,14 +1222,14 @@ def sync_cues_and_assemble(
                 )
                 if not ok_sem:
                     st["rewrite_history"].append(
-                        {"round": len(st["rewrite_history"]) + 1, "provider": "homura-9b", "direction": direction, "target_syllables": target_syl, "candidate_zh": cand_zh, "accepted": False, "reason": ",".join(sem_issues)}
+                        {"round": len(st["rewrite_history"]) + 1, "provider": fallback_provider, "direction": direction, "target_syllables": target_syl, "candidate_zh": cand_zh, "accepted": False, "reason": ",".join(sem_issues)}
                     )
                     return False, st["best_ms"]
             cand_group_zhs = [cand_zh if i == pos_in_group else s["best_zh"] for i, s in enumerate(g_states)]
             ok_coh, coh_issues = _check_group(g_states, cand_group_zhs, use_ref=True)
             if not ok_coh:
                 st["rewrite_history"].append(
-                    {"round": len(st["rewrite_history"]) + 1, "provider": "homura-9b", "direction": direction, "target_syllables": target_syl, "candidate_zh": cand_zh, "accepted": False, "reason": ",".join(coh_issues)}
+                    {"round": len(st["rewrite_history"]) + 1, "provider": fallback_provider, "direction": direction, "target_syllables": target_syl, "candidate_zh": cand_zh, "accepted": False, "reason": ",".join(coh_issues)}
                 )
                 return False, st["best_ms"]
 
@@ -1245,7 +1252,7 @@ def sync_cues_and_assemble(
             st["rewrite_history"].append(
                 {
                     "round": len(st["rewrite_history"]) + 1,
-                    "provider": "homura-9b",
+                    "provider": fallback_provider,
                     "direction": direction,
                     "target_syllables": target_syl,
                     "candidate_zh": cand_zh,
@@ -1268,7 +1275,7 @@ def sync_cues_and_assemble(
                 st["best_ms"] = cand_ms
                 st["used_homura"] = True
                 st["homura_direction"] = direction
-                st["rewrite_provider"] = "homura-9b"
+                st["rewrite_provider"] = fallback_provider
             return improved, cand_ms
 
         if st["best_ms"] > allow_w * comfort_tempo:
@@ -1302,6 +1309,7 @@ def sync_cues_and_assemble(
                     glossary=glossary,
                     glossary_data=eff_glossary_data,
                     direction="shorten",
+                    fallback_config=fallback_config,
                     prev_zh=prev_zh,
                     next_zh=next_zh,
                     tracker=tracker,
@@ -1331,6 +1339,7 @@ def sync_cues_and_assemble(
                     glossary=glossary,
                     glossary_data=eff_glossary_data,
                     direction="expand",
+                    fallback_config=fallback_config,
                     prev_zh=prev_zh,
                     next_zh=next_zh,
                     tracker=tracker,

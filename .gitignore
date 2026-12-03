@@ -19,3 +19,5 @@ jobs/
 .env.*
 .claude/settings.local.json
 .scratch/
+yt2bili.toml
+yt2bili.local.toml

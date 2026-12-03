@@ -10,9 +10,14 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
+from .config import (
+    AppConfig, StageLLMParams, load_app_config, resolve_app_llm_configs,
+    sanitize_llm_config_for_report,
+)
 from .asr import build_asr_initial_prompt, build_canonical_cues, transcribe_chunk_auto
 from .dubber import VOICE_PRESETS, resolve_voice, sync_cues_and_assemble
 from .media import (
@@ -61,11 +66,24 @@ def _log(msg: str) -> None:
     print(f"[yt2bili-proto] {msg}", file=sys.stderr, flush=True)
 
 
+def _resolve_cli_llm_configs(args: argparse.Namespace) -> tuple[LLMConfig, LLMConfig | None, LLMConfig]:
+    app = load_app_config(getattr(args, "config", None))
+    overrides: dict[str, dict[str, Any]] = {}
+    names = {f.name for f in fields(StageLLMParams)} | {
+        "base_url", "model", "api_key_env", "timeout", "user_agent",
+        "supports_temperature", "enable_thinking_false", "enabled",
+    }
+    for role, prefix in (("tier1", "llm"), ("tier2", "tier2"), ("fallback", "fallback")):
+        overrides[role] = {name: getattr(args, f"{prefix}_{name}", None) for name in names}
+    return resolve_app_llm_configs(app, overrides)
+
+
 def _resolve_cli_llm_config(
     *,
     llm_base_url: str | None = None,
     llm_model: str | None = None,
     llm_api_key_env: str | None = None,
+    app_config: AppConfig | None = None,
 ) -> LLMConfig:
     api_key: str | None = None
     if llm_api_key_env:
@@ -76,6 +94,7 @@ def _resolve_cli_llm_config(
         base_url=llm_base_url,
         api_key=api_key,
         model=llm_model,
+        app_config=app_config,
     )
 
 
@@ -85,6 +104,7 @@ def _resolve_cli_tier2_config(
     tier2_model: str | None = None,
     tier2_api_key_env: str | None = None,
     fallback_cfg: LLMConfig | None = None,
+    app_config: AppConfig | None = None,
 ) -> LLMConfig | None:
     api_key: str | None = None
     if tier2_api_key_env:
@@ -97,6 +117,7 @@ def _resolve_cli_tier2_config(
         tier2_model=tier2_model,
         fallback_base_url=fallback_cfg.base_url if fallback_cfg else None,
         fallback_api_key=fallback_cfg.api_key if fallback_cfg else None,
+        app_config=app_config,
     )
 
 
@@ -315,11 +336,13 @@ def _dub_mix_and_render(
     asr_model: str,
     use_editable: bool,
     tier2_config: LLMConfig | None = None,
+    fallback_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
     video_encoder: str = "auto",
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
+    llm_config: LLMConfig | None = None,
 ) -> dict[str, Any]:
     actual_dur_ms = int(src_info["duration_ms"])
     resolved_voice = resolve_voice(voice)
@@ -422,6 +445,7 @@ def _dub_mix_and_render(
         tts_provider=tts_provider,
         editable_overrides=overrides,
         tier2_config=tier2_config,
+        fallback_config=fallback_config,
         tracker=tracker,
         tts_concurrency=tts_concurrency,
     )
@@ -531,6 +555,13 @@ def _dub_mix_and_render(
                 llm_usage = prev_rep["llm_usage"]
         except Exception:
             llm_usage = None
+
+    if llm_config is not None or tier2_config is not None or fallback_config is not None:
+        llm_usage = dict(llm_usage or {})
+        llm_usage["config"] = {
+            name: sanitize_llm_config_for_report(cfg) if cfg is not None else None
+            for name, cfg in (("tier1", llm_config), ("tier2", tier2_config), ("fallback", fallback_config))
+        }
 
     if before_render_wait is not None:
         before_render_wait()
@@ -909,6 +940,7 @@ def _execute_chunk_stage(
     force_glossary: bool = False,
     llm_config: LLMConfig | None = None,
     tier2_config: LLMConfig | None = None,
+    fallback_config: LLMConfig | None = None,
     two_pass_reflect: bool = False,
     use_editable: bool = False,
     video_encoder: str = "auto",
@@ -929,7 +961,11 @@ def _execute_chunk_stage(
     glossary_path = job_dir / "glossary.json"
     cfg = llm_config or resolve_llm_config()
     tracker = LLMCallTracker()
-    tier2_desc = tier2_config.model if tier2_config else "Index-Homura-9B(free)"
+    tier2_desc = "Index-Homura-9B(free)"
+    if tier2_config is not None:
+        tier2_desc = tier2_config.model
+    elif fallback_config is not None:
+        tier2_desc = fallback_config.model
     _log(
         f"[{cid}] 5/8 Glossary + duration-budgeted Tier-1 ({cfg.model}) "
         f"[two_pass_reflect={two_pass_reflect}, tier2={tier2_desc}] ..."
@@ -1007,7 +1043,7 @@ def _execute_chunk_stage(
             {
                 "mode": "single_pass_budgeted",
                 "model": cfg.model,
-                "base_url": cfg.base_url,
+                "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
                 "cues": polished_cues,
             },
         )
@@ -1035,7 +1071,9 @@ def _execute_chunk_stage(
         sub_box=sub_box,
         asr_model=asr_label,
         use_editable=use_editable,
+        llm_config=cfg,
         tier2_config=tier2_config,
+        fallback_config=fallback_config,
         tracker=tracker,
         video_encoder=video_encoder,
         tts_concurrency=tts_concurrency,
@@ -1077,6 +1115,7 @@ def _run_single_chunk(
     force_glossary: bool = False,
     llm_config: LLMConfig | None = None,
     tier2_config: LLMConfig | None = None,
+    fallback_config: LLMConfig | None = None,
     two_pass_reflect: bool = False,
     use_editable: bool = False,
     full_source_path: Path | None = None,
@@ -1114,6 +1153,7 @@ def _run_single_chunk(
         force_glossary=force_glossary,
         llm_config=llm_config,
         tier2_config=tier2_config,
+        fallback_config=fallback_config,
         two_pass_reflect=two_pass_reflect,
         use_editable=use_editable,
         video_encoder=video_encoder,
@@ -1125,21 +1165,11 @@ def _run_single_chunk(
 
 
 def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
+    llm_cfg, tier2_cfg, fallback_cfg = _resolve_cli_llm_configs(args)
     job_dir = Path(args.jobs_dir) / args.job
     meta = read_json(job_dir / "meta.json")
     chunks = read_json(job_dir / "chunks.json")
     chunk = _resolve_chunk_target(chunks, args.chunk, args.range)
-    llm_cfg = _resolve_cli_llm_config(
-        llm_base_url=args.llm_base_url,
-        llm_model=args.llm_model,
-        llm_api_key_env=args.llm_api_key_env,
-    )
-    tier2_cfg = _resolve_cli_tier2_config(
-        tier2_base_url=args.tier2_base_url,
-        tier2_model=args.tier2_model,
-        tier2_api_key_env=args.tier2_api_key_env,
-        fallback_cfg=llm_cfg,
-    )
 
     return _run_single_chunk(
         job_dir,
@@ -1160,6 +1190,7 @@ def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
         force_glossary=args.force_glossary,
         llm_config=llm_cfg,
         tier2_config=tier2_cfg,
+        fallback_config=fallback_cfg,
         two_pass_reflect=args.two_pass_reflect,
         use_editable=False,
         video_encoder=args.video_encoder,
@@ -1169,6 +1200,7 @@ def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
+    llm_cfg, tier2_cfg, fallback_cfg = _resolve_cli_llm_configs(args)
     t_total = time.perf_counter()
     job_dir = Path(args.jobs_dir) / args.job
     meta = read_json(job_dir / "meta.json")
@@ -1176,18 +1208,6 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
     start = args.from_chunk
     end = args.to_chunk if args.to_chunk is not None else len(chunks) - 1
     target_chunks = chunks[start : end + 1]
-
-    llm_cfg = _resolve_cli_llm_config(
-        llm_base_url=args.llm_base_url,
-        llm_model=args.llm_model,
-        llm_api_key_env=args.llm_api_key_env,
-    )
-    tier2_cfg = _resolve_cli_tier2_config(
-        tier2_base_url=args.tier2_base_url,
-        tier2_model=args.tier2_model,
-        tier2_api_key_env=args.tier2_api_key_env,
-        fallback_cfg=llm_cfg,
-    )
 
     skip_flags: list[bool] = [
         (not args.force_rerun)
@@ -1351,6 +1371,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 force_glossary=chunk_force_glossary,
                 llm_config=llm_cfg,
                 tier2_config=tier2_cfg,
+                fallback_config=fallback_cfg,
                 two_pass_reflect=args.two_pass_reflect,
                 use_editable=False,
                 video_encoder=args.video_encoder,
@@ -1385,6 +1406,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
+    llm_cfg, tier2_cfg, fallback_cfg = _resolve_cli_llm_configs(args)
     job_dir = Path(args.jobs_dir) / args.job
     meta = read_json(job_dir / "meta.json")
     chunks = read_json(job_dir / "chunks.json")
@@ -1454,6 +1476,9 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         sub_box=args.sub_box,
         asr_model=asr_model,
         use_editable=True,
+        llm_config=llm_cfg,
+        tier2_config=tier2_cfg,
+        fallback_config=fallback_cfg,
         video_encoder=args.video_encoder,
         tts_concurrency=args.tts_concurrency,
         enable_term_notes=not getattr(args, "no_term_notes", False),
@@ -1522,6 +1547,21 @@ def _add_dub_render_flags(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_llm_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--config", default=None, help="TOML path (otherwise YT2BILI_CONFIG or ./yt2bili.toml)")
+    for prefix in ("llm", "tier2", "fallback"):
+        group = p.add_argument_group(f"{prefix} LLM overrides")
+        for name in ("base-url", "model", "api-key-env", "user-agent"):
+            group.add_argument(f"--{prefix}-{name}", default=None)
+        for name in ("timeout", "temperature"):
+            group.add_argument(f"--{prefix}-{name}", type=float, default=None)
+        for name in ("max-tokens", "max-tokens-per-cue", "max-tokens-offset", "max-tokens-cap", "retries", "max-batch-size", "max-cues-per-batch"):
+            group.add_argument(f"--{prefix}-{name}", type=int, default=None)
+        for name in ("supports-temperature", "enable-thinking-false"):
+            group.add_argument(f"--{prefix}-{name}", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--tier2-enabled", action=argparse.BooleanOptionalAction, default=None)
+
+
 def _add_render_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--asr-engine",
@@ -1539,16 +1579,7 @@ def _add_render_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-height", type=int, default=1080)
     p.add_argument("--no-scene-detect", action="store_true")
     p.add_argument("--force-glossary", action="store_true", help="Regenerate job glossary.json even if cached")
-    p.add_argument("--llm-base-url", default=None, help="Override OpenAI-compatible Tier-1 LLM base URL")
-    p.add_argument("--llm-model", default=None, help="Override Tier-1 LLM model name for glossary & bulk translation")
-    p.add_argument(
-        "--llm-api-key-env",
-        default=None,
-        help="Environment variable name holding the Tier-1 LLM API key (e.g. OPENAI_API_KEY)",
-    )
-    p.add_argument("--tier2-base-url", default=None, help="Optional Tier-2 surgical escalation LLM base URL (defaults to Tier-1 URL)")
-    p.add_argument("--tier2-model", default=None, help="Optional Tier-2 surgical model (e.g. anycodex/gpt-6.1-sol) for batched timing fixes")
-    p.add_argument("--tier2-api-key-env", default=None, help="Environment variable name holding the Tier-2 API key")
+    _add_llm_flags(p)
     p.add_argument(
         "--two-pass-reflect",
         action="store_true",
@@ -1618,6 +1649,7 @@ def main() -> None:
     p_rr.add_argument("--chunk", type=int, default=0)
     p_rr.add_argument("--range", default=None, help="Optional custom range matching an existing custom chunk dir")
     _add_dub_render_flags(p_rr)
+    _add_llm_flags(p_rr)
 
     p_st = sub.add_parser("stitch", help="Concatenate completed batches back into a zero-drift full video")
     p_st.add_argument("--job", required=True)
