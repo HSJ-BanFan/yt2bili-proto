@@ -326,6 +326,19 @@ class TestAudioCliPropagation(AudioTestCase):
             )
         self.assertIs(stage.call_args.kwargs["audio_config"], cfg)
 
+    def test_run_all_combines_toml_bgm_mode_with_clean_preset_and_consistency(self) -> None:
+        args = self.command_args()
+        args.from_chunk, args.to_chunk, args.force_rerun = 0, None, True
+        args.no_full_source, args.no_prefetch = True, True
+        args.audio_preset = "clean"
+        with patch.object(cli, "_prepare_chunk_stage", return_value={"bgm_profile": {"recommended_mode": "duck-original"}}), \
+                patch.object(cli, "_execute_chunk_stage", return_value={}) as stage, redirect_stderr(io.StringIO()):
+            cli.cmd_run_all(args)
+        self.assertEqual(stage.call_args.kwargs["bgm_mode"], "duck-original")
+        self.assertEqual(stage.call_args.kwargs["effective_bgm_mode_override"], "none")
+        self.assertEqual(stage.call_args.kwargs["audio_config"].orig_weight, 0.0)
+        self.assertFalse((self.job / "bgm_decision.json").exists())
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe required")
 class TestRealAudioMix(AudioTestCase):
