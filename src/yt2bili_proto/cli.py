@@ -43,9 +43,11 @@ from .translator import (
     LLMCallTracker,
     LLMConfig,
     VOICE_SPEECH_RATE_SPS,
+    build_global_pass0_glossary,
     enrich_chunk_glossary_before_translate,
     ensure_glossary_schema,
     extract_or_load_glossary,
+    is_glossary_frozen_for_range,
     load_story_context,
     reflect_polish_cues,
     resolve_llm_config,
@@ -276,6 +278,7 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
             "safe": sum(1 for b in boundary_report if b.get("status") != "needs_review"),
             "needs_review": sum(1 for b in boundary_report if b.get("status") == "needs_review"),
             "visual_cut_aligned": sum(1 for b in boundary_report if b.get("visual_cut_aligned")),
+            "stage2_expanded": sum(1 for b in boundary_report if b.get("search_stage") == 2),
         }
         if boundary_report
         else None,
@@ -320,6 +323,7 @@ def _dub_mix_and_render(
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
+    tier1_term_repairs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     actual_dur_ms = int(src_info["duration_ms"])
     resolved_voice = resolve_voice(voice)
@@ -639,6 +643,7 @@ def _dub_mix_and_render(
             bilingual=False,
             llm_usage=llm_usage,
             video_encoder=encoder_label,
+            tier1_term_repairs=tier1_term_repairs,
         )
     else:
         mode_lbl = "strict 2-line bilingual" if bilingual else "strict 1-line ZH"
@@ -685,6 +690,7 @@ def _dub_mix_and_render(
             bilingual=bilingual,
             llm_usage=llm_usage,
             video_encoder=encoder_label,
+            tier1_term_repairs=tier1_term_repairs,
         )
 
     outputs: dict[str, Any] = {
@@ -843,11 +849,13 @@ def _prepare_chunk_stage(
             existing_glossary = read_json(glossary_path)
         except Exception:
             existing_glossary = None
+    asr_words_path = chunk_dir / "asr_words.json"
+    had_cached_asr = asr_words_path.exists()
     init_prompt = build_asr_initial_prompt(meta, chunk, existing_glossary)
     _log(f"[{cid}] 3/8 Running ASR (engine={asr_engine}, whisper_model={asr_model}, device={asr_device}) ...")
     asr_data = transcribe_chunk_auto(
         wav_16k,
-        chunk_dir / "asr_words.json",
+        asr_words_path,
         engine=asr_engine,
         model_size=asr_model,
         language=meta.get("language") or "en",
@@ -861,22 +869,46 @@ def _prepare_chunk_stage(
     )
 
     # 4. Global DP semantic-prosodic cues + 10ms acoustic RMS edge tightening + BGM energy profiling
-    cues = build_canonical_cues(
-        asr_data,
-        chunk_duration_ms=actual_dur_ms,
-        scene_cuts_ms=scenes,
-        wav_16k=wav_16k,
-    )
-    write_json(chunk_dir / "cues.json", cues)
-    _log(f"[{cid}] 4/8 Built {len(cues)} DP-segmented semantic cues (acoustic edge tightened + word timestamps)")
+    cues_path = chunk_dir / "cues.json"
+    bgm_path = chunk_dir / "bgm_profile.json"
+    reused_cues = False
+    cues: list[dict[str, Any]] = []
+    bgm_profile: dict[str, Any] = {}
+    if had_cached_asr and cues_path.exists() and bgm_path.exists():
+        try:
+            cand_cues = read_json(cues_path)
+            cand_bgm = read_json(bgm_path)
+            if (
+                isinstance(cand_cues, list)
+                and cand_cues
+                and isinstance(cand_cues[0], dict)
+                and "sentence_id" in cand_cues[0]
+                and isinstance(cand_bgm, dict)
+            ):
+                cues = cand_cues
+                bgm_profile = cand_bgm
+                reused_cues = True
+                _log(f"[{cid}] 4/8 Reusing cached cues.json ({len(cues)} cues) & bgm_profile.json")
+        except Exception:
+            reused_cues = False
 
-    speech_spans = [(int(c["start_ms"]), int(c["end_ms"])) for c in cues]
-    bgm_profile = detect_bgm_profile(wav_16k, speech_spans)
-    write_json(chunk_dir / "bgm_profile.json", bgm_profile)
-    _log(
-        f"[{cid}]     BGM profile: bg={bgm_profile['bg_rms_db']} dBFS, speech={bgm_profile['speech_rms_db']} dBFS, "
-        f"ratio={bgm_profile['bg_to_speech_db']} dB -> recommended={bgm_profile['recommended_mode']}"
-    )
+    if not reused_cues:
+        cues = build_canonical_cues(
+            asr_data,
+            chunk_duration_ms=actual_dur_ms,
+            scene_cuts_ms=scenes,
+            wav_16k=wav_16k,
+        )
+        write_json(cues_path, cues)
+        _log(f"[{cid}] 4/8 Built {len(cues)} DP-segmented semantic cues (acoustic edge tightened + word timestamps)")
+
+        speech_spans = [(int(c["start_ms"]), int(c["end_ms"])) for c in cues]
+        bgm_profile = detect_bgm_profile(wav_16k, speech_spans)
+        write_json(bgm_path, bgm_profile)
+        _log(
+            f"[{cid}]     BGM profile: bg={bgm_profile['bg_rms_db']} dBFS, speech={bgm_profile['speech_rms_db']} dBFS, "
+            f"ratio={bgm_profile['bg_to_speech_db']} dB -> recommended={bgm_profile['recommended_mode']}"
+        )
 
     return {
         "chunk_dir": chunk_dir,
@@ -915,6 +947,7 @@ def _execute_chunk_stage(
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
+    tier1_term_repairs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Steps 5-8 (glossary + living terms + 2-layer story memory -> sync dub -> mix -> render & review)."""
     cid = chunk["chunk_id"]
@@ -944,21 +977,27 @@ def _execute_chunk_stage(
     )
     ensure_glossary_schema(glossary_data)
 
-    # Pre-Block-1 domain term discovery & 3-way classification (keep_with_note / keep / translate)
-    pre_added = enrich_chunk_glossary_before_translate(
-        cues,
-        meta=meta,
-        chunk=chunk,
-        glossary_data=glossary_data,
-        glossary_path=glossary_path,
-        llm_config=cfg,
-        tracker=tracker,
-    )
-    if pre_added:
-        summary_terms = ", ".join(
-            f"{e['source']}->{e['target']}[{e['policy']}]" for e in pre_added[:8]
+    # Pre-Block-1 domain term discovery & 4-way classification (skipped when Pass-0 global glossary is frozen)
+    if bool(glossary_data.get("frozen")) and not force_glossary:
+        _log(
+            f"[{cid}]     Using frozen glossary ({len(glossary_data.get('glossary') or {})} terms, "
+            f"scope={glossary_data.get('scope')}); skipping pre-block enrichment"
         )
-        _log(f"[{cid}]     Pre-block glossary locked {len(pre_added)} new term(s): {summary_terms}")
+    else:
+        pre_added = enrich_chunk_glossary_before_translate(
+            cues,
+            meta=meta,
+            chunk=chunk,
+            glossary_data=glossary_data,
+            glossary_path=glossary_path,
+            llm_config=cfg,
+            tracker=tracker,
+        )
+        if pre_added:
+            summary_terms = ", ".join(
+                f"{e['source']}->{e['target']}[{e['policy']}]" for e in pre_added[:8]
+            )
+            _log(f"[{cid}]     Pre-block glossary locked {len(pre_added)} new term(s): {summary_terms}")
 
     story_state_path = job_dir / "story_state.json"
     cur_idx = int(chunk.get("chunk_index", 0))
@@ -975,12 +1014,13 @@ def _execute_chunk_stage(
                 break
 
     voice_sps = VOICE_SPEECH_RATE_SPS.get(resolve_voice(voice), 4.55)
+    translated_cues_path = chunk_dir / "translated_cues.json"
     translated_cues = translate_cues_in_blocks(
         cues,
         meta=meta,
         chunk=chunk,
         glossary_data=glossary_data,
-        out_path=chunk_dir / "translated_cues.json",
+        out_path=translated_cues_path,
         glossary_path=glossary_path,
         prev_context_cues=prev_ctx,
         video_premise=video_premise,
@@ -990,6 +1030,17 @@ def _execute_chunk_stage(
         llm_config=cfg,
         tracker=tracker,
     )
+    tier1_term_repairs: list[dict[str, Any]] = []
+    if translated_cues_path.exists():
+        try:
+            tc_raw = read_json(translated_cues_path)
+            if isinstance(tc_raw, dict) and isinstance(tc_raw.get("tier1_term_repairs"), list):
+                tier1_term_repairs = list(tc_raw["tier1_term_repairs"])
+        except Exception:
+            tier1_term_repairs = []
+    if tier1_term_repairs:
+        accepted_rep = sum(1 for r in tier1_term_repairs if r.get("accepted", True))
+        _log(f"[{cid}]     Tier-1 deterministic terminology auto-repair: {accepted_rep}/{len(tier1_term_repairs)} group(s) repaired")
     if two_pass_reflect:
         polished_cues = reflect_polish_cues(
             translated_cues,
@@ -1041,6 +1092,7 @@ def _execute_chunk_stage(
         tts_concurrency=tts_concurrency,
         enable_term_notes=enable_term_notes,
         before_render_wait=before_render_wait,
+        tier1_term_repairs=tier1_term_repairs,
     )
     asr_summary: dict[str, Any] = {
         "provider": asr_data.get("provider"),
@@ -1217,6 +1269,82 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
         else:
             full_source_path = _resolve_full_source_path(job_dir, None)
 
+    # Two-Phase Pass-0 Global Glossary Blueprint (default-on for multi-chunk runs unless --no-global-glossary-pass)
+    use_global_pass0 = (not getattr(args, "no_global_glossary_pass", False)) and len(target_chunks) > 1
+    glossary_path = job_dir / "glossary.json"
+    prepped_by_pos: dict[int, dict[str, Any]] = {}
+    pass0_summary: dict[str, Any] | None = None
+    pass0_active = False
+
+    if use_global_pass0:
+        existing_gd: dict[str, Any] | None = None
+        if glossary_path.exists() and not args.force_glossary:
+            try:
+                existing_gd = ensure_glossary_schema(read_json(glossary_path))
+            except Exception:
+                existing_gd = None
+
+        if existing_gd is not None and is_glossary_frozen_for_range(existing_gd, target_chunks) and not args.force_glossary:
+            pass0_active = True
+            _log(
+                f"[Pass-0] Reusing frozen global glossary ({len(existing_gd.get('glossary') or {})} terms, "
+                f"scope={existing_gd.get('scope')})"
+            )
+            pass0_summary = {
+                "ran": False,
+                "reused_frozen": True,
+                "scope": existing_gd.get("scope"),
+                "frozen": bool(existing_gd.get("frozen")),
+                "term_count": len(existing_gd.get("glossary") or {}),
+                "frozen_range": existing_gd.get("frozen_range"),
+            }
+        elif any_pending or args.force_glossary:
+            _log(
+                f"[Pass-0 Phase 1/2] Preparing media & local ASR across {len(target_chunks)} target chunk(s) "
+                f"(chunks {start}..{end}) ..."
+            )
+            for pos, ch in enumerate(target_chunks):
+                prepped_by_pos[pos] = _prepare_chunk_stage(
+                    job_dir,
+                    ch,
+                    meta=meta,
+                    asr_engine=args.asr_engine,
+                    asr_model=args.asr_model,
+                    asr_device=args.asr_device,
+                    max_height=args.max_height,
+                    detect_scene_cuts=not args.no_scene_detect,
+                    force_glossary=bool(args.force_glossary),
+                    full_source_path=full_source_path,
+                )
+
+            _log("[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ...")
+            pass0_tracker = LLMCallTracker()
+            pass0_gd = build_global_pass0_glossary(
+                [(ch, prepped_by_pos[pos]["cues"]) for pos, ch in enumerate(target_chunks)],
+                meta=meta,
+                glossary_path=glossary_path,
+                force=bool(args.force_glossary),
+                llm_config=llm_cfg,
+                tracker=pass0_tracker,
+                from_chunk=start,
+                to_chunk=end,
+            )
+            pass0_active = True
+            pass0_usage = pass0_tracker.summary()
+            _log(
+                f"[Pass-0] Froze glossary.json ({len(pass0_gd.get('glossary') or {})} terms, "
+                f"scope={pass0_gd.get('scope')}, calls={pass0_usage['total_calls']})"
+            )
+            pass0_summary = {
+                "ran": True,
+                "reused_frozen": False,
+                "scope": pass0_gd.get("scope"),
+                "frozen": bool(pass0_gd.get("frozen")),
+                "term_count": len(pass0_gd.get("glossary") or {}),
+                "frozen_range": pass0_gd.get("frozen_range"),
+                "llm_usage": pass0_usage,
+            }
+
     t_chunks = time.perf_counter()
     results: list[dict[str, Any]] = []
     skipped_count = 0
@@ -1231,7 +1359,10 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
         if not skip_flags[i]:
             nxt = i
 
-    executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if (use_prefetch and any_pending) else None
+    need_bg_prefetch = use_prefetch and any(
+        (not skip_flags[i]) and (i not in prepped_by_pos) for i in range(len(target_chunks))
+    )
+    executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if need_bg_prefetch else None
     prefetched_futures: dict[int, Future[dict[str, Any]]] = {}
 
     try:
@@ -1273,10 +1404,14 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
 
             t_ch = time.perf_counter()
             is_first_exec = executed_count == 0
-            chunk_force_glossary = bool(args.force_glossary and is_first_exec)
+            chunk_force_glossary = bool(args.force_glossary and is_first_exec and not pass0_active)
 
             _log(f"=== Running {cid} ({ch['title']}) ===")
-            if pos in prefetched_futures:
+            if pos in prepped_by_pos:
+                was_prefetched = False
+                prefetch_wait_s = 0.0
+                prep = prepped_by_pos.pop(pos)
+            elif pos in prefetched_futures:
                 was_prefetched = True
                 fut = prefetched_futures.pop(pos)
                 t_wait = time.perf_counter()
@@ -1305,7 +1440,12 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
             # submit chunk k+1's local slice + CPU ASR prefetch to the single background thread.
             next_pos = next_pending_after[pos]
             next_fut: Future[dict[str, Any]] | None = None
-            if executor is not None and next_pos is not None and next_pos not in prefetched_futures:
+            if (
+                executor is not None
+                and next_pos is not None
+                and next_pos not in prepped_by_pos
+                and next_pos not in prefetched_futures
+            ):
                 next_ch = target_chunks[next_pos]
                 _log(
                     f"[prefetch] Scheduling background prepare (slice + ASR) for {next_ch['chunk_id']} "
@@ -1370,7 +1510,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
 
     chunks_elapsed_s = round(time.perf_counter() - t_chunks, 3)
     total_elapsed_s = round(time.perf_counter() - t_total, 3)
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "command": "run-all",
         "completed": len(results),
@@ -1382,6 +1522,9 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
         "total_elapsed_s": total_elapsed_s,
         "results": results,
     }
+    if pass0_summary is not None:
+        out_payload["glossary_pass0"] = pass0_summary
+    return out_payload
 
 
 def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
@@ -1434,6 +1577,15 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         msz = str(asr_raw.get("model_size") or "cached")
         asr_model = f"{prov}:{msz}" if prov else msz
 
+    tier1_term_repairs_rr: list[dict[str, Any]] = []
+    if translated_path.exists():
+        try:
+            tc_raw = read_json(translated_path)
+            if isinstance(tc_raw, dict) and isinstance(tc_raw.get("tier1_term_repairs"), list):
+                tier1_term_repairs_rr = list(tc_raw["tier1_term_repairs"])
+        except Exception:
+            tier1_term_repairs_rr = []
+
     _log(f"=== Re-rendering {chunk['chunk_id']} ({chunk['title']}) from cues_editable.json ===")
     res = _dub_mix_and_render(
         job_dir=job_dir,
@@ -1457,6 +1609,7 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         video_encoder=args.video_encoder,
         tts_concurrency=args.tts_concurrency,
         enable_term_notes=not getattr(args, "no_term_notes", False),
+        tier1_term_repairs=tier1_term_repairs_rr,
     )
     res["command"] = "re-render"
     return res
@@ -1607,6 +1760,11 @@ def main() -> None:
         "--no-prefetch",
         action="store_true",
         help="Disable background IO/CPU staggered prefetch of next chunk's slice + ASR",
+    )
+    p_ra.add_argument(
+        "--no-global-glossary-pass",
+        action="store_true",
+        help="Disable Pass-0 full-range ASR pre-scan and global frozen glossary blueprint",
     )
     _add_render_flags(p_ra)
 

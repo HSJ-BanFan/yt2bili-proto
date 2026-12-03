@@ -1909,6 +1909,7 @@ def verify_and_build_review_html(
     bilingual: bool = False,
     llm_usage: dict[str, Any] | None = None,
     video_encoder: str | None = None,
+    tier1_term_repairs: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Compute quantitative A/V sync report and generate upgraded self-contained browser review.html."""
     ensure_dir(chunk_dir)
@@ -1964,6 +1965,38 @@ def verify_and_build_review_html(
 
     term_notes_list = list(term_annotations or [])
     term_conflicts_list = list(glossary_data.get("term_conflicts") or [])
+    tier1_repairs_list = list(tier1_term_repairs or [])
+    tier1_repair_cnt = sum(1 for r in tier1_repairs_list if r.get("accepted", True))
+
+    glossary_scope = str(glossary_data.get("scope") or "chunk_local")
+    glossary_frozen = bool(glossary_data.get("frozen", False))
+
+    term_soft_warnings_list: list[dict[str, Any]] = []
+    if glossary_data:
+        from .translator import audit_group_terminology
+
+        grouped_cues: list[list[dict[str, Any]]] = []
+        for c in synced_cues:
+            sid = c.get("sentence_id") if c.get("sentence_id") is not None else c.get("id")
+            if grouped_cues and (grouped_cues[-1][0].get("sentence_id") if grouped_cues[-1][0].get("sentence_id") is not None else grouped_cues[-1][0].get("id")) == sid:
+                grouped_cues[-1].append(c)
+            else:
+                grouped_cues.append([c])
+        for g_cues in grouped_cues:
+            sid = g_cues[0].get("sentence_id") if g_cues[0].get("sentence_id") is not None else g_cues[0].get("id")
+            g_en = [str(c.get("en_clean") or c.get("text_en") or "") for c in g_cues]
+            g_zh = [str(c.get("final_zh") or c.get("zh_initial") or c.get("zh_draft") or "") for c in g_cues]
+            audit = audit_group_terminology(g_en, g_zh, glossary_data)
+            for det in audit.get("soft_warning_details") or []:
+                term_soft_warnings_list.append(
+                    {
+                        "sentence_id": sid,
+                        "cue_ids": [int(c["id"]) for c in g_cues if "id" in c],
+                        "source": det["source"],
+                        "target": det["target"],
+                        "reason": det["reason"],
+                    }
+                )
 
     report: dict[str, Any] = {
         "video_title": meta.get("title"),
@@ -1979,6 +2012,10 @@ def verify_and_build_review_html(
         "media": media_summary,
         "bgm_profile": bgm_profile,
         "llm_usage": llm_usage,
+        "glossary_scope": glossary_scope,
+        "glossary_frozen": glossary_frozen,
+        "tier1_term_repairs": tier1_repairs_list,
+        "term_soft_warnings": term_soft_warnings_list,
         "sync_metrics": {
             "cue_count": len(synced_cues),
             "avg_tempo": round(sum(tempos) / n, 3),
@@ -1999,6 +2036,9 @@ def verify_and_build_review_html(
             "max_zh_card_width": max_zh_card_width,
             "term_note_count": len(term_notes_list),
             "term_conflict_count": len(term_conflicts_list),
+            "tier1_term_repairs": tier1_repair_cnt,
+            "term_soft_warnings": len(term_soft_warnings_list),
+            "glossary_scope": glossary_scope,
             "bgm_profile": bgm_profile,
         },
         "term_annotations": term_notes_list,
@@ -2167,6 +2207,29 @@ def verify_and_build_review_html(
             f"<div style='font-size:12px;color:#f4c430;margin:8px 0 4px;'>术语冲突记录（已保留主表锁定译法，供复核）：</div>"
             f"<div>{conf_items}</div>"
         )
+    tier1_repairs_html = ""
+    if tier1_repairs_list:
+        rep_items = "".join(
+            f"<span class='pill' style='border-color:#1f6feb;color:#79c0ff;'>G{html.escape(str(r.get('sentence_id', '')))} "
+            f"({html.escape(', '.join(str(x) for x in (r.get('issues') or [])))}): "
+            f"{'已修复' if r.get('accepted', True) else '未采纳'}</span>"
+            for r in tier1_repairs_list
+        )
+        tier1_repairs_html = (
+            f"<div style='font-size:12px;color:#79c0ff;margin:8px 0 4px;'>Tier-1 术语自动修复记录（共 {len(tier1_repairs_list)} 组，采纳 {tier1_repair_cnt} 组）：</div>"
+            f"<div>{rep_items}</div>"
+        )
+    soft_warnings_html = ""
+    if term_soft_warnings_list:
+        sw_items = "".join(
+            f"<span class='pill' style='border-color:#9e6a03;color:#f4c430;'>G{html.escape(str(sw.get('sentence_id', '')))}: "
+            f"{html.escape(str(sw.get('source', '')))} → 期望 {html.escape(str(sw.get('target', '')))}</span>"
+            for sw in term_soft_warnings_list
+        )
+        soft_warnings_html = (
+            f"<div style='font-size:12px;color:#f4c430;margin:8px 0 4px;'>软性术语提示（共 {len(term_soft_warnings_list)} 条，时长改写允许词性转换）：</div>"
+            f"<div>{sw_items}</div>"
+        )
 
     m = report["sync_metrics"]
     fill_card_cls = "val-ok" if m["avg_fill_pct"] >= 85.0 else ("val-warn" if m["avg_fill_pct"] >= 75.0 else "val-bad")
@@ -2314,9 +2377,11 @@ def verify_and_build_review_html(
   </div>
 
   <div class="glossary">
-    <div style="font-size:13px;color:#8b949e;margin-bottom:6px;">全片共享术语表（风格：{html.escape(str(glossary_data.get('style', '')))}）</div>
+    <div style="font-size:13px;color:#8b949e;margin-bottom:6px;">全片共享术语表（作用域：{html.escape(glossary_scope)}{' · 已冻结' if glossary_frozen else ''} · 风格：{html.escape(str(glossary_data.get('style', '')))}）</div>
     {glossary_pills}
     {term_notes_html}
+    {tier1_repairs_html}
+    {soft_warnings_html}
     {term_conflicts_html}
   </div>
 

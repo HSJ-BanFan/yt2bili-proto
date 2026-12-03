@@ -20,6 +20,7 @@ import numpy as np
 from .translator import (
     LLMCallTracker,
     LLMConfig,
+    audit_group_terminology,
     batch_rewrite_cues_tier2,
     batch_rewrite_groups_tier2,
     check_group_coherence,
@@ -1342,10 +1343,17 @@ def sync_cues_and_assemble(
                 if base_w * min_fill_ratio <= st["best_ms"] <= allow_w * 1.04:
                     break
 
-    # Final group coherence audit (used for honest needs_review signaling)
+    # Final group coherence & tiered terminology audit (used for honest needs_review + soft warnings)
     final_group_coherence: dict[int, tuple[bool, list[str]]] = {}
+    final_group_soft_warnings: dict[int, list[dict[str, Any]]] = {}
     for g_idx, g_states in enumerate(groups):
         final_group_coherence[g_idx] = _check_group(g_states, use_ref=False)
+        t_audit = audit_group_terminology(
+            [s["en_clean"] for s in g_states],
+            [s["best_zh"] for s in g_states],
+            eff_glossary_data,
+        )
+        final_group_soft_warnings[g_idx] = list(t_audit.get("soft_warning_details") or [])
 
     # Phase 3: Parallel pitch-preserving FFmpeg rubberband (0.88x ~ 1.18x) & finalize cue metadata in exact order
     phase3_plans: list[dict[str, Any]] = []
@@ -1434,6 +1442,7 @@ def sync_cues_and_assemble(
 
         g_idx, _ = group_idx_by_cid[st["cid"]]
         grp_coh_ok, grp_coh_issues = final_group_coherence[g_idx]
+        grp_soft_warnings = list(final_group_soft_warnings.get(g_idx) or [])
 
         fill_ratio = round(final_ms / max(1, base_window_ms), 3)
         underflow_ms = max(0, base_window_ms - final_ms)
@@ -1500,6 +1509,7 @@ def sync_cues_and_assemble(
                 "timing_overflow": timing_overflow,
                 "group_coherence_ok": grp_coh_ok,
                 "group_coherence_issues": list(grp_coh_issues),
+                "term_soft_warnings": grp_soft_warnings,
                 "needs_review": False,
                 "infeasible_reason": "",
                 "sync_status": status,

@@ -610,6 +610,58 @@ def _infer_term_policy(source: str, target: str, note: str = "") -> str:
     return "translate"
 
 
+def _infer_term_strictness(source: str, policy: str, explicit: str | None = None) -> str:
+    """Resolve term gate strictness ('hard' or 'soft') with safe backward-compatible defaults.
+
+    - ``keep_with_note`` and ``keep`` are always ``hard``.
+    - Multi-word ``translate`` phrases (2+ words) default to ``hard``.
+    - Single-word general ``translate`` terms default to ``soft`` unless explicitly marked ``hard``.
+    """
+    pol = str(policy or "translate").strip().lower()
+    if pol in ("keep_with_note", "keep"):
+        return "hard"
+    if explicit is not None:
+        exp_norm = str(explicit).strip().lower()
+        if exp_norm in ("hard", "soft"):
+            return exp_norm
+    words = [w for w in str(source or "").strip().split() if w]
+    if len(words) >= 2:
+        return "hard"
+    return "soft"
+
+
+def is_glossary_frozen_for_range(
+    glossary_data: dict[str, Any] | None,
+    target_chunks: list[dict[str, Any]] | None = None,
+) -> bool:
+    """Return True if glossary_data is globally frozen and covers target_chunks (if specified)."""
+    if not isinstance(glossary_data, dict) or not bool(glossary_data.get("frozen")):
+        return False
+    if str(glossary_data.get("scope") or "") != "global_pass0":
+        return False
+    if not target_chunks:
+        return True
+    frozen_range = glossary_data.get("frozen_range")
+    if not isinstance(frozen_range, dict):
+        return True
+    chunk_ids = frozen_range.get("chunk_ids")
+    if isinstance(chunk_ids, list) and chunk_ids:
+        covered = {str(x) for x in chunk_ids}
+        needed = {str(ch.get("chunk_id") or "") for ch in target_chunks if ch.get("chunk_id")}
+        if needed and needed.issubset(covered):
+            return True
+        return False
+    if "from_chunk" in frozen_range and "to_chunk" in frozen_range:
+        try:
+            f_lo = int(frozen_range["from_chunk"])
+            f_hi = int(frozen_range["to_chunk"])
+            indices = [int(ch.get("chunk_index", 0)) for ch in target_chunks]
+            return bool(indices) and min(indices) >= f_lo and max(indices) <= f_hi
+        except (TypeError, ValueError):
+            return False
+    return True
+
+
 def ensure_glossary_schema(glossary_data: dict[str, Any] | None) -> dict[str, Any]:
     """Upgrade a glossary dict in place to schema v2 while preserving full backward compatibility."""
     if not isinstance(glossary_data, dict):
@@ -633,10 +685,12 @@ def ensure_glossary_schema(glossary_data: dict[str, Any] | None) -> dict[str, An
             continue
         kn = _norm_term_key(kk)
         if kn not in existing_entry_keys:
+            pol = _infer_term_policy(kk, vv)
             term_entries[kk] = {
                 "source": kk,
                 "target": vv,
-                "policy": _infer_term_policy(kk, vv),
+                "policy": pol,
+                "strictness": _infer_term_strictness(kk, pol),
                 "note": "",
                 "aliases": [],
                 "status": "confirmed",
@@ -649,18 +703,27 @@ def ensure_glossary_schema(glossary_data: dict[str, Any] | None) -> dict[str, An
                 ent.setdefault("source", existing_entry_keys[kn])
                 ent.setdefault("target", vv)
                 ent.setdefault("policy", _infer_term_policy(kk, vv, str(ent.get("note") or "")))
+                ent["strictness"] = _infer_term_strictness(
+                    str(ent.get("source") or kk),
+                    str(ent.get("policy") or "translate"),
+                    ent.get("strictness"),
+                )
                 ent.setdefault("note", "")
                 ent.setdefault("aliases", [])
                 ent.setdefault("status", "confirmed")
                 ent.setdefault("first_chunk", "")
 
-    # Sync confirmed term_entries back into flat glossary map
+    # Sync confirmed term_entries back into flat glossary map and normalize strictness
     flat_lower = {_norm_term_key(k): k for k in glossary}
     for k, ent in list(term_entries.items()):
         if not isinstance(ent, dict):
             continue
-        status = str(ent.get("status") or "confirmed")
+        src = str(ent.get("source") or k)
         tgt = str(ent.get("target") or "").strip()
+        pol = str(ent.get("policy") or _infer_term_policy(src, tgt, str(ent.get("note") or "")))
+        ent["policy"] = pol
+        ent["strictness"] = _infer_term_strictness(src, pol, ent.get("strictness"))
+        status = str(ent.get("status") or "confirmed")
         if status == "confirmed" and tgt:
             kn = _norm_term_key(k)
             if kn not in flat_lower:
@@ -669,6 +732,8 @@ def ensure_glossary_schema(glossary_data: dict[str, Any] | None) -> dict[str, An
 
     if not isinstance(glossary_data.get("term_conflicts"), list):
         glossary_data["term_conflicts"] = []
+    glossary_data.setdefault("scope", "chunk_local")
+    glossary_data["frozen"] = bool(glossary_data.get("frozen", False))
     glossary_data["schema_version"] = GLOSSARY_SCHEMA_V
     glossary_data["revision"] = max(1, int(glossary_data.get("revision") or 1))
     return glossary_data
@@ -693,11 +758,14 @@ def _iter_glossary_entries(
             tgt = str(ent.get("target") or "").strip()
             if not tgt:
                 continue
+            src = str(ent.get("source") or k)
+            pol = str(ent.get("policy") or _infer_term_policy(src, tgt, str(ent.get("note") or "")))
             entries.append(
                 {
-                    "source": str(ent.get("source") or k),
+                    "source": src,
                     "target": tgt,
-                    "policy": str(ent.get("policy") or _infer_term_policy(k, tgt, str(ent.get("note") or ""))),
+                    "policy": pol,
+                    "strictness": _infer_term_strictness(src, pol, ent.get("strictness")),
                     "note": str(ent.get("note") or "").strip(),
                     "aliases": [str(a).strip() for a in (ent.get("aliases") or []) if str(a).strip()],
                     "status": status,
@@ -714,11 +782,13 @@ def _iter_glossary_entries(
         kk = k.strip()
         vv = v.strip()
         if kk and vv:
+            pol = _infer_term_policy(kk, vv)
             out.append(
                 {
                     "source": kk,
                     "target": vv,
-                    "policy": _infer_term_policy(kk, vv),
+                    "policy": pol,
+                    "strictness": _infer_term_strictness(kk, pol),
                     "note": "",
                     "aliases": [],
                     "status": "confirmed",
@@ -788,6 +858,52 @@ def match_terms_in_text(
     return results
 
 
+def project_glossary_for_text(
+    text_en: str,
+    glossary_or_data: dict[str, Any] | None,
+    *,
+    include_proposed: bool = False,
+) -> dict[str, Any]:
+    """Project a full glossary down to only entries actually matched in ``text_en``."""
+    domain = str(glossary_or_data.get("domain") or "") if isinstance(glossary_or_data, dict) else ""
+    style = str(glossary_or_data.get("style") or "") if isinstance(glossary_or_data, dict) else ""
+    matched = match_terms_in_text(text_en, glossary_or_data, include_proposed=include_proposed)
+    if not matched:
+        return {"domain": domain, "style": style, "glossary": {}, "term_entries": {}}
+    term_entries: dict[str, dict[str, Any]] = {}
+    flat: dict[str, str] = {}
+    for ent in matched:
+        src = ent["source"]
+        flat[src] = ent["target"]
+        term_entries[src] = {
+            "source": src,
+            "target": ent["target"],
+            "policy": ent.get("policy", "translate"),
+            "strictness": ent.get("strictness", _infer_term_strictness(src, ent.get("policy", "translate"))),
+            "note": ent.get("note", ""),
+            "aliases": list(ent.get("aliases") or []),
+            "status": ent.get("status", "confirmed"),
+            "first_chunk": ent.get("first_chunk", ""),
+        }
+    return {
+        "domain": domain,
+        "style": style,
+        "glossary": flat,
+        "term_entries": term_entries,
+    }
+
+
+def format_glossary_for_text(
+    text_en: str,
+    glossary_or_data: dict[str, Any] | None,
+    *,
+    include_proposed: bool = False,
+) -> str:
+    """Format scoped glossary instructions containing only terms matched in ``text_en``."""
+    projected = project_glossary_for_text(text_en, glossary_or_data, include_proposed=include_proposed)
+    return _format_glossary_lines(projected)
+
+
 def _target_present_in_zh(target: str, zh_text: str) -> bool:
     """Check whether canonical ``target`` is faithfully present in Chinese text."""
     tgt = unicodedata.normalize("NFKC", str(target or "")).strip()
@@ -800,35 +916,53 @@ def _target_present_in_zh(target: str, zh_text: str) -> bool:
     return tgt in zh
 
 
-def check_group_terminology(
+def audit_group_terminology(
     group_en_list: list[str],
     group_zh_list: list[str],
     glossary_or_data: dict[str, Any] | None,
     *,
     ref_zh_list: list[str] | None = None,
-) -> tuple[bool, list[str]]:
-    """Deterministic terminology enforcement gate for a sentence_id group.
+) -> dict[str, Any]:
+    """Tiered deterministic terminology audit for a sentence_id group.
 
-    Verifies that every confirmed glossary term matched in ``group_en_list`` keeps its exact
-    canonical ``target`` somewhere in ``group_zh_list``, and that ``keep_with_note`` terms do
-    not leak inline parenthetical explanations into spoken TTS text.
+    Returns ``{"ok": bool, "hard_issues": [...], "soft_warnings": [...], "soft_warning_details": [...]}``.
+    - ``hard`` entries (``keep_with_note``, ``keep``, multi-word ``translate``, or explicitly hard entries)
+      block via ``hard_issues`` on missing target or inline parenthetical gloss.
+    - ``soft`` entries (single-word general ``translate``) emit non-blocking ``soft_warnings`` so
+      natural POS shifts during timing rewrites are logged without causing overflow loops.
     """
     if not glossary_or_data:
-        return True, []
+        return {"ok": True, "hard_issues": [], "soft_warnings": [], "soft_warning_details": []}
 
     combined_en = " ".join(str(x or "") for x in group_en_list)
     combined_zh = " ".join(str(x or "") for x in group_zh_list)
     matched = match_terms_in_text(combined_en, glossary_or_data, include_proposed=False)
     if not matched:
-        return True, []
+        return {"ok": True, "hard_issues": [], "soft_warnings": [], "soft_warning_details": []}
 
-    issues: list[str] = []
+    hard_issues: list[str] = []
+    soft_warnings: list[str] = []
+    soft_warning_details: list[dict[str, Any]] = []
     for ent in matched:
         src = ent["source"]
         tgt = ent["target"]
         policy = ent.get("policy", "translate")
+        strictness = str(ent.get("strictness") or _infer_term_strictness(src, policy))
         if not _target_present_in_zh(tgt, combined_zh):
-            issues.append(f"term_missing:{src}->{tgt}")
+            if strictness == "hard":
+                hard_issues.append(f"term_missing:{src}->{tgt}")
+            else:
+                reason = f"term_soft_missing:{src}->{tgt}"
+                soft_warnings.append(reason)
+                soft_warning_details.append(
+                    {
+                        "source": src,
+                        "target": tgt,
+                        "policy": policy,
+                        "strictness": strictness,
+                        "reason": reason,
+                    }
+                )
             continue
         if policy == "keep_with_note" and tgt.isascii():
             # Prevent inline parenthetical Chinese glosses in spoken text (notes belong only in ASS NOTE layer)
@@ -837,9 +971,40 @@ def check_group_terminology(
                 re.IGNORECASE,
             )
             if inline_pat.search(combined_zh):
-                issues.append(f"term_inline_gloss:{src}")
+                hard_issues.append(f"term_inline_gloss:{src}")
 
-    return len(issues) == 0, issues
+    return {
+        "ok": len(hard_issues) == 0,
+        "hard_issues": hard_issues,
+        "soft_warnings": soft_warnings,
+        "soft_warning_details": soft_warning_details,
+    }
+
+
+def check_group_terminology(
+    group_en_list: list[str],
+    group_zh_list: list[str],
+    glossary_or_data: dict[str, Any] | None,
+    *,
+    ref_zh_list: list[str] | None = None,
+    soft_warnings_out: list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Deterministic terminology enforcement gate for a sentence_id group.
+
+    Verifies that every hard-strictness confirmed glossary term matched in ``group_en_list`` keeps
+    its exact canonical ``target`` somewhere in ``group_zh_list``, and that ``keep_with_note`` terms
+    do not leak inline parenthetical explanations into spoken TTS text. Soft-strictness misses are
+    optionally appended to ``soft_warnings_out`` without blocking.
+    """
+    audit = audit_group_terminology(
+        group_en_list,
+        group_zh_list,
+        glossary_or_data,
+        ref_zh_list=ref_zh_list,
+    )
+    if soft_warnings_out is not None and audit["soft_warnings"]:
+        soft_warnings_out.extend(audit["soft_warnings"])
+    return bool(audit["ok"]), list(audit["hard_issues"])
 
 
 _META_PREFIX_WORDS = {
@@ -886,20 +1051,7 @@ def _canonical_phrase_key(phrase: str) -> str:
     return " ".join(_canonical_sing_word(p) for p in parts)
 
 
-def recall_chunk_term_candidates(
-    cues: list[dict[str, Any]],
-    glossary_data: dict[str, Any] | None = None,
-    *,
-    max_candidates: int = 18,
-) -> list[dict[str, Any]]:
-    """Stage 1: Local deterministic candidate term recall across ALL cues of a chunk before Block 1.
-
-    Combines bursty unigrams/bigrams/trigrams, definitional discourse patterns (``called X``,
-    ``new term X``), and code/filename/acronym tokens without any LLM calls.
-    """
-    if not cues:
-        return []
-
+def _existing_glossary_keys(glossary_data: dict[str, Any] | None) -> set[str]:
     gd = ensure_glossary_schema(dict(glossary_data or {}))
     existing_keys: set[str] = set()
     for ent in _iter_glossary_entries(gd, include_proposed=True):
@@ -908,13 +1060,19 @@ def recall_chunk_term_candidates(
         for a in ent.get("aliases") or []:
             existing_keys.add(_norm_term_key(a))
             existing_keys.add(_canonical_phrase_key(a))
-        # Also mark singular/plural forms as covered
         src_low = _norm_term_key(ent["source"])
         if src_low.endswith("s") and len(src_low) > 4:
             existing_keys.add(src_low[:-1])
         else:
             existing_keys.add(src_low + "s")
+    return existing_keys
 
+
+def _collect_cue_term_signals(
+    cues: list[dict[str, Any]],
+    existing_keys: set[str],
+) -> dict[str, Any]:
+    """Deterministically collect unigram, 2-3gram, definitional, and code/filename signals from cues."""
     unigram_counts: Counter[str] = Counter()
     unigram_display: dict[str, Counter[str]] = {}
     ngram_counts: Counter[str] = Counter()
@@ -923,13 +1081,10 @@ def recall_chunk_term_candidates(
     code_hits: Counter[str] = Counter()
     examples_by_key: dict[str, list[str]] = {}
 
-    def _canonical_sing(tok: str) -> str:
-        return _canonical_sing_word(tok)
-
     def _add_example(key: str, sent: str) -> None:
         arr = examples_by_key.setdefault(key, [])
         clean_s = sent.strip()
-        if clean_s and clean_s not in arr and len(arr) < 2:
+        if clean_s and clean_s not in arr and len(arr) < 3:
             arr.append(clean_s[:160])
 
     token_re = re.compile(r"[A-Za-z][A-Za-z0-9_.\-']*")
@@ -954,7 +1109,6 @@ def recall_chunk_term_candidates(
         for m in _DEF_PATTERN_RE.finditer(txt):
             raw_phrase = re.sub(r"\s+", " ", m.group(1).strip(" .,:;\"'"))
             words = [w for w in raw_phrase.split() if w]
-            # Trim leading/trailing stopwords and leading meta-framing nouns ("term thumbnail" -> "thumbnail")
             while words and (words[0].lower() in _TERM_RECALL_STOPWORDS or words[0].lower() in _META_PREFIX_WORDS):
                 words.pop(0)
             while words and words[-1].lower() in _TERM_RECALL_STOPWORDS:
@@ -978,7 +1132,7 @@ def recall_chunk_term_candidates(
             low = tok.lower()
             if low in _TERM_RECALL_STOPWORDS or len(low) < 3:
                 continue
-            ck = _canonical_sing(low)
+            ck = _canonical_sing_word(low)
             if ck in _TERM_RECALL_STOPWORDS or ck in existing_keys:
                 continue
             unigram_counts[ck] += 1
@@ -994,8 +1148,7 @@ def recall_chunk_term_candidates(
                     continue
                 if n_len == 3 and lows[1] in _TERM_RECALL_STOPWORDS and lows[1] not in ("to", "of", "in"):
                     continue
-                # Canonicalize plural/possessive across ALL tokens in the phrase so "thumbnails diagram" == "thumbnail diagram"
-                canon_parts = [_canonical_sing(w) for w in lows]
+                canon_parts = [_canonical_sing_word(w) for w in lows]
                 pk = " ".join(canon_parts)
                 if not pk or pk in existing_keys:
                     continue
@@ -1007,6 +1160,41 @@ def recall_chunk_term_candidates(
                 ]
                 ngram_display.setdefault(pk, Counter())[" ".join(disp_parts)] += 1
                 _add_example(pk, txt)
+
+    return {
+        "unigram_counts": unigram_counts,
+        "unigram_display": unigram_display,
+        "ngram_counts": ngram_counts,
+        "ngram_display": ngram_display,
+        "def_hits": def_hits,
+        "code_hits": code_hits,
+        "examples_by_key": examples_by_key,
+    }
+
+
+def recall_chunk_term_candidates(
+    cues: list[dict[str, Any]],
+    glossary_data: dict[str, Any] | None = None,
+    *,
+    max_candidates: int = 18,
+) -> list[dict[str, Any]]:
+    """Stage 1: Local deterministic candidate term recall across ALL cues of a chunk before Block 1.
+
+    Combines bursty unigrams/bigrams/trigrams, definitional discourse patterns (``called X``,
+    ``new term X``), and code/filename/acronym tokens without any LLM calls.
+    """
+    if not cues:
+        return []
+
+    existing_keys = _existing_glossary_keys(glossary_data)
+    sig = _collect_cue_term_signals(cues, existing_keys)
+    unigram_counts: Counter[str] = sig["unigram_counts"]
+    unigram_display: dict[str, Counter[str]] = sig["unigram_display"]
+    ngram_counts: Counter[str] = sig["ngram_counts"]
+    ngram_display: dict[str, Counter[str]] = sig["ngram_display"]
+    def_hits: Counter[str] = sig["def_hits"]
+    code_hits: Counter[str] = sig["code_hits"]
+    examples_by_key: dict[str, list[str]] = sig["examples_by_key"]
 
     scored: list[dict[str, Any]] = []
     seen_out: set[str] = set()
@@ -1055,12 +1243,10 @@ def recall_chunk_term_candidates(
         cnt = unigram_counts.get(uk, 0)
         c_cnt = code_hits.get(uk, 0)
         d_cnt = def_hits.get(uk, 0)
-        # Keep unigram if frequent standalone (>=3), definitional, or code/filename token (>=1 for file/snake/camel, >=2 for acronym)
         disp = unigram_display.get(uk, Counter()).most_common(1)[0][0] if uk in unigram_display else uk
         is_file_or_ident = bool("." in disp or "_" in disp or re.search(r"[a-z][A-Z]", disp))
         if not (cnt >= 3 or d_cnt >= 1 or (is_file_or_ident and c_cnt >= 1) or c_cnt >= 2):
             continue
-        # Suppress unigram that ONLY appears as part of a recalled multi-word phrase (no standalone occurrences)
         standalone_est = max(0, cnt - phrase_freq_by_word.get(uk, 0))
         if phrase_freq_by_word.get(uk, 0) >= 2 and standalone_est < 2 and d_cnt == 0 and not is_file_or_ident:
             continue
@@ -1086,6 +1272,504 @@ def recall_chunk_term_candidates(
     return scored[:max_candidates]
 
 
+def _normalize_chunks_cues_input(
+    chunks_cues: (
+        list[tuple[Any, list[dict[str, Any]]]]
+        | dict[str, list[dict[str, Any]]]
+        | list[list[dict[str, Any]]]
+    ),
+) -> list[tuple[str, list[dict[str, Any]]]]:
+    if isinstance(chunks_cues, dict):
+        return [(str(k), list(v or [])) for k, v in chunks_cues.items()]
+    out: list[tuple[str, list[dict[str, Any]]]] = []
+    for idx, item in enumerate(chunks_cues or []):
+        if isinstance(item, tuple) and len(item) == 2:
+            head, cues = item
+            cid = str(head.get("chunk_id") if isinstance(head, dict) else head or f"chunk_{idx:03d}")
+            out.append((cid, list(cues or [])))
+        elif isinstance(item, dict) and "cues" in item:
+            out.append((str(item.get("chunk_id") or f"chunk_{idx:03d}"), list(item.get("cues") or [])))
+        elif isinstance(item, list):
+            out.append((f"chunk_{idx:03d}", list(item)))
+    return out
+
+
+def recall_global_term_candidates(
+    chunks_cues: (
+        list[tuple[Any, list[dict[str, Any]]]]
+        | dict[str, list[dict[str, Any]]]
+        | list[list[dict[str, Any]]]
+    ),
+    glossary_data: dict[str, Any] | None = None,
+    *,
+    max_candidates: int = 48,
+) -> list[dict[str, Any]]:
+    """Pass-0 global deterministic candidate recall across all chunks' cues.
+
+    Scores candidates by cross-chunk document frequency (``doc_freq``), total corpus frequency,
+    per-chunk local burstiness (``max_chunk_freq``), definitional patterns, and code/filename tokens.
+    """
+    chunk_pairs = _normalize_chunks_cues_input(chunks_cues)
+    if not chunk_pairs:
+        return []
+
+    existing_keys = _existing_glossary_keys(glossary_data)
+
+    uni_total: Counter[str] = Counter()
+    uni_df: Counter[str] = Counter()
+    uni_burst: Counter[str] = Counter()
+    uni_display: dict[str, Counter[str]] = {}
+
+    ng_total: Counter[str] = Counter()
+    ng_df: Counter[str] = Counter()
+    ng_burst: Counter[str] = Counter()
+    ng_display: dict[str, Counter[str]] = {}
+
+    def_total: Counter[str] = Counter()
+    code_total: Counter[str] = Counter()
+    examples_by_key: dict[str, list[str]] = {}
+
+    for _, cues in chunk_pairs:
+        if not cues:
+            continue
+        sig = _collect_cue_term_signals(cues, existing_keys)
+        for k, cnt in sig["unigram_counts"].items():
+            uni_total[k] += cnt
+            uni_df[k] += 1
+            if cnt > uni_burst[k]:
+                uni_burst[k] = cnt
+        for k, disp_c in sig["unigram_display"].items():
+            uni_display.setdefault(k, Counter()).update(disp_c)
+        for k, cnt in sig["ngram_counts"].items():
+            ng_total[k] += cnt
+            ng_df[k] += 1
+            if cnt > ng_burst[k]:
+                ng_burst[k] = cnt
+        for k, disp_c in sig["ngram_display"].items():
+            ng_display.setdefault(k, Counter()).update(disp_c)
+        for k, cnt in sig["def_hits"].items():
+            def_total[k] += cnt
+        for k, cnt in sig["code_hits"].items():
+            code_total[k] += cnt
+            if k not in sig["unigram_counts"]:
+                uni_df[k] += 1
+            if cnt > uni_burst[k]:
+                uni_burst[k] = cnt
+        for k, exs in sig["examples_by_key"].items():
+            arr = examples_by_key.setdefault(k, [])
+            for ex in exs:
+                if ex not in arr and len(arr) < 3:
+                    arr.append(ex)
+
+    scored: list[dict[str, Any]] = []
+    seen_out: set[str] = set()
+
+    # 1) Multi-word phrases: recurring across >=2 chunks, locally bursty (>=2), or definitional
+    recalled_phrases: list[tuple[str, int]] = []
+    for pk, tot in ng_total.items():
+        df = ng_df.get(pk, 0)
+        d_cnt = def_total.get(pk, 0)
+        if df >= 2 or tot >= 2 or d_cnt >= 1:
+            recalled_phrases.append((pk, tot))
+    for pk, d_cnt in def_total.items():
+        if pk not in ng_total and " " in pk and d_cnt >= 1:
+            recalled_phrases.append((pk, max(1, ng_total.get(pk, 0))))
+
+    for pk, tot in recalled_phrases:
+        if pk in existing_keys or pk in seen_out:
+            continue
+        disp = ng_display.get(pk, Counter()).most_common(1)[0][0] if pk in ng_display else pk
+        df = max(1, ng_df.get(pk, 0))
+        burst = max(1, ng_burst.get(pk, 0))
+        d_cnt = def_total.get(pk, 0)
+        signals = [f"freq={tot}", f"chunks={df}", f"burst={burst}"]
+        if d_cnt > 0:
+            signals.append(f"definitional={d_cnt}")
+        score = tot * 1.8 + (df ** 1.4) * 3.5 + burst * 1.4 + d_cnt * 5.0 + 1.2
+        scored.append(
+            {
+                "term": disp,
+                "key": pk,
+                "freq": int(tot),
+                "doc_freq": int(df),
+                "max_chunk_freq": int(burst),
+                "score": round(score, 2),
+                "signals": signals,
+                "examples": examples_by_key.get(pk, [])[:2],
+            }
+        )
+        seen_out.add(pk)
+
+    # 2) Unigrams & code/filename/acronym tokens
+    phrase_freq_by_word: Counter[str] = Counter()
+    for pk, tot in recalled_phrases:
+        for w in pk.split():
+            phrase_freq_by_word[w] += tot
+
+    all_uni_keys = set(uni_total.keys()) | set(code_total.keys()) | {k for k in def_total if " " not in k}
+    for uk in all_uni_keys:
+        if uk in existing_keys or uk in seen_out:
+            continue
+        tot = uni_total.get(uk, 0)
+        c_cnt = code_total.get(uk, 0)
+        d_cnt = def_total.get(uk, 0)
+        df = max(1, uni_df.get(uk, 0))
+        burst = max(1, uni_burst.get(uk, 0))
+        disp = uni_display.get(uk, Counter()).most_common(1)[0][0] if uk in uni_display else uk
+        is_file_or_ident = bool("." in disp or "_" in disp or re.search(r"[a-z][A-Z]", disp))
+        if not (
+            (is_file_or_ident and c_cnt >= 1)
+            or d_cnt >= 1
+            or c_cnt >= 2
+            or df >= 2
+            or burst >= 3
+        ):
+            continue
+        standalone_est = max(0, tot - phrase_freq_by_word.get(uk, 0))
+        if phrase_freq_by_word.get(uk, 0) >= 2 and standalone_est < 2 and d_cnt == 0 and not is_file_or_ident:
+            continue
+        eff_tot = max(tot, c_cnt)
+        signals = [f"freq={eff_tot}", f"chunks={df}", f"burst={burst}"]
+        if d_cnt > 0:
+            signals.append(f"definitional={d_cnt}")
+        if c_cnt > 0:
+            signals.append(f"code_or_acronym={c_cnt}")
+        score = eff_tot * 1.2 + (df ** 1.4) * 3.2 + burst * 1.2 + d_cnt * 5.0 + (3.5 if is_file_or_ident else 0.0)
+        scored.append(
+            {
+                "term": disp,
+                "key": uk,
+                "freq": int(eff_tot),
+                "doc_freq": int(df),
+                "max_chunk_freq": int(burst),
+                "score": round(score, 2),
+                "signals": signals,
+                "examples": examples_by_key.get(uk, [])[:2],
+            }
+        )
+        seen_out.add(uk)
+
+    scored.sort(key=lambda x: (-x["score"], -x["doc_freq"], -x["freq"], x["term"]))
+    return scored[:max_candidates]
+
+
+_GLOSSARY_CLASSIFY_RULES_PROMPT = """分类规则（严格遵守）：
+1. **`keep_with_note`（A类：核心领域实体 / 代码概念 / 文件名 / 项目自定义专名）**：
+   - 例如 `diagram`、`diagram snapshot`、`active diagram`、`glossary.md`、`restore to head`、`skills` 等在本视频中被当作核心领域模型、对象实体或代码符号讨论的词；
+   - **`target` 必须保留英文原词**（配音和底部双语字幕直接说/写英文，不翻成中文）；
+   - **`note` 给 1 句精炼中文画面译注（6~18 个汉字）**，仅用于屏幕角落 ASS 浮层视觉注释（绝不让配音朗读），讲清它在本视频语境里指什么（例如 `"本项目的可视化设计图对象"`、`"当前图表的不可变快照版本"`）；
+   - `strictness` 必须为 `"hard"`；若上下文语义清晰则 `status="confirmed"`，否则 `status="proposed"`。
+2. **`keep`（通用行业缩写 / 产品与人名品牌）**：
+   - 例如 `AI`、`PR`、`API`、`CLI`、`YouTube`、`GitHub`、`Claude` 等观众早已熟知的英文缩写或品牌名；
+   - `target` 保留英文，`note` 留空 `""`（避免在画面上刷屏解释常识缩写），`strictness` 为 `"hard"`。
+3. **`translate`（B类：适合自然中文口语本土化的非代码普通概念词）**：
+   - **最短核心词素原则（极其重要）**：必须优先采用 **2~3 字最短核心中文词素**，绝不锁死冗长四字名词化后缀，确保兼容中英文名词与动词转换（例如 `prototype` -> `"原型"` 而非 `"原型设计"`，这样“三个原型”与“搭个原型”都自然合规；`thumbnail` -> `"封面图"`；`clip` -> `"切片"`；`grilling session` -> `"深度盘问"`；`glossary` -> `"术语表"`）；
+   - `target` 给唯一干净中文口语译法（禁止括号/斜杠），`note` 留空 `""`，`status="confirmed"`；
+   - `strictness`：2个词及以上的固定短语（如 `grilling session`、`stacked diffs`、`plan mode`、`smart zone`）填 `"hard"`；单词普通概念词填 `"soft"`（仅极少不能被英文替代的核心术语名词如 `glossary` 可填 `"hard"`）。
+4. **`ignore`（C类：普通日常动词/形容词/只出现一次的偶发泛化词/不值得锁定的词，如 `background`、`thing`、`kind`）**：直接忽略。"""
+
+
+def _apply_term_classification_decisions(
+    glossary_data: dict[str, Any],
+    decisions: list[Any],
+    *,
+    chunk_id: str = "",
+    stage: str = "pre_block_classify",
+) -> tuple[list[dict[str, Any]], bool]:
+    """Validate and apply 4-way classification decisions onto glossary_data without overwriting canonical entries."""
+    ensure_glossary_schema(glossary_data)
+    glossary = glossary_data["glossary"]
+    term_entries = glossary_data["term_entries"]
+    existing_lower = {_norm_term_key(k): k for k in glossary}
+    existing_entry_lower = {_norm_term_key(k): k for k in term_entries}
+    existing_canon_map = {_canonical_phrase_key(k): k for k in term_entries if _canonical_phrase_key(k)}
+    for k, ent in term_entries.items():
+        if isinstance(ent, dict):
+            for a in ent.get("aliases") or []:
+                ak = _canonical_phrase_key(str(a))
+                if ak:
+                    existing_canon_map.setdefault(ak, k)
+
+    added_entries: list[dict[str, Any]] = []
+    changed = False
+
+    for dec in decisions:
+        if not isinstance(dec, dict):
+            continue
+        action = str(dec.get("action") or "ignore").strip().lower()
+        if action not in ("keep_with_note", "keep", "translate"):
+            continue
+        src = re.sub(r"\s+", " ", _strip_edge_punct(str(dec.get("source") or "")))
+        if not src or len(src.split()) > 4 or len(src) > 48:
+            continue
+        src_words = src.split()
+        if len(src_words) >= 2 and src_words[0].lower() in _META_PREFIX_WORDS:
+            continue
+        src_key = _norm_term_key(src)
+        src_canon = _canonical_phrase_key(src)
+
+        if action in ("keep_with_note", "keep"):
+            tgt = _strip_edge_punct(_clean_glossary_value(str(dec.get("target") or src))) or src
+            if re.search(r"[一-鿿]", tgt):
+                tgt = src
+        else:
+            tgt = _clean_glossary_value(str(dec.get("target") or ""))
+            if not tgt:
+                continue
+
+        note = _clamp_term_note(str(dec.get("note") or ""))
+        if action != "keep_with_note":
+            note = ""
+
+        status = str(dec.get("status") or "confirmed").strip().lower()
+        if status not in ("confirmed", "proposed"):
+            status = "confirmed"
+
+        strictness = _infer_term_strictness(src, action, dec.get("strictness"))
+
+        aliases = [
+            re.sub(r"\s+", " ", str(a).strip())
+            for a in (dec.get("aliases") or [])
+            if isinstance(a, str) and str(a).strip() and _norm_term_key(str(a)) != src_key
+        ][:4]
+
+        # Canonical plural/possessive dedup
+        if src_key not in existing_lower and src_canon and src_canon in existing_canon_map:
+            canon_k = existing_canon_map[src_canon]
+            ent = term_entries.get(canon_k)
+            if isinstance(ent, dict) and _norm_term_key(canon_k) != src_key:
+                cur_aliases = list(ent.get("aliases") or [])
+                if all(_norm_term_key(a) != src_key for a in cur_aliases) and len(cur_aliases) < 6:
+                    cur_aliases.append(src)
+                    ent["aliases"] = cur_aliases
+                    changed = True
+            continue
+
+        # Never overwrite an already-confirmed glossary entry; log conflict if target differs
+        if src_key in existing_lower:
+            canon_k = existing_lower[src_key]
+            canon_v = str(glossary[canon_k])
+            if _norm_term_key(tgt) != _norm_term_key(canon_v):
+                _record_term_conflict(
+                    glossary_data,
+                    source=canon_k,
+                    canonical_target=canon_v,
+                    conflicting_target=tgt,
+                    chunk_id=chunk_id,
+                    stage=stage,
+                )
+                changed = True
+            elif action == "keep_with_note" and note:
+                ent = term_entries.get(canon_k)
+                if isinstance(ent, dict) and not ent.get("note") and _norm_term_key(canon_v) == src_key:
+                    ent["policy"] = "keep_with_note"
+                    ent["strictness"] = "hard"
+                    ent["note"] = note
+                    changed = True
+            continue
+
+        if src_key in existing_entry_lower:
+            continue
+
+        entry = {
+            "source": src,
+            "target": tgt,
+            "policy": action,
+            "strictness": strictness,
+            "note": note,
+            "aliases": aliases,
+            "status": status,
+            "first_chunk": chunk_id,
+        }
+        term_entries[src] = entry
+        existing_entry_lower[src_key] = src
+        if src_canon:
+            existing_canon_map[src_canon] = src
+        if status == "confirmed":
+            glossary[src] = tgt
+            existing_lower[src_key] = src
+        added_entries.append(entry)
+        changed = True
+
+    return added_entries, changed
+
+
+def build_global_pass0_glossary(
+    chunks_cues: (
+        list[tuple[Any, list[dict[str, Any]]]]
+        | dict[str, list[dict[str, Any]]]
+        | list[list[dict[str, Any]]]
+    ),
+    *,
+    meta: dict[str, Any],
+    glossary_path: Path | None = None,
+    force: bool = False,
+    llm_config: LLMConfig | None = None,
+    tracker: LLMCallTracker | None = None,
+    max_candidates: int = 48,
+    batch_size: int = 24,
+    from_chunk: int | None = None,
+    to_chunk: int | None = None,
+) -> dict[str, Any]:
+    """Pass-0 Phase 2: Global statistical recall + 1-2 batched LLM 4-way classifications -> frozen glossary.json."""
+    cfg = llm_config or resolve_llm_config()
+    chunk_pairs = _normalize_chunks_cues_input(chunks_cues)
+    target_chunk_objs: list[dict[str, Any]] = []
+    if isinstance(chunks_cues, list):
+        for item in chunks_cues:
+            if isinstance(item, tuple) and isinstance(item[0], dict):
+                target_chunk_objs.append(item[0])
+
+    if glossary_path is not None and glossary_path.exists() and not force:
+        loaded = ensure_glossary_schema(read_json(glossary_path))
+        if is_glossary_frozen_for_range(loaded, target_chunk_objs or None):
+            return loaded
+        glossary_data = loaded
+    else:
+        glossary_data = ensure_glossary_schema(
+            {
+                "schema_version": GLOSSARY_SCHEMA_V,
+                "revision": 1,
+                "video_id": meta.get("video_id", ""),
+                "model": cfg.model,
+                "domain": "",
+                "style": "",
+                "scope": "global_pass0",
+                "frozen": False,
+                "glossary": {},
+                "term_entries": {},
+                "term_conflicts": [],
+            }
+        )
+
+    candidates = recall_global_term_candidates(chunk_pairs, glossary_data, max_candidates=max_candidates)
+    chapters_txt = " | ".join(c["title"] for c in (meta.get("chapters") or [])[:25])
+    desc = (meta.get("description") or "")[:800]
+
+    batches: list[list[dict[str, Any]]] = []
+    eff_bs = max(1, int(batch_size))
+    if candidates:
+        for i in range(0, len(candidates), eff_bs):
+            batches.append(candidates[i : i + eff_bs])
+    batches = batches[:2]
+
+    any_changed = False
+    for b_idx, batch in enumerate(batches):
+        existing_txt = _format_glossary_lines(glossary_data)
+        cand_payload = [
+            {
+                "term": c["term"],
+                "freq": c["freq"],
+                "doc_freq": c.get("doc_freq", 1),
+                "signals": c["signals"],
+                "examples": c["examples"],
+            }
+            for c in batch
+        ]
+        meta_fields = (
+            '  "domain": "所属领域（如软件工程/游戏实况/科普/访谈）",\n'
+            '  "style": "一句话描述适合中文配音的口吻风格",\n'
+            if b_idx == 0 and (not glossary_data.get("domain") or not glossary_data.get("style"))
+            else ""
+        )
+        prompt = f"""你是专业中文科技/泛娱乐视频本地化术语总监。这是全片 Pass-0 全局术语蓝图构建（批次 {b_idx + 1}/{len(batches)}），请对全片范围跨段落召回的候选词做一次**四选一分类并冻结全片词典**，保证从第 0 分钟到最后一分钟术语完全一致。
+
+视频标题：{meta.get('title', '')}
+作者：{meta.get('uploader', '')}
+章节：{chapters_txt}
+简介：{desc}
+已有术语表（绝不覆盖已有词条）：
+{existing_txt}
+
+{_GLOSSARY_CLASSIFY_RULES_PROMPT}
+
+严格输出一个 JSON 对象，不要代码块或解释：
+{{
+{meta_fields}  "decisions": [
+    {{
+      "source": "候选英文原词",
+      "action": "keep_with_note | keep | translate | ignore",
+      "strictness": "hard | soft",
+      "target": "最终配音/字幕用词（keep_with_note/keep 填英文，translate 填2-3字最短核心中文）",
+      "note": "仅 keep_with_note 填写 6-18 字中文画面译注，其余留空",
+      "aliases": ["可选同义/变体英文"],
+      "status": "confirmed | proposed"
+    }}
+  ]
+}}
+
+全片候选词：
+{json.dumps(cand_payload, ensure_ascii=False, indent=2)}"""
+
+        try:
+            raw = _call_llm_api(
+                prompt,
+                llm_config=cfg,
+                temperature=0.1,
+                max_tokens=2200,
+                retries=2,
+                tracker=tracker,
+                tier="tier1",
+                stage="glossary_pass0_global",
+                cue_count=len(batch),
+            )
+            parsed = _parse_json_lenient(raw)
+        except Exception:
+            parsed = None
+
+        if isinstance(parsed, dict):
+            if not glossary_data.get("domain") and isinstance(parsed.get("domain"), str) and parsed["domain"].strip():
+                glossary_data["domain"] = parsed["domain"].strip()
+                any_changed = True
+            if not glossary_data.get("style") and isinstance(parsed.get("style"), str) and parsed["style"].strip():
+                glossary_data["style"] = parsed["style"].strip()
+                any_changed = True
+            decisions = parsed.get("decisions") or []
+        elif isinstance(parsed, list):
+            decisions = parsed
+        else:
+            decisions = []
+
+        if isinstance(decisions, list) and decisions:
+            added, chg = _apply_term_classification_decisions(
+                glossary_data,
+                decisions,
+                chunk_id="pass0",
+                stage="pass0_global",
+            )
+            if added or chg:
+                any_changed = True
+
+    if not glossary_data.get("domain"):
+        glossary_data["domain"] = "通用内容"
+    if not glossary_data.get("style"):
+        glossary_data["style"] = "自然口语化中文解说"
+
+    chunk_ids = [cid for cid, _ in chunk_pairs]
+    chunk_indices = [int(ch.get("chunk_index", idx)) for idx, ch in enumerate(target_chunk_objs)] if target_chunk_objs else []
+    eff_from = from_chunk if from_chunk is not None else (min(chunk_indices) if chunk_indices else 0)
+    eff_to = to_chunk if to_chunk is not None else (max(chunk_indices) if chunk_indices else max(0, len(chunk_ids) - 1))
+
+    glossary_data["video_id"] = meta.get("video_id", glossary_data.get("video_id", ""))
+    glossary_data["model"] = cfg.model
+    glossary_data["scope"] = "global_pass0"
+    glossary_data["frozen"] = True
+    glossary_data["frozen_range"] = {
+        "from_chunk": int(eff_from),
+        "to_chunk": int(eff_to),
+        "chunk_ids": chunk_ids,
+    }
+    if any_changed:
+        glossary_data["revision"] = int(glossary_data.get("revision") or 1) + 1
+    else:
+        glossary_data["revision"] = max(1, int(glossary_data.get("revision") or 1))
+    ensure_glossary_schema(glossary_data)
+
+    if glossary_path is not None:
+        write_json(glossary_path, glossary_data)
+    return glossary_data
+
+
 def enrich_chunk_glossary_before_translate(
     cues: list[dict[str, Any]],
     *,
@@ -1097,16 +1781,13 @@ def enrich_chunk_glossary_before_translate(
     tracker: LLMCallTracker | None = None,
     max_candidates: int = 16,
 ) -> list[dict[str, Any]]:
-    """Stage 2: Pre-Block-1 LLM 3-way classification of locally recalled chunk term candidates.
+    """Stage 2: Pre-Block-1 LLM 4-way classification of locally recalled chunk term candidates.
 
-    Runs ONCE per chunk before Block 1 translates so every block and rewrite tier shares one
-    locked glossary snapshot. Classifies candidates into:
-    - ``keep_with_note`` (A类领域/代码实体词，默认保留英文配音与字幕 + 提供简短中文画面 ASS 译注)
-    - ``keep`` (常见英文缩写/品牌名，保留英文，无需画面译注)
-    - ``translate`` (B类高频可本土化词，固定唯一中文口语译法)
-    - ``ignore`` (C类普通日常词，不收录)
+    Runs ONCE per chunk before Block 1 translates when glossary is not globally frozen.
     """
     ensure_glossary_schema(glossary_data)
+    if bool(glossary_data.get("frozen")):
+        return []
     candidates = recall_chunk_term_candidates(cues, glossary_data, max_candidates=max_candidates)
     if not candidates:
         return []
@@ -1131,19 +1812,7 @@ def enrich_chunk_glossary_before_translate(
 已有全片术语表（绝不覆盖已有词条）：
 {existing_txt}
 
-分类规则（严格遵守）：
-1. **`keep_with_note`（A类：核心领域实体 / 代码概念 / 文件名 / 项目自定义专名）**：
-   - 例如 `diagram`、`diagram snapshot`、`active diagram`、`glossary.md`、`restore to head`、`skills` 等在本视频中被当作核心领域模型、对象实体或代码符号讨论的词；
-   - **`target` 必须保留英文原词**（配音和底部双语字幕直接说/写英文，不翻成中文）；
-   - **`note` 给 1 句精炼中文画面译注（6~18 个汉字）**，仅用于屏幕角落 ASS 浮层视觉注释（绝不让配音朗读），讲清它在本视频语境里指什么（例如 `"本项目的可视化设计图对象"`、`"当前图表的不可变快照版本"`）；
-   - 若上下文语义清晰则 `status="confirmed"`，若当前语境仍不足以确认准确含义则 `status="proposed"`。
-2. **`keep`（通用行业缩写 / 产品与人名品牌）**：
-   - 例如 `AI`、`PR`、`API`、`CLI`、`YouTube`、`GitHub`、`Claude` 等观众早已熟知的英文缩写或品牌名；
-   - `target` 保留英文，`note` 留空 `""`（避免在画面上刷屏解释常识缩写）。
-3. **`translate`（B类：适合自然中文口语本土化的非代码普通概念词）**：
-   - 例如 `thumbnail` -> `"封面图"`、`cutout` -> `"抠图"`、`grilling session` -> `"深度对齐"`；
-   - `target` 给唯一干净中文口语译法（禁止括号/斜杠），`note` 留空 `""`，`status="confirmed"`。
-4. **`ignore`（C类：普通日常动词/形容词/泛化词/不值得锁定的词）**：直接忽略。
+{_GLOSSARY_CLASSIFY_RULES_PROMPT}
 
 严格输出一个 JSON 对象，不要代码块或解释：
 {{
@@ -1151,7 +1820,8 @@ def enrich_chunk_glossary_before_translate(
     {{
       "source": "候选英文原词",
       "action": "keep_with_note | keep | translate | ignore",
-      "target": "最终配音/字幕用词（keep_with_note/keep 填英文，translate 填中文）",
+      "strictness": "hard | soft",
+      "target": "最终配音/字幕用词（keep_with_note/keep 填英文，translate 填2-3字最短核心中文）",
       "note": "仅 keep_with_note 填写 6-18 字中文画面译注，其余留空",
       "aliases": ["可选同义/变体英文"],
       "status": "confirmed | proposed"
@@ -1182,117 +1852,13 @@ def enrich_chunk_glossary_before_translate(
     if not isinstance(decisions, list):
         return []
 
-    glossary = glossary_data["glossary"]
-    term_entries = glossary_data["term_entries"]
-    existing_lower = {_norm_term_key(k): k for k in glossary}
-    existing_entry_lower = {_norm_term_key(k): k for k in term_entries}
-    existing_canon_map = {_canonical_phrase_key(k): k for k in term_entries if _canonical_phrase_key(k)}
-    for k, ent in term_entries.items():
-        if isinstance(ent, dict):
-            for a in ent.get("aliases") or []:
-                ak = _canonical_phrase_key(str(a))
-                if ak:
-                    existing_canon_map.setdefault(ak, k)
     chunk_id = str(chunk.get("chunk_id") or "")
-
-    added_entries: list[dict[str, Any]] = []
-    changed = False
-
-    for dec in decisions:
-        if not isinstance(dec, dict):
-            continue
-        action = str(dec.get("action") or "ignore").strip().lower()
-        if action not in ("keep_with_note", "keep", "translate"):
-            continue
-        src = re.sub(r"\s+", " ", _strip_edge_punct(str(dec.get("source") or "")))
-        if not src or len(src.split()) > 4 or len(src) > 48:
-            continue
-        src_words = src.split()
-        if len(src_words) >= 2 and src_words[0].lower() in _META_PREFIX_WORDS:
-            continue
-        src_key = _norm_term_key(src)
-        src_canon = _canonical_phrase_key(src)
-
-        if action in ("keep_with_note", "keep"):
-            tgt = _strip_edge_punct(_clean_glossary_value(str(dec.get("target") or src))) or src
-            # Guard: keep_with_note / keep MUST stay English/ASCII (never silently Chinese)
-            if re.search(r"[一-鿿]", tgt):
-                tgt = src
-        else:
-            tgt = _clean_glossary_value(str(dec.get("target") or ""))
-            if not tgt:
-                continue
-
-        note = _clamp_term_note(str(dec.get("note") or ""))
-        if action != "keep_with_note":
-            note = ""
-
-        status = str(dec.get("status") or "confirmed").strip().lower()
-        if status not in ("confirmed", "proposed"):
-            status = "confirmed"
-
-        aliases = [
-            re.sub(r"\s+", " ", str(a).strip())
-            for a in (dec.get("aliases") or [])
-            if isinstance(a, str) and str(a).strip() and _norm_term_key(str(a)) != src_key
-        ][:4]
-
-        # Canonical plural/possessive dedup: collapse e.g. "thumbnails diagram" onto existing "thumbnail diagram" as alias
-        if src_key not in existing_lower and src_canon and src_canon in existing_canon_map:
-            canon_k = existing_canon_map[src_canon]
-            ent = term_entries.get(canon_k)
-            if isinstance(ent, dict) and _norm_term_key(canon_k) != src_key:
-                cur_aliases = list(ent.get("aliases") or [])
-                if all(_norm_term_key(a) != src_key for a in cur_aliases) and len(cur_aliases) < 6:
-                    cur_aliases.append(src)
-                    ent["aliases"] = cur_aliases
-                    changed = True
-            continue
-
-        # Never overwrite an already-confirmed glossary entry; log conflict if target differs
-        if src_key in existing_lower:
-            canon_k = existing_lower[src_key]
-            canon_v = str(glossary[canon_k])
-            if _norm_term_key(tgt) != _norm_term_key(canon_v):
-                _record_term_conflict(
-                    glossary_data,
-                    source=canon_k,
-                    canonical_target=canon_v,
-                    conflicting_target=tgt,
-                    chunk_id=chunk_id,
-                    stage="pre_block_classify",
-                )
-                changed = True
-            elif action == "keep_with_note" and note:
-                # Enrich existing English-kept entry with a visual note if it lacked one
-                ent = term_entries.get(canon_k)
-                if isinstance(ent, dict) and not ent.get("note") and _norm_term_key(canon_v) == src_key:
-                    ent["policy"] = "keep_with_note"
-                    ent["note"] = note
-                    changed = True
-            continue
-
-        if src_key in existing_entry_lower:
-            continue
-
-        entry = {
-            "source": src,
-            "target": tgt,
-            "policy": action,
-            "note": note,
-            "aliases": aliases,
-            "status": status,
-            "first_chunk": chunk_id,
-        }
-        term_entries[src] = entry
-        existing_entry_lower[src_key] = src
-        if src_canon:
-            existing_canon_map[src_canon] = src
-        if status == "confirmed":
-            glossary[src] = tgt
-            existing_lower[src_key] = src
-        added_entries.append(entry)
-        changed = True
+    added_entries, changed = _apply_term_classification_decisions(
+        glossary_data,
+        decisions,
+        chunk_id=chunk_id,
+        stage="pre_block_classify",
+    )
 
     if changed:
         glossary_data["revision"] = int(glossary_data.get("revision") or 1) + 1
@@ -1413,10 +1979,12 @@ Transcript excerpt:
         if note and re.search(r"[一-鿿]", v):
             # Only attach visual notes to terms kept in English
             note = ""
+        pol = _infer_term_policy(k, v, note)
         term_entries[k] = {
             "source": k,
             "target": v,
-            "policy": _infer_term_policy(k, v, note),
+            "policy": pol,
+            "strictness": _infer_term_strictness(k, pol),
             "note": note,
             "aliases": [],
             "status": "confirmed",
@@ -1431,6 +1999,8 @@ Transcript excerpt:
             "model": cfg.model,
             "domain": str(parsed.get("domain", "通用内容")) if isinstance(parsed, dict) else "通用内容",
             "style": str(parsed.get("style", "自然口语化中文解说")) if isinstance(parsed, dict) else "自然口语化中文解说",
+            "scope": "chunk_local",
+            "frozen": False,
             "glossary": cleaned,
             "term_entries": term_entries,
             "term_conflicts": [],
@@ -1450,6 +2020,8 @@ def merge_living_glossary(
 ) -> list[str]:
     """Append newly discovered atomic terms to glossary_data; record explicit conflicts instead of silently dropping."""
     if not raw_new_terms or not isinstance(raw_new_terms, dict) or max_new_per_chunk <= 0:
+        return []
+    if bool(glossary_data.get("frozen")):
         return []
 
     filtered = filter_atomic_glossary(raw_new_terms)
@@ -1482,10 +2054,12 @@ def merge_living_glossary(
         if len(added) >= max_new_per_chunk:
             continue
         glossary[k] = v
+        pol = _infer_term_policy(k, v)
         term_entries[k] = {
             "source": k,
             "target": v,
-            "policy": _infer_term_policy(k, v),
+            "policy": pol,
+            "strictness": _infer_term_strictness(k, pol),
             "note": "",
             "aliases": [],
             "status": "confirmed",
@@ -1734,6 +2308,128 @@ def _split_block_group_safe(block: list[dict[str, Any]]) -> tuple[list[dict[str,
     return left, right
 
 
+def _repair_tier1_group_terminology(
+    group: list[dict[str, Any]],
+    *,
+    block_out: dict[int, tuple[str, str]],
+    budgets: dict[int, tuple[int, int]],
+    glossary_data: dict[str, Any],
+    term_issues: list[str],
+    style: str,
+    use_duration_budget: bool,
+    llm_config: LLMConfig,
+    tracker: LLMCallTracker | None,
+) -> dict[str, Any]:
+    """Run one lightweight targeted single-group repair for Tier-1 hard terminology violations."""
+    gid = _cue_group_id(group[0])
+    cue_ids = [int(c["id"]) for c in group]
+    g_en = [block_out[cid][0] for cid in cue_ids]
+    g_zh = [block_out[cid][1] for cid in cue_ids]
+    scoped_txt = format_glossary_for_text(" ".join(g_en), glossary_data)
+
+    payload_cues: list[dict[str, Any]] = []
+    for cid, en_c, cur_zh in zip(cue_ids, g_en, g_zh):
+        item: dict[str, Any] = {"id": cid, "en": en_c, "zh_bad": cur_zh}
+        if use_duration_budget and cid in budgets:
+            lo_s, hi_s = budgets[cid]
+            item["syl"] = f"{lo_s}-{hi_s}"
+        payload_cues.append(item)
+
+    issue_desc = "；".join(term_issues)
+    prompt = f"""你是中文视频配音术语质检修复专家。下面这组同句 `sentence_id={gid}` 的初译违反了硬性术语规则，请做**最小改动定向修复**，使其 100% 遵守术语表且保持口语自然流畅、音节贴合 `syl` 预算。
+
+必须修复的术语违规：
+{issue_desc}
+
+本句组命中术语表（严格遵守）：
+{scoped_txt}
+
+口吻：{style}
+规则：
+1. 凡 `[保留英文...]` 的词必须原样保留英文，严禁翻成中文，也严禁在括号里加中文解释（画面译注另行展示）；
+2. 凡指定中文译法的术语必须严格使用该译法；
+3. 保留原有数字、英文缩写与核心语义，不引入同组边界重复词或非末条省略号 `……`；
+4. 严格输出 JSON 数组 `[{{"id":1,"zh":"修复后中文"}}]`，覆盖本组全部 `id`，不要代码块或解释。
+
+待修复句组：
+{json.dumps(payload_cues, ensure_ascii=False, indent=2)}"""
+
+    record: dict[str, Any] = {
+        "sentence_id": gid,
+        "cue_ids": cue_ids,
+        "issues": list(term_issues),
+        "before": list(g_zh),
+        "after": list(g_zh),
+        "accepted": False,
+    }
+    try:
+        raw = _call_llm_api(
+            prompt,
+            llm_config=llm_config,
+            temperature=0.1,
+            max_tokens=max(480, len(group) * 180),
+            retries=1,
+            retry_on_timeout=True,
+            tracker=tracker,
+            tier="tier1",
+            stage="tier1_term_repair",
+            cue_count=len(group),
+        )
+        obj = _parse_json_lenient(raw)
+        arr = obj.get("cues") if isinstance(obj, dict) else obj
+    except Exception:
+        return record
+
+    if not isinstance(arr, list):
+        return record
+
+    repaired_map: dict[int, str] = {}
+    for it in arr:
+        if isinstance(it, dict) and "id" in it:
+            val = it.get("zh") if it.get("zh") is not None else (it.get("zh_new") or it.get("zh_initial"))
+            if val is not None:
+                try:
+                    cid = int(it["id"])
+                    cleaned = _clean_spoken_zh(str(val))
+                    if cleaned:
+                        repaired_map[cid] = cleaned
+                except (ValueError, TypeError):
+                    pass
+
+    repaired_zhs = [repaired_map.get(cid, cur_zh) for cid, cur_zh in zip(cue_ids, g_zh)]
+    if repaired_zhs == g_zh:
+        return record
+
+    ok_term, _ = check_group_terminology(g_en, repaired_zhs, glossary_data)
+    if not ok_term:
+        return record
+
+    min_syls = [
+        max(2, min(count_spoken_syllables(cur_z), 3 if budgets[cid][0] >= 3 else 2))
+        for cid, cur_z in zip(cue_ids, g_zh)
+    ]
+    ok_coh, coh_issues = check_group_coherence(
+        g_en,
+        repaired_zhs,
+        min_syl_per_cue=min_syls,
+        ref_zh_list=g_zh,
+        glossary_data=glossary_data,
+    )
+    blocking_coh = [
+        iss
+        for iss in coh_issues
+        if iss.startswith(("empty_sibling:", "group_dropped_number:", "group_dropped_acronym:", "term_", "continuation_ellipsis:"))
+    ]
+    if not ok_coh and blocking_coh:
+        return record
+
+    for cid, new_zh in zip(cue_ids, repaired_zhs):
+        block_out[cid] = (block_out[cid][0], new_zh)
+    record["after"] = repaired_zhs
+    record["accepted"] = True
+    return record
+
+
 def translate_cues_in_blocks(
     cues: list[dict[str, Any]],
     *,
@@ -1752,19 +2448,17 @@ def translate_cues_in_blocks(
     llm_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
 ) -> list[dict[str, Any]]:
-    """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + living glossary + 2-layer story memory.
-
-    By injecting each cue's `gid` (sentence_id), acoustic `[min-max]` spoken syllable budget, and low-confidence
-    ASR markers into a single group-safe block call (e.g. 24 cues/call on Gemini Flash Lite), sibling clauses
-    of one sentence are translated cohesively with +0 extra LLM calls.
-    """
+    """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + scoped glossary + Tier-1 repair."""
     cfg = llm_config or resolve_llm_config()
     ensure_glossary_schema(glossary_data)
+    is_frozen = bool(glossary_data.get("frozen"))
     glossary = glossary_data.get("glossary") or {}
     term_entries_digest = {
         k: (
             ent.get("target"),
             ent.get("policy"),
+            ent.get("strictness"),
+            tuple(ent.get("aliases") or ()),
             ent.get("status"),
         )
         for k, ent in (glossary_data.get("term_entries") or {}).items()
@@ -1779,13 +2473,15 @@ def translate_cues_in_blocks(
     }
     cache_key = sha256_obj(
         {
-            "schema_v": 6,
+            "schema_v": 7,
             "base_url": cfg.base_url,
             "model": cfg.model,
             "cues": [(c["id"], _cue_group_id(c), c["text_en"], budgets[int(c["id"])]) for c in cues],
             "glossary": glossary,
             "term_entries": term_entries_digest,
             "glossary_revision": int(glossary_data.get("revision") or 1),
+            "glossary_scope": str(glossary_data.get("scope") or "chunk_local"),
+            "glossary_frozen": is_frozen,
             "style": style,
             "video_premise": (video_premise or "")[:300],
             "story_summary": story_summary[:400],
@@ -1815,8 +2511,10 @@ def translate_cues_in_blocks(
             return cached_cues
 
     translated_map: dict[int, tuple[str, str]] = {}
+    repaired_cue_ids: set[int] = set()
+    tier1_term_repairs: list[dict[str, Any]] = []
     latest_summary = story_summary
-    remaining_new_terms = 6
+    remaining_new_terms = 0 if is_frozen else 6
     added_new_terms: list[str] = []
     rolling_ctx: list[dict[str, str]] = [
         {
@@ -1828,7 +2526,8 @@ def translate_cues_in_blocks(
 
     def _process_block(block: list[dict[str, Any]], *, want_summary: bool) -> None:
         nonlocal latest_summary, remaining_new_terms
-        glossary_txt = _format_glossary_lines(glossary_data)
+        block_en = " ".join(str(c.get("text_en") or "") for c in block)
+        glossary_txt = format_glossary_for_text(block_en, glossary_data)
 
         ctx_lines: list[str] = []
         eff_premise = (video_premise or "").strip()
@@ -1860,18 +2559,25 @@ def translate_cues_in_blocks(
             if use_duration_budget
             else ""
         )
-        summary_schema = (
-            '严格输出一个 JSON 对象：`{"summary":"用1-2句中文概括本段讲了什么供下一批衔接","new_terms":{"可选的新发现原子术语":"唯一中文译法或保留原词"},"cues":[{"id":1,"en":"清洗后英文","zh":"最终地道中文配音稿"}]}`（仅收录本批首次出现且不在现有术语表中的核心原子术语，最多6个，无则 `{}`，绝不覆盖已有术语）'
-            if want_summary
-            else '严格输出一个 JSON 对象：`{"new_terms":{"可选的新发现原子术语":"唯一中文译法或保留原词"},"cues":[{"id":1,"en":"清洗后英文","zh":"最终地道中文配音稿"}]}`（无新术语则 `new_terms` 为 `{}`）'
-        )
+        if is_frozen:
+            summary_schema = (
+                '严格输出一个 JSON 对象：`{"summary":"用1-2句中文概括本段讲了什么供下一批衔接","cues":[{"id":1,"en":"清洗后英文","zh":"最终地道中文配音稿"}]}`'
+                if want_summary
+                else '严格输出一个 JSON 对象：`{"cues":[{"id":1,"en":"清洗后英文","zh":"最终地道中文配音稿"}]}`'
+            )
+        else:
+            summary_schema = (
+                '严格输出一个 JSON 对象：`{"summary":"用1-2句中文概括本段讲了什么供下一批衔接","new_terms":{"可选的新发现原子术语":"唯一中文译法或保留原词"},"cues":[{"id":1,"en":"清洗后英文","zh":"最终地道中文配音稿"}]}`（仅收录本批首次出现且不在现有术语表中的核心原子术语，最多6个，无则 `{}`，绝不覆盖已有术语）'
+                if want_summary
+                else '严格输出一个 JSON 对象：`{"new_terms":{"可选的新发现原子术语":"唯一中文译法或保留原词"},"cues":[{"id":1,"en":"清洗后英文","zh":"最终地道中文配音稿"}]}`（无新术语则 `new_terms` 为 `{}`）'
+            )
 
         prompt = f"""你是顶级中文科技/泛娱乐视频配音本地化总监，一步完成【整句组联合清洗 + 术语锁定 + 去翻译腔地道口语意译 + 时长贴合】。
 
 视频标题：{meta.get('title', '')}
 当前批次：{chunk.get('title', '')}
 配音口吻：{style}
-全片共享原子术语表（必须严格遵守）：
+本段命中共享原子术语表（必须严格遵守）：
 {glossary_txt}
 
 {ctx_block}严格规则：
@@ -1921,7 +2627,7 @@ def translate_cues_in_blocks(
                     if isinstance(obj.get("summary"), str) and obj["summary"].strip():
                         latest_summary = obj["summary"].strip()[:300]
                     raw_new_terms = obj.get("new_terms")
-                    if isinstance(raw_new_terms, dict) and raw_new_terms and remaining_new_terms > 0:
+                    if not is_frozen and isinstance(raw_new_terms, dict) and raw_new_terms and remaining_new_terms > 0:
                         added = merge_living_glossary(
                             glossary_path,
                             glossary_data,
@@ -1966,15 +2672,14 @@ def translate_cues_in_blocks(
             _process_block(right, want_summary=want_summary)
             return
 
-        # Re-format glossary text in case this block discovered new terms before single fallback
-        fallback_glossary_txt = _format_glossary_lines(glossary_data)
         for c in block:
             cid = int(c["id"])
             if cid not in block_out:
                 lo_s, hi_s = budgets[cid]
+                single_glossary_txt = format_glossary_for_text(str(c.get("text_en") or ""), glossary_data)
                 single_prompt = f"""将下面英文口语译成自然地道、无翻译腔的中文配音稿（目标约 {lo_s}-{hi_s} 音节，遵守术语表，不加括号注释，直接输出中文）：
 术语表：
-{fallback_glossary_txt}
+{single_glossary_txt}
 
 英文：{c['text_en']}"""
                 zh = _clean_spoken_zh(
@@ -1990,6 +2695,31 @@ def translate_cues_in_blocks(
                     )
                 )
                 block_out[cid] = (c["text_en"], zh)
+
+        # Tier-1 post-block deterministic terminology audit + targeted single-group auto-repair
+        for group in _group_contiguous_cues(block):
+            g_en = [block_out[int(c["id"])][0] for c in group]
+            g_zh = [block_out[int(c["id"])][1] for c in group]
+            term_ok, term_issues = check_group_terminology(g_en, g_zh, glossary_data)
+            if not term_ok:
+                rep_rec = _repair_tier1_group_terminology(
+                    group,
+                    block_out=block_out,
+                    budgets=budgets,
+                    glossary_data=glossary_data,
+                    term_issues=term_issues,
+                    style=style,
+                    use_duration_budget=use_duration_budget,
+                    llm_config=cfg,
+                    tracker=tracker,
+                )
+                tier1_term_repairs.append(rep_rec)
+                if rep_rec.get("accepted"):
+                    for rcid in rep_rec["cue_ids"]:
+                        repaired_cue_ids.add(int(rcid))
+
+        for c in block:
+            cid = int(c["id"])
             en_c, zh = block_out[cid]
             translated_map[cid] = (en_c, zh)
             rolling_ctx.append({"en": en_c, "zh": zh})
@@ -2009,6 +2739,8 @@ def translate_cues_in_blocks(
         item["zh_draft"] = zh
         item["zh_initial"] = zh
         item["target_syl_range"] = [lo_s, hi_s]
+        if cid in repaired_cue_ids:
+            item["tier1_term_repaired"] = True
         out_cues.append(item)
 
     write_json(
@@ -2019,6 +2751,7 @@ def translate_cues_in_blocks(
             "base_url": cfg.base_url,
             "chunk_summary": latest_summary,
             "new_terms_added": added_new_terms,
+            "tier1_term_repairs": tier1_term_repairs,
             "cues": out_cues,
         },
     )
@@ -2327,12 +3060,24 @@ def reflect_polish_cues(
 ) -> list[dict[str, Any]]:
     """Optional dedicated reflection pass (enabled via --two-pass-reflect or when using basic Tier-1)."""
     cfg = llm_config or resolve_llm_config()
+    ensure_glossary_schema(glossary_data)
     glossary = glossary_data.get("glossary") or {}
+    term_entries_digest = {
+        k: (
+            ent.get("target"),
+            ent.get("policy"),
+            ent.get("strictness"),
+            tuple(ent.get("aliases") or ()),
+            ent.get("status"),
+        )
+        for k, ent in (glossary_data.get("term_entries") or {}).items()
+        if isinstance(ent, dict)
+    }
     style = glossary_data.get("style") or "自然口语化中文讲解"
 
     cache_key = sha256_obj(
         {
-            "schema_v": 2,
+            "schema_v": 3,
             "base_url": cfg.base_url,
             "model": cfg.model,
             "cues": [
@@ -2340,6 +3085,8 @@ def reflect_polish_cues(
                 for c in translated_cues
             ],
             "glossary": glossary,
+            "term_entries": term_entries_digest,
+            "glossary_revision": int(glossary_data.get("revision") or 1),
             "style": style,
         }
     )
@@ -2348,11 +3095,12 @@ def reflect_polish_cues(
         if cached.get("cache_key") == cache_key and len(cached.get("cues") or []) == len(translated_cues):
             return cached["cues"]
 
-    glossary_txt = _format_glossary_lines(glossary)
     polished_map: dict[int, str] = {}
     rolling_prev: list[str] = []
 
     def _process_polish_block(block: list[dict[str, Any]]) -> None:
+        block_en = " ".join(str(c.get("en_clean") or c.get("text_en", "")) for c in block)
+        glossary_txt = format_glossary_for_text(block_en, glossary_data)
         prev_block = ""
         if rolling_prev:
             prev_block = "前文已润色定稿（仅供语境衔接）：\n" + "\n".join(f"  - {s}" for s in rolling_prev[-3:]) + "\n\n"
@@ -2473,9 +3221,9 @@ def batch_rewrite_cues_tier2(
         if not sub_items:
             return {}
 
-        joined_en = " ".join(str(x.get("en_clean") or "") for x in sub_items).lower()
-        rel_terms = {k: v for k, v in glossary.items() if k.lower() in joined_en}
-        term_block = _format_glossary_lines(rel_terms) if rel_terms else "（保持专有名词与缩写如 PR/AI/DDD 原貌）"
+        joined_en = " ".join(str(x.get("en_clean") or "") for x in sub_items)
+        projected = project_glossary_for_text(joined_en, glossary)
+        term_block = _format_glossary_lines(projected) if projected.get("glossary") else "（保持专有名词与缩写如 PR/AI/DDD 原貌）"
 
         payload_items: list[dict[str, Any]] = []
         for x in sub_items:
@@ -2644,15 +3392,8 @@ def batch_rewrite_groups_tier2(
             return {}
 
         joined_en = " ".join(str(c.get("en_clean") or "") for c in all_cues)
-        matched_entries = match_terms_in_text(joined_en, eff_glossary_src, include_proposed=False)
-        if matched_entries:
-            rel_data = {
-                "glossary": {e["source"]: e["target"] for e in matched_entries},
-                "term_entries": {e["source"]: e for e in matched_entries},
-            }
-            term_block = _format_glossary_lines(rel_data)
-        else:
-            term_block = "（保持专有名词与缩写如 PR/AI/DDD 原貌）"
+        projected = project_glossary_for_text(joined_en, eff_glossary_src, include_proposed=False)
+        term_block = _format_glossary_lines(projected) if projected.get("glossary") else "（保持专有名词与缩写如 PR/AI/DDD 原貌）"
 
         locked_verbatim: dict[int, str] = {}
         payload_groups: list[dict[str, Any]] = []
@@ -2814,14 +3555,12 @@ def rewrite_cue_for_timing(
         raise ValueError(f"Unsupported rewrite direction: {direction!r}")
 
     eff_glossary_src: dict[str, Any] = glossary_data if glossary_data is not None else glossary
-    matched_entries = match_terms_in_text(text_en, eff_glossary_src, include_proposed=False)
-    term_block = ""
-    if matched_entries:
-        rel_data = {
-            "glossary": {e["source"]: e["target"] for e in matched_entries},
-            "term_entries": {e["source"]: e for e in matched_entries},
-        }
-        term_block = "必须严格遵守的术语（不可替换或加括号解释）：\n" + _format_glossary_lines(rel_data) + "\n"
+    projected = project_glossary_for_text(text_en, eff_glossary_src, include_proposed=False)
+    term_block = (
+        "必须严格遵守的术语（不可替换或加括号解释）：\n" + _format_glossary_lines(projected) + "\n"
+        if projected.get("glossary")
+        else ""
+    )
 
     ctx_lines: list[str] = []
     if prev_zh and prev_zh.strip():
