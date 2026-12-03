@@ -223,6 +223,26 @@ temperature = 0.2
         self.assertEqual((cfg.model, cfg.api_key, cfg.timeout), ("cli", "cli-value", 40))
         self.assertEqual(stage_call_kwargs(cfg, "glossary")["temperature"], 0.7)
 
+    def test_cli_tier2_max_tokens_overrides_toml_stage_without_affecting_tier1(self) -> None:
+        self.config('''[llm.tier1]
+base_url = "https://api.example.com/v1"
+model = "tier1-model"
+[llm.tier2]
+model = "tier2-model"
+[llm.stages.batch_group_rewrite]
+max_tokens = 2048
+max_tokens_per_cue = 280
+[llm.stages.glossary]
+max_tokens = 1400
+''', "yt2bili.toml")
+        tier1, tier2, _ = cli._resolve_cli_llm_configs(
+            self.args("--tier2-max-tokens", "8192", "--tier2-max-cues-per-batch", "6")
+        )
+        self.assertIsNotNone(tier2)
+        self.assertEqual(stage_call_kwargs(tier2, "batch_group_rewrite", cue_count=4)["max_tokens"], 8192)
+        self.assertEqual(resolve_stage_params(tier2, "batch_group_rewrite").max_cues_per_batch, 6)
+        self.assertEqual(stage_call_kwargs(tier1, "glossary")["max_tokens"], 1400)
+
     def test_endpoint_and_model_precedence_for_every_role(self) -> None:
         self.config('''[llm.tier1]
 base_url = "https://api.example.com/file/v1"

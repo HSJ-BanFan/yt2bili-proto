@@ -122,7 +122,7 @@ Use `[llm.tier1]`, `[llm.tier2]`, and `[llm.fallback]` for endpoints and role pa
 
 Set credentials through `api_key_env = "OPENAI_API_KEY"` and export that variable in your shell. Plaintext `api_key` is forbidden in TOML. `extra_body` rejects credential and request control keys. Reports contain safe model and endpoint metadata, with credentials and URL query strings removed.
 
-The example lists all eight stage tables and their fields. Token budgets scale with cue count before applying the cap. Use `--llm-temperature`, `--tier2-max-tokens`, or the corresponding `YT2BILI_LLM_TEMPERATURE` and `YT2BILI_TIER2_MAX_TOKENS` variables for temporary overrides. Numeric fields, capability flags, and batch limits support the `llm`, `tier2`, and `fallback` prefixes. Boolean environment values accept `true`, `false`, `1`, or `0`.
+The example lists all eight stage tables and their fields. Token budgets scale with cue count before applying the cap. Use `--llm-temperature`, `--tier2-max-tokens`, or the corresponding `YT2BILI_LLM_TEMPERATURE` and `YT2BILI_TIER2_MAX_TOKENS` variables for temporary overrides. Numeric fields, capability flags, and batch limits support the `llm`, `tier2`, and `fallback` prefixes (`extra_body` is configured in TOML only). Boolean environment values accept `true`, `false`, `1`, or `0`. Note that changing LLM settings invalidates translation/polish caches automatically, while `run-all` still skips already-completed chunks on resume unless `--force-rerun` is passed.
 
 For highest quality and minimum LLM calls on long videos, pair a fast Tier-1 translator (e.g. `google/models/gemini-3.5-flash-lite`) with a batched Tier-2 surgical fixer (e.g. `anycodex/gpt-6.1-sol`) via CLI flags or environment variables:
 
