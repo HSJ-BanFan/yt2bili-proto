@@ -1,0 +1,1131 @@
+"""Media ingestion, lossless batch chunk planning, scene/silence/BGM detection, and stitching."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import subprocess
+import wave
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .utils import (
+    ensure_dir,
+    ffprobe_media,
+    ms_to_hms,
+    read_json,
+    run_cmd,
+    write_json,
+)
+
+BOUNDARY_POLICY_VERSION = 1
+
+_IGNORED_AUDIO_SUFFIXES = {".part", ".ytdl", ".tmp", ".json", ".txt"}
+_PREFERRED_AUDIO_SUFFIXES = (".m4a", ".webm", ".opus", ".mp3", ".aac", ".ogg", ".wav", ".mp4", ".mkv")
+
+
+def is_url(source: str) -> bool:
+    return source.startswith(("http://", "https://"))
+
+
+def fetch_source_metadata(source: str) -> dict[str, Any]:
+    """Probe either a YouTube/web URL (via yt-dlp) or a local media file."""
+    if is_url(source):
+        proc = run_cmd(
+            ["yt-dlp", "--skip-download", "--dump-single-json", "--no-warnings", source],
+            timeout=120,
+        )
+        raw = json.loads(proc.stdout)
+        chapters = []
+        for idx, ch in enumerate(raw.get("chapters") or []):
+            start_ms = int(round(float(ch["start_time"]) * 1000))
+            end_ms = int(round(float(ch["end_time"]) * 1000))
+            if end_ms > start_ms:
+                chapters.append(
+                    {
+                        "index": idx,
+                        "title": (ch.get("title") or f"Chapter {idx + 1}").strip(),
+                        "start_ms": start_ms,
+                        "end_ms": end_ms,
+                    }
+                )
+        duration_ms = int(round(float(raw.get("duration") or 0) * 1000))
+        if duration_ms == 0 and chapters:
+            duration_ms = chapters[-1]["end_ms"]
+        return {
+            "source_type": "url",
+            "source": source,
+            "video_id": raw.get("id") or "video",
+            "title": (raw.get("title") or "Untitled").strip(),
+            "uploader": (raw.get("uploader") or raw.get("channel") or "").strip(),
+            "upload_date": raw.get("upload_date") or "",
+            "language": raw.get("language") or "en",
+            "duration_ms": duration_ms,
+            "description": (raw.get("description") or "")[:4000],
+            "chapters": chapters,
+            "has_manual_subtitles": bool(raw.get("subtitles")),
+            "manual_subtitle_langs": list((raw.get("subtitles") or {}).keys()),
+        }
+
+    p = Path(source).resolve()
+    if not p.exists():
+        raise FileNotFoundError(f"Local source media not found: {p}")
+    info = ffprobe_media(p)
+    return {
+        "source_type": "local",
+        "source": str(p),
+        "video_id": p.stem,
+        "title": p.stem,
+        "uploader": "",
+        "upload_date": "",
+        "language": "en",
+        "duration_ms": info["duration_ms"],
+        "description": "",
+        "chapters": [],
+        "has_manual_subtitles": False,
+        "manual_subtitle_langs": [],
+    }
+
+
+def _find_existing_full_audio(job_dir: Path, *, min_bytes: int = 10_000) -> Path | None:
+    """Return an existing downloaded full_audio.* file in job_dir if valid and above min_bytes."""
+    candidates: list[Path] = []
+    for p in sorted(job_dir.glob("full_audio.*")):
+        if not p.is_file():
+            continue
+        suffix_l = p.suffix.lower()
+        if suffix_l in _IGNORED_AUDIO_SUFFIXES or p.name.lower().endswith(".part"):
+            continue
+        if p.stat().st_size > min_bytes:
+            candidates.append(p)
+    if not candidates:
+        return None
+    for ext in _PREFERRED_AUDIO_SUFFIXES:
+        for c in candidates:
+            if c.suffix.lower() == ext:
+                return c
+    return candidates[0]
+
+
+def download_full_audio(meta: dict[str, Any], job_dir: Path) -> Path:
+    """Return local source path or download a lightweight audio-only stream for full-video silence planning."""
+    if meta.get("source_type") == "local":
+        return Path(meta["source"])
+
+    ensure_dir(job_dir)
+    existing = _find_existing_full_audio(job_dir, min_bytes=10_000)
+    if existing is not None:
+        return existing
+
+    out_tmpl = str(job_dir / "full_audio.%(ext)s")
+    run_cmd(
+        [
+            "yt-dlp",
+            "--no-warnings",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio/best",
+            "-o",
+            out_tmpl,
+            meta["source"],
+        ],
+        timeout=600,
+    )
+    downloaded = _find_existing_full_audio(job_dir, min_bytes=10_000) or _find_existing_full_audio(
+        job_dir, min_bytes=0
+    )
+    if downloaded is None:
+        raise RuntimeError(f"yt-dlp did not create expected full_audio.* in {job_dir}")
+    return downloaded
+
+
+def download_full_source(
+    meta: dict[str, Any],
+    job_dir: Path,
+    *,
+    max_height: int = 1080,
+) -> Path:
+    """Return local source path or download & cache full_source.mp4 once via yt-dlp."""
+    if meta.get("source_type") == "local":
+        return Path(meta["source"])
+
+    ensure_dir(job_dir)
+    out_video = job_dir / "full_source.mp4"
+    if out_video.exists() and out_video.stat().st_size > 100_000:
+        return out_video
+
+    fmt = (
+        f"bestvideo[height<={max_height}][vcodec^=avc1][ext=mp4]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={max_height}][vcodec^=avc1]+bestaudio[ext=m4a]/"
+        f"bestvideo[height<={max_height}]+bestaudio/"
+        f"best[height<={max_height}]/best"
+    )
+    run_cmd(
+        [
+            "yt-dlp",
+            "--no-warnings",
+            "-f",
+            fmt,
+            "--merge-output-format",
+            "mp4",
+            "-o",
+            str(out_video),
+            meta["source"],
+        ],
+        timeout=3600,
+    )
+    if not out_video.exists() or out_video.stat().st_size == 0:
+        raise RuntimeError(f"yt-dlp did not create expected full source file: {out_video}")
+    return out_video
+
+
+def detect_silences(media_path: Path, noise_db: str = "-32dB", min_dur_s: float = 0.35) -> list[dict[str, int]]:
+    """Detect silent spans via FFmpeg silencedetect for natural chunk split points."""
+    proc = run_cmd(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-i",
+            str(media_path),
+            "-af",
+            f"silencedetect=noise={noise_db}:d={min_dur_s}",
+            "-f",
+            "null",
+            "-",
+        ],
+        check=False,
+        timeout=300,
+    )
+    silences: list[dict[str, int]] = []
+    cur_start: int | None = None
+    for line in proc.stderr.splitlines():
+        m_start = re.search(r"silence_start:\s*([0-9.]+)", line)
+        if m_start:
+            cur_start = int(round(float(m_start.group(1)) * 1000))
+            continue
+        m_end = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if m_end and cur_start is not None:
+            end_ms = int(round(float(m_end.group(1)) * 1000))
+            silences.append({"start_ms": cur_start, "end_ms": end_ms, "mid_ms": (cur_start + end_ms) // 2})
+            cur_start = None
+    return silences
+
+
+def detect_scenes(video_path: Path, threshold: float = 0.35) -> list[int]:
+    """Detect visual scene cuts (in integer ms) so cues and pauses respect picture edits."""
+    proc = run_cmd(
+        [
+            "ffmpeg",
+            "-hide_banner",
+            "-i",
+            str(video_path),
+            "-vf",
+            f"select='gt(scene,{threshold})',showinfo",
+            "-vsync",
+            "vfr",
+            "-f",
+            "null",
+            "-",
+        ],
+        check=False,
+        timeout=300,
+    )
+    cuts: list[int] = []
+    for line in proc.stderr.splitlines():
+        m = re.search(r"pts_time:([0-9.]+)", line)
+        if m:
+            ms = int(round(float(m.group(1)) * 1000))
+            if not cuts or ms - cuts[-1] >= 400:
+                cuts.append(ms)
+    return cuts
+
+
+def plan_chunks(
+    meta: dict[str, Any],
+    *,
+    target_chunk_sec: int = 180,
+    max_chunk_sec: int = 300,
+    silences: list[dict[str, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a 100% lossless gapless full-video batch chunk plan with silence snapping.
+
+    - If chapters exist: preserve chapter structure (optionally snapping chapter boundaries
+      to a silence midpoint within ±2.5s when safe) and sub-split overly long chapters at
+      silence midpoints within ±25s of ideal split points (keeping each chunk >= 20s).
+    - If no chapters exist: split along silence midpoints within ±25s of ideal split points
+      (keeping each chunk >= 20s), falling back to even splits when silence info is unavailable.
+    """
+    duration_ms = int(meta["duration_ms"])
+    if duration_ms <= 0:
+        raise ValueError("Source duration_ms must be > 0")
+
+    target_ms = max(1, int(target_chunk_sec)) * 1000
+    max_ms = max(int(max_chunk_sec), int(target_chunk_sec), 1) * 1000
+    chapters = meta.get("chapters") or []
+    min_chunk_ms = 20_000
+    subsplit_snap_ms = 25_000
+    chapter_snap_ms = 2_500
+
+    silence_mids: list[int] = sorted(
+        {
+            int(s["mid_ms"]) if "mid_ms" in s else (int(s["start_ms"]) + int(s["end_ms"])) // 2
+            for s in (silences or [])
+            if isinstance(s, dict) and ("mid_ms" in s or ("start_ms" in s and "end_ms" in s))
+        }
+    )
+
+    def _pick_split(
+        win_start: int,
+        win_end: int,
+        ideal: int,
+        *,
+        remaining_after: int = 1,
+        max_shift_ms: int = subsplit_snap_ms,
+    ) -> tuple[int, bool]:
+        if not silence_mids:
+            return ideal, False
+        lo = win_start + min_chunk_ms
+        hi = win_end - max(1, remaining_after) * min_chunk_ms
+        if lo > hi:
+            return ideal, False
+        candidates = [
+            m
+            for m in silence_mids
+            if lo <= m <= hi and abs(m - ideal) <= max_shift_ms
+        ]
+        if candidates:
+            best = min(candidates, key=lambda x: (abs(x - ideal), x))
+            return best, True
+        return ideal, False
+
+    raw_spans: list[list[Any]] = []
+
+    if chapters:
+        # Ensure gapless coverage from 0 to duration_ms
+        ordered = sorted(chapters, key=lambda c: int(c["start_ms"]))
+        cursor = 0
+        for ch in ordered:
+            s = min(duration_ms, max(cursor, int(ch["start_ms"])))
+            e = min(duration_ms, int(ch["end_ms"]))
+            if s > cursor:
+                raw_spans.append([cursor, s, "Pre-chapter", "chapter-gap"])
+                cursor = s
+            if e > s:
+                raw_spans.append([s, e, (ch.get("title") or "Chapter").strip(), "chapter"])
+                cursor = e
+        if cursor < duration_ms:
+            raw_spans.append([cursor, duration_ms, "Outro", "chapter-tail"])
+    else:
+        raw_spans.append([0, duration_ms, meta.get("title") or "Full Video", "auto"])
+
+    # Remember original span lengths before ±2.5s chapter snapping so a tiny snap
+    # does not unexpectedly force a chapter that was <= max_ms into a 2-part subsplit.
+    orig_span_lens = [e - s for s, e, _, _ in raw_spans]
+
+    # Track whether each internal boundary between raw_spans[j] and raw_spans[j+1] snapped to silence
+    boundary_snapped: list[bool] = [False] * max(0, len(raw_spans) - 1)
+    if silence_mids and len(raw_spans) > 1:
+        for j in range(len(raw_spans) - 1):
+            left_s, boundary, _, _ = raw_spans[j]
+            _, right_e, _, _ = raw_spans[j + 1]
+            left_len = boundary - left_s
+            right_len = right_e - boundary
+            min_left = min_chunk_ms if left_len >= min_chunk_ms else max(1_000, left_len // 2)
+            min_right = min_chunk_ms if right_len >= min_chunk_ms else max(1_000, right_len // 2)
+            lo = left_s + min_left
+            hi = right_e - min_right
+            if lo > hi:
+                continue
+            candidates = [
+                m
+                for m in silence_mids
+                if lo <= m <= hi and abs(m - boundary) <= chapter_snap_ms
+            ]
+            if candidates:
+                best = min(candidates, key=lambda x: (abs(x - boundary), x))
+                raw_spans[j][1] = best
+                raw_spans[j + 1][0] = best
+                boundary_snapped[j] = True
+
+    # Subdivide any span exceeding max_ms so every batch stays lightweight
+    chunks: list[dict[str, Any]] = []
+    for span_idx, (s, e, label, strategy) in enumerate(raw_spans):
+        left_snapped = boundary_snapped[span_idx - 1] if span_idx > 0 else False
+        right_snapped = boundary_snapped[span_idx] if span_idx < len(raw_spans) - 1 else False
+        span_len = e - s
+        if span_len <= max_ms or orig_span_lens[span_idx] <= max_ms:
+            chunks.append(
+                {
+                    "chunk_index": len(chunks),
+                    "chunk_id": f"chunk_{len(chunks):03d}",
+                    "title": label,
+                    "source_start_ms": s,
+                    "source_end_ms": e,
+                    "duration_ms": span_len,
+                    "strategy": strategy,
+                    "snapped_to_silence": bool(left_snapped or right_snapped),
+                }
+            )
+            continue
+
+        parts = max(2, math.ceil(span_len / max_ms), int(round(span_len / target_ms)))
+        cur = s
+        cur_start_snapped = left_snapped
+        for p_idx in range(parts):
+            if p_idx == parts - 1:
+                nxt = e
+                nxt_snapped = right_snapped
+            else:
+                remaining_parts = parts - p_idx
+                ideal = cur + (e - cur) // remaining_parts
+                nxt, nxt_snapped = _pick_split(
+                    cur,
+                    e,
+                    ideal,
+                    remaining_after=remaining_parts - 1,
+                )
+            chunks.append(
+                {
+                    "chunk_index": len(chunks),
+                    "chunk_id": f"chunk_{len(chunks):03d}",
+                    "title": f"{label} (Part {p_idx + 1}/{parts})",
+                    "source_start_ms": cur,
+                    "source_end_ms": nxt,
+                    "duration_ms": nxt - cur,
+                    "strategy": f"{strategy}+subsplit",
+                    "snapped_to_silence": bool(cur_start_snapped or nxt_snapped),
+                }
+            )
+            cur = nxt
+            cur_start_snapped = nxt_snapped
+
+    return chunks
+
+
+def compute_chunk_media_fingerprint(
+    meta: dict[str, Any],
+    chunk: dict[str, Any],
+    *,
+    full_source_path: Path | None = None,
+    max_height: int = 1080,
+) -> dict[str, Any]:
+    """Compute a deterministic fingerprint for a chunk's sliced media boundaries and source."""
+    src_path: Path | None = None
+    if full_source_path and full_source_path.exists():
+        src_path = full_source_path
+    elif meta.get("source_type") == "local" and meta.get("source"):
+        cand = Path(str(meta["source"]))
+        if cand.exists():
+            src_path = cand
+
+    src_stat: dict[str, Any] = {}
+    if src_path is not None:
+        st = src_path.stat()
+        src_stat = {
+            "name": src_path.name,
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+        }
+    else:
+        src_stat = {"source": str(meta.get("source") or ""), "video_id": str(meta.get("video_id") or "")}
+
+    payload = {
+        "source_start_ms": int(chunk["source_start_ms"]),
+        "source_end_ms": int(chunk["source_end_ms"]),
+        "duration_ms": int(chunk["source_end_ms"]) - int(chunk["source_start_ms"]),
+        "max_height": int(max_height),
+        "boundary_policy_version": int(chunk.get("boundary_policy_version", BOUNDARY_POLICY_VERSION)),
+        "source_stat": src_stat,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:16]
+    return {**payload, "fingerprint": digest}
+
+
+def _detect_window_visual_cuts_ms(
+    video_path: Path,
+    *,
+    window_start_ms: int,
+    window_dur_ms: int,
+    fps: float = 10.0,
+    mad_threshold: float = 7.5,
+) -> list[int]:
+    """Fast lightweight visual hard-cut detector on a short window via 10fps 160x90 grayscale frame MAD."""
+    if not video_path.exists() or window_dur_ms <= 200:
+        return []
+    w, h = 160, 90
+    frame_bytes = w * h
+    start_s = max(0.0, window_start_ms / 1000.0)
+    dur_s = max(0.2, window_dur_ms / 1000.0)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{start_s:.3f}",
+        "-i",
+        str(video_path),
+        "-t",
+        f"{dur_s:.3f}",
+        "-vf",
+        f"fps={fps},scale={w}:{h},format=gray",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=30)
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        raw = proc.stdout
+        n_frames = len(raw) // frame_bytes
+        if n_frames < 2:
+            return []
+        arr = np.frombuffer(raw[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, h, w)).astype(np.float32)
+        mads = np.mean(np.abs(np.diff(arr, axis=0)), axis=(1, 2))
+        cuts: list[int] = []
+        step_ms = int(round(1000.0 / fps))
+        for i, val in enumerate(mads):
+            if float(val) >= mad_threshold:
+                # Local peak suppression within 250ms
+                t_ms = window_start_ms + (i + 1) * step_ms
+                if cuts and (t_ms - cuts[-1]) < 250:
+                    continue
+                cuts.append(int(t_ms))
+        return cuts
+    except Exception:
+        return []
+
+
+def refine_chunk_boundaries_with_asr(
+    chunks: list[dict[str, Any]],
+    *,
+    full_audio_path: Path,
+    job_dir: Path,
+    full_source_path: Path | None = None,
+    language: str | None = None,
+    engine: str = "auto",
+    model_size: str = "turbo",
+    device: str = "auto",
+    window_radius_ms: int = 4500,
+    max_shift_ms: int = 3800,
+    min_chunk_ms: int = 20_000,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Refine every internal chunk boundary on continuous audio BEFORE physical slicing.
+
+    Moves shared boundary ``chunks[j].source_end_ms == chunks[j+1].source_start_ms`` together
+    so full-video coverage remains strictly gapless with zero overlap, while avoiding mid-word
+    or mid-phrase splits and aligning with audio energy troughs (and visual hard cuts if available).
+    """
+    from .asr import probe_boundary_window, select_best_boundary_cut
+
+    if len(chunks) <= 1 or not full_audio_path.exists():
+        for ch in chunks:
+            ch.setdefault("boundary_policy_version", BOUNDARY_POLICY_VERSION)
+        return chunks, []
+
+    total_dur_ms = int(chunks[-1]["source_end_ms"])
+    probe_dir = ensure_dir(job_dir / "_boundary_probes")
+    report: list[dict[str, Any]] = []
+
+    for j in range(len(chunks) - 1):
+        left_ch = chunks[j]
+        right_ch = chunks[j + 1]
+        hint_ms = int(left_ch["source_end_ms"])
+        left_ch.setdefault("chapter_hint_end_ms", hint_ms)
+        right_ch.setdefault("chapter_hint_start_ms", hint_ms)
+
+        left_start = int(left_ch["source_start_ms"])
+        right_end = int(right_ch["source_end_ms"])
+        left_len = hint_ms - left_start
+        right_len = right_end - hint_ms
+        eff_min_left = min_chunk_ms if left_len >= min_chunk_ms else max(2_000, left_len // 2)
+        eff_min_right = min_chunk_ms if right_len >= min_chunk_ms else max(2_000, right_len // 2)
+        lo_ms = left_start + eff_min_left
+        hi_ms = right_end - eff_min_right
+
+        if lo_ms >= hi_ms:
+            report.append(
+                {
+                    "boundary_index": j,
+                    "left_chunk_id": left_ch["chunk_id"],
+                    "right_chunk_id": right_ch["chunk_id"],
+                    "chapter_hint_ms": hint_ms,
+                    "selected_ms": hint_ms,
+                    "delta_ms": 0,
+                    "status": "needs_review",
+                    "reason": "window_too_tight",
+                    "boundary_policy_version": BOUNDARY_POLICY_VERSION,
+                }
+            )
+            continue
+
+        win_start = max(0, hint_ms - window_radius_ms)
+        win_end = min(total_dur_ms, hint_ms + window_radius_ms)
+        win_dur = max(500, win_end - win_start)
+
+        probe_key = f"b{j:03d}_{win_start}_{win_end}"
+        probe_wav = probe_dir / f"{probe_key}.wav"
+        probe_json = probe_dir / f"{probe_key}.json"
+
+        probe_data: dict[str, Any] | None = None
+        if probe_json.exists():
+            try:
+                cached = read_json(probe_json)
+                if (
+                    int(cached.get("win_start_ms", -1)) == win_start
+                    and int(cached.get("win_end_ms", -1)) == win_end
+                    and isinstance(cached.get("words"), list)
+                    and isinstance(cached.get("rms_db_10ms"), list)
+                ):
+                    probe_data = cached
+            except Exception:
+                probe_data = None
+
+        if probe_data is None:
+            if not probe_wav.exists() or probe_wav.stat().st_size < 1000:
+                run_cmd(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-hide_banner",
+                        "-ss",
+                        f"{win_start / 1000.0:.3f}",
+                        "-i",
+                        str(full_audio_path),
+                        "-t",
+                        f"{win_dur / 1000.0:.3f}",
+                        "-vn",
+                        "-ac",
+                        "1",
+                        "-ar",
+                        "16000",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(probe_wav),
+                    ],
+                    timeout=120,
+                )
+            probe_data = probe_boundary_window(
+                probe_wav,
+                engine=engine,
+                language=language,
+                model_size=model_size,
+                device=device,
+            )
+            probe_data["win_start_ms"] = win_start
+            probe_data["win_end_ms"] = win_end
+            write_json(probe_json, probe_data)
+
+        visual_cuts_ms: list[int] = []
+        if full_source_path and full_source_path.exists():
+            visual_cuts_ms = _detect_window_visual_cuts_ms(
+                full_source_path,
+                window_start_ms=win_start,
+                window_dur_ms=win_dur,
+            )
+
+        decision = select_best_boundary_cut(
+            probe_data.get("words") or [],
+            rms_db_10ms=probe_data.get("rms_db_10ms") or [],
+            window_start_ms=win_start,
+            hint_ms=hint_ms,
+            lo_ms=lo_ms,
+            hi_ms=hi_ms,
+            max_shift_ms=max_shift_ms,
+            visual_cuts_ms=visual_cuts_ms,
+            protected_cuts=set(int(x) for x in (probe_data.get("protected_cuts") or [])),
+        )
+
+        selected_ms = int(decision["selected_ms"])
+        left_ch["source_end_ms"] = selected_ms
+        left_ch["duration_ms"] = selected_ms - int(left_ch["source_start_ms"])
+        right_ch["source_start_ms"] = selected_ms
+        right_ch["duration_ms"] = int(right_ch["source_end_ms"]) - selected_ms
+
+        is_safe = decision["status"] in ("safe_sentence_end", "safe_pause", "safe_clause_pause")
+        left_ch["boundary_end_status"] = decision["status"]
+        right_ch["boundary_start_status"] = decision["status"]
+        left_ch["snapped_to_silence"] = bool(left_ch.get("snapped_to_silence") or is_safe)
+        right_ch["snapped_to_silence"] = bool(right_ch.get("snapped_to_silence") or is_safe)
+        left_ch["boundary_policy_version"] = BOUNDARY_POLICY_VERSION
+        right_ch["boundary_policy_version"] = BOUNDARY_POLICY_VERSION
+
+        report.append(
+            {
+                "boundary_index": j,
+                "left_chunk_id": left_ch["chunk_id"],
+                "right_chunk_id": right_ch["chunk_id"],
+                "chapter_hint_ms": hint_ms,
+                "selected_ms": selected_ms,
+                "delta_ms": int(decision["delta_ms"]),
+                "status": decision["status"],
+                "reason": decision["reason"],
+                "left_words": decision.get("left_words", ""),
+                "right_words": decision.get("right_words", ""),
+                "gap_ms": decision.get("gap_ms"),
+                "gap_min_rms_db": decision.get("gap_min_rms_db"),
+                "visual_cut_aligned": bool(decision.get("visual_cut_aligned")),
+                "visual_cut_ms": decision.get("visual_cut_ms"),
+                "asr_engine": probe_data.get("engine"),
+                "boundary_policy_version": BOUNDARY_POLICY_VERSION,
+            }
+        )
+
+    for ch in chunks:
+        ch.setdefault("boundary_policy_version", BOUNDARY_POLICY_VERSION)
+
+    return chunks, report
+
+
+def prepare_chunk_media(
+    meta: dict[str, Any],
+    chunk: dict[str, Any],
+    chunk_dir: Path,
+    *,
+    full_source_path: Path | None = None,
+    max_height: int = 1080,
+) -> Path:
+    """Ensure chunk_dir/source.mp4 exists and matches the exact boundary fingerprint."""
+    ensure_dir(chunk_dir)
+    out_video = chunk_dir / "source.mp4"
+    meta_path = chunk_dir / "source_meta.json"
+    expected_fp = compute_chunk_media_fingerprint(
+        meta,
+        chunk,
+        full_source_path=full_source_path,
+        max_height=max_height,
+    )
+
+    if out_video.exists() and out_video.stat().st_size > 10_000 and meta_path.exists():
+        try:
+            saved_meta = read_json(meta_path)
+            if saved_meta.get("fingerprint") == expected_fp["fingerprint"]:
+                return out_video
+        except Exception:
+            pass
+        # Stale boundary or source change: discard stale slice cleanly
+        out_video.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
+    elif out_video.exists() and out_video.stat().st_size > 10_000 and not meta_path.exists():
+        # Legacy chunk directory without source_meta.json: verify duration tolerance
+        try:
+            info = ffprobe_media(out_video)
+            old_dur = int(info.get("duration_ms") or 0)
+            planned_dur = int(chunk["source_end_ms"]) - int(chunk["source_start_ms"])
+            if abs(old_dur - planned_dur) <= 250:
+                write_json(meta_path, expected_fp)
+                return out_video
+        except Exception:
+            pass
+        out_video.unlink(missing_ok=True)
+
+    start_s = chunk["source_start_ms"] / 1000.0
+    end_s = chunk["source_end_ms"] / 1000.0
+    dur_s = end_s - start_s
+
+    if full_source_path and full_source_path.exists():
+        # Frame-accurate clean cut from already-downloaded full source
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-ss",
+                f"{start_s:.3f}",
+                "-i",
+                str(full_source_path),
+                "-t",
+                f"{dur_s:.3f}",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-video_track_timescale",
+                "90000",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-avoid_negative_ts",
+                "make_zero",
+                str(out_video),
+            ]
+        )
+        write_json(meta_path, expected_fp)
+        return out_video
+
+    if meta["source_type"] == "local":
+        return prepare_chunk_media(
+            meta,
+            chunk,
+            chunk_dir,
+            full_source_path=Path(meta["source"]),
+            max_height=max_height,
+        )
+
+    # Download ONLY this batch section via yt-dlp (fast for long videos!)
+    section = f"*{ms_to_hms(chunk['source_start_ms'])}-{ms_to_hms(chunk['source_end_ms'])}"
+    fmt = f"bestvideo[height<={max_height}][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[height<={max_height}]+bestaudio/best[height<={max_height}]/best"
+    run_cmd(
+        [
+            "yt-dlp",
+            "--no-warnings",
+            "-f",
+            fmt,
+            "--merge-output-format",
+            "mp4",
+            "--download-sections",
+            section,
+            "--force-keyframes-at-cuts",
+            "-o",
+            str(out_video),
+            meta["source"],
+        ],
+        timeout=600,
+    )
+    if not out_video.exists():
+        raise RuntimeError(f"yt-dlp did not create expected chunk file: {out_video}")
+    write_json(meta_path, expected_fp)
+    return out_video
+
+
+def extract_audio_16k(video_path: Path, wav_out: Path) -> Path:
+    if wav_out.exists() and wav_out.stat().st_size > 1000:
+        return wav_out
+    ensure_dir(wav_out.parent)
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_out),
+        ]
+    )
+    return wav_out
+
+
+def extract_chunk_audio_from_full(full_audio: Path, chunk: dict[str, Any], wav_out: Path) -> Path:
+    """Fast-slice chunk[source_start_ms..source_end_ms] from full_audio into 16kHz mono PCM WAV."""
+    if wav_out.exists() and wav_out.stat().st_size > 1000:
+        return wav_out
+    start_ms = int(chunk["source_start_ms"])
+    end_ms = int(chunk["source_end_ms"])
+    dur_ms = end_ms - start_ms
+    if start_ms < 0 or dur_ms <= 0:
+        raise ValueError(f"Invalid chunk audio range: {start_ms}..{end_ms}")
+    ensure_dir(wav_out.parent)
+    run_cmd(
+        [
+            "ffmpeg",
+            "-y",
+            "-hide_banner",
+            "-ss",
+            f"{start_ms / 1000.0:.3f}",
+            "-i",
+            str(full_audio),
+            "-t",
+            f"{dur_ms / 1000.0:.3f}",
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-c:a",
+            "pcm_s16le",
+            str(wav_out),
+        ]
+    )
+    return wav_out
+
+
+def detect_bgm_profile(wav_16k: Path, speech_spans_ms: list[tuple[int, int]]) -> dict[str, Any]:
+    """Estimate background music/ambience level by comparing speech vs non-speech RMS dBFS.
+
+    Excludes a 150ms margin on both sides of every speech span so trailing breaths and room
+    reverb do not inflate the measured background floor.
+    """
+    with wave.open(str(wav_16k), "rb") as wf:
+        n_channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        sample_rate = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw_pcm = wf.readframes(n_frames)
+
+    if sampwidth != 2:
+        raise ValueError(f"Expected 16-bit PCM WAV for BGM detection, got {sampwidth * 8}-bit")
+
+    if n_frames == 0 or sample_rate <= 0:
+        return {
+            "speech_rms_db": -96.0,
+            "bg_rms_db": -96.0,
+            "bg_to_speech_db": 0.0,
+            "non_speech_ms": 0,
+            "has_significant_bgm": False,
+            "recommended_mode": "none",
+            "reason": "empty audio",
+        }
+
+    samples = np.frombuffer(raw_pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    if n_channels > 1:
+        samples = samples.reshape(-1, n_channels).mean(axis=1)
+
+    n_samples = samples.size
+    margin_samples = int(round(0.150 * sample_rate))
+    speech_mask = np.zeros(n_samples, dtype=bool)
+    excluded_from_bg = np.zeros(n_samples, dtype=bool)
+
+    for span in speech_spans_ms:
+        s_ms, e_ms = int(span[0]), int(span[1])
+        s_idx = max(0, min(n_samples, int(round(s_ms * sample_rate / 1000.0))))
+        e_idx = max(0, min(n_samples, int(round(e_ms * sample_rate / 1000.0))))
+        if e_idx <= s_idx:
+            continue
+        speech_mask[s_idx:e_idx] = True
+        bg_lo = max(0, s_idx - margin_samples)
+        bg_hi = min(n_samples, e_idx + margin_samples)
+        excluded_from_bg[bg_lo:bg_hi] = True
+
+    bg_mask = ~excluded_from_bg
+    non_speech_samples = int(np.count_nonzero(bg_mask))
+    non_speech_ms = int(round(non_speech_samples * 1000.0 / sample_rate))
+
+    def _rms_dbfs(arr: np.ndarray) -> float:
+        if arr.size == 0:
+            return -96.0
+        rms = float(np.sqrt(np.mean(arr.astype(np.float64) ** 2)))
+        if rms <= 1e-10:
+            return -96.0
+        return max(-96.0, float(20.0 * np.log10(rms)))
+
+    speech_rms_db = round(_rms_dbfs(samples[speech_mask]), 2)
+    bg_rms_db = round(_rms_dbfs(samples[bg_mask]), 2)
+    bg_to_speech_db = round(bg_rms_db - speech_rms_db, 2)
+
+    has_significant_bgm = bool(
+        non_speech_ms >= 1500 and bg_rms_db > -38.0 and bg_to_speech_db > -22.0
+    )
+    recommended_mode = "duck-original" if has_significant_bgm else "none"
+
+    if has_significant_bgm:
+        reason = (
+            f"significant BGM/ambience detected (bg={bg_rms_db:.1f} dBFS, "
+            f"speech={speech_rms_db:.1f} dBFS, ratio={bg_to_speech_db:.1f} dB "
+            f"across {non_speech_ms}ms non-speech)"
+        )
+    elif non_speech_ms < 1500:
+        reason = f"insufficient non-speech audio ({non_speech_ms}ms < 1500ms) to confirm BGM"
+    elif bg_rms_db <= -38.0:
+        reason = f"quiet non-speech floor (bg={bg_rms_db:.1f} dBFS <= -38.0 dBFS)"
+    else:
+        reason = (
+            f"low background-to-speech ratio ({bg_to_speech_db:.1f} dB <= -22.0 dB; "
+            f"bg={bg_rms_db:.1f} dBFS, speech={speech_rms_db:.1f} dBFS)"
+        )
+
+    return {
+        "speech_rms_db": float(speech_rms_db),
+        "bg_rms_db": float(bg_rms_db),
+        "bg_to_speech_db": float(bg_to_speech_db),
+        "non_speech_ms": int(non_speech_ms),
+        "has_significant_bgm": has_significant_bgm,
+        "recommended_mode": recommended_mode,
+        "reason": reason,
+    }
+
+
+def _concat_pcm_wavs_48k(wav_paths: list[Path], out_wav: Path) -> Path:
+    """Sample-accurately concatenate 48kHz 16-bit PCM WAV files, normalizing mono/stereo if needed."""
+    target_sr = 48_000
+    target_sw = 2
+    channels_list: list[int] = []
+    for wp in wav_paths:
+        with wave.open(str(wp), "rb") as wf:
+            sr = wf.getframerate()
+            sw = wf.getsampwidth()
+            ch = wf.getnchannels()
+            if sr != target_sr or sw != target_sw:
+                raise ValueError(
+                    f"Expected 48kHz 16-bit PCM WAV for zero-drift stitch, got {sr}Hz {sw * 8}-bit in {wp}"
+                )
+            if ch not in (1, 2):
+                raise ValueError(f"Expected mono or stereo PCM WAV for stitch, got {ch}ch in {wp}")
+            channels_list.append(ch)
+
+    out_channels = 2 if any(ch == 2 for ch in channels_list) else 1
+    ensure_dir(out_wav.parent)
+    tmp_wav = out_wav.with_suffix(out_wav.suffix + ".tmp")
+    block_frames = 65_536
+    try:
+        with wave.open(str(tmp_wav), "wb") as out_wf:
+            out_wf.setnchannels(out_channels)
+            out_wf.setsampwidth(target_sw)
+            out_wf.setframerate(target_sr)
+            for wp in wav_paths:
+                with wave.open(str(wp), "rb") as in_wf:
+                    in_ch = in_wf.getnchannels()
+                    while True:
+                        raw = in_wf.readframes(block_frames)
+                        if not raw:
+                            break
+                        if in_ch == out_channels:
+                            out_wf.writeframesraw(raw)
+                        elif in_ch == 1 and out_channels == 2:
+                            mono = np.frombuffer(raw, dtype=np.int16)
+                            stereo = np.empty(mono.size * 2, dtype=np.int16)
+                            stereo[0::2] = mono
+                            stereo[1::2] = mono
+                            out_wf.writeframesraw(stereo.tobytes())
+        os.replace(tmp_wav, out_wav)
+    except Exception:
+        if tmp_wav.exists():
+            tmp_wav.unlink(missing_ok=True)
+        raise
+    return out_wav
+
+
+def stitch_chunks(
+    job_dir: Path,
+    *,
+    hardsub: bool = True,
+    bilingual: bool = False,
+    out_name: str | None = None,
+) -> Path:
+    """Losslessly concatenate completed batch outputs back into one continuous video.
+
+    When every ready chunk has a 48kHz PCM ``mix_final.wav``, performs a zero-drift stitch:
+    video streams are stream-copied losslessly while PCM WAV audio is concatenated
+    sample-accurately into ``stitched_mix.wav`` and encoded once cleanly to AAC.
+    Falls back to ``-c copy`` only when any chunk lacks ``mix_final.wav``.
+    """
+    chunks = read_json(job_dir / "chunks.json")
+    if bilingual:
+        target_filename = "output_dub_bilingual.mp4"
+        concat_filename = "concat_bilingual.txt"
+        default_out_name = "stitched_dub_bilingual.mp4"
+    elif hardsub:
+        target_filename = "output_dub_sub.mp4"
+        concat_filename = "concat_sub.txt"
+        default_out_name = "stitched_dub_sub.mp4"
+    else:
+        target_filename = "output_dub_clean.mp4"
+        concat_filename = "concat_clean.txt"
+        default_out_name = "stitched_dub_clean.mp4"
+
+    ready: list[Path] = []
+    missing: list[str] = []
+    for ch in chunks:
+        p = job_dir / "chunks" / ch["chunk_id"] / target_filename
+        if p.exists():
+            ready.append(p)
+        else:
+            missing.append(ch["chunk_id"])
+
+    if not ready:
+        raise RuntimeError(f"No completed chunks found ({target_filename})")
+
+    concat_list = job_dir / concat_filename
+    lines = []
+    for p in ready:
+        escaped = str(p.resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines.append(f"file '{escaped}'")
+    concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    out_path = job_dir / (out_name or default_out_name)
+    wav_paths = [p.parent / "mix_final.wav" for p in ready]
+    all_have_pcm = all(wp.exists() and wp.stat().st_size > 44 for wp in wav_paths)
+
+    stitched_wav = job_dir / "stitched_mix.wav"
+    if all_have_pcm:
+        _concat_pcm_wavs_48k(wav_paths, stitched_wav)
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-i",
+                str(stitched_wav),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ],
+            timeout=1800,
+        )
+        audio_stitch_mode = "pcm_zero_drift"
+    else:
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_path),
+            ],
+            timeout=1800,
+        )
+        audio_stitch_mode = "stream_copy"
+
+    media_info = ffprobe_media(out_path)
+    v_dur = media_info.get("video_duration_ms")
+    a_dur = media_info.get("audio_duration_ms")
+    av_delta_ms = abs(int(v_dur) - int(a_dur)) if (v_dur is not None and a_dur is not None) else None
+
+    write_json(
+        job_dir / "stitch_report.json",
+        {
+            "output": str(out_path),
+            "hardsub": hardsub,
+            "bilingual": bilingual,
+            "audio_stitch_mode": audio_stitch_mode,
+            "stitched_mix_wav": str(stitched_wav) if audio_stitch_mode == "pcm_zero_drift" else None,
+            "av_delta_ms": av_delta_ms,
+            "stitched_chunks": [p.parent.name for p in ready],
+            "missing_chunks": missing,
+            "media_info": media_info,
+        },
+    )
+    return out_path

@@ -1,0 +1,21 @@
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+dist/
+build/
+
+# Local media jobs, caches, and heavy binaries
+jobs/
+*.mp4
+*.m4a
+*.wav
+*.mp3
+
+# Secrets & local scratch
+.env
+.env.*
+.claude/settings.local.json
+.scratch/
