@@ -1720,6 +1720,8 @@ def build_global_pass0_glossary(
 
 {_GLOSSARY_CLASSIFY_RULES_PROMPT}
 
+重要要求：本次共提供 {len(cand_payload)} 个候选词，`decisions` 数组必须覆盖下方全部 {len(cand_payload)} 个候选词（每项一个决策对象，`source` 对应候选词原文；不需要锁定的请显式填 `"action": "ignore"`，禁止遗漏或返回空数组）。
+
 严格输出一个 JSON 对象，不要代码块或解释：
 {{
 {meta_fields}  "decisions": [
@@ -1743,7 +1745,7 @@ def build_global_pass0_glossary(
                 prompt,
                 llm_config=cfg,
                 temperature=0.1,
-                max_tokens=2200,
+                max_tokens=2600,
                 retries=2,
                 tracker=tracker,
                 tier="tier1",
@@ -1758,17 +1760,10 @@ def build_global_pass0_glossary(
 
         if isinstance(parsed, dict):
             decisions_raw = parsed.get("decisions")
-            if not isinstance(decisions_raw, list):
+            if not isinstance(decisions_raw, list) or len(decisions_raw) == 0:
                 raise RuntimeError(
-                    f"Pass-0 global glossary classification returned invalid structure on batch {b_idx + 1}/{len(batches)}: "
-                    "missing list 'decisions'"
+                    f"Pass-0 global glossary classification returned empty/missing 'decisions' list on batch {b_idx + 1}/{len(batches)}"
                 )
-            if not glossary_data.get("domain") and isinstance(parsed.get("domain"), str) and parsed["domain"].strip():
-                glossary_data["domain"] = parsed["domain"].strip()
-                any_changed = True
-            if not glossary_data.get("style") and isinstance(parsed.get("style"), str) and parsed["style"].strip():
-                glossary_data["style"] = parsed["style"].strip()
-                any_changed = True
             decisions = decisions_raw
         elif isinstance(parsed, list) and len(parsed) > 0:
             decisions = parsed
@@ -1777,20 +1772,72 @@ def build_global_pass0_glossary(
                 f"Pass-0 global glossary classification returned invalid/empty JSON payload on batch {b_idx + 1}/{len(batches)}"
             )
 
-        if decisions and not any(isinstance(d, dict) for d in decisions):
+        valid_actions = {"keep_with_note", "keep", "translate", "ignore"}
+        covered_keys: set[str] = set()
+        for d_idx, dec in enumerate(decisions):
+            if not isinstance(dec, dict):
+                raise RuntimeError(
+                    f"Pass-0 global glossary classification returned non-object decision[{d_idx}] on batch {b_idx + 1}/{len(batches)}"
+                )
+            src_raw = dec.get("source")
+            src_clean = re.sub(r"\s+", " ", _strip_edge_punct(src_raw)).strip() if isinstance(src_raw, str) else ""
+            if not src_clean:
+                raise RuntimeError(
+                    f"Pass-0 global glossary classification returned decision[{d_idx}] with missing/empty 'source' on batch {b_idx + 1}/{len(batches)}"
+                )
+            act_raw = dec.get("action")
+            act = act_raw.strip().lower() if isinstance(act_raw, str) else ""
+            if act not in valid_actions:
+                raise RuntimeError(
+                    f"Pass-0 global glossary classification returned invalid action {act_raw!r} for source {src_clean!r} on batch {b_idx + 1}/{len(batches)}"
+                )
+            if act == "translate" and not _clean_glossary_value(str(dec.get("target") or "")):
+                raise RuntimeError(
+                    f"Pass-0 global glossary classification returned empty 'target' for translate decision {src_clean!r} on batch {b_idx + 1}/{len(batches)}"
+                )
+            names_for_dec = [src_clean]
+            if isinstance(dec.get("aliases"), list):
+                names_for_dec.extend(str(a).strip() for a in dec["aliases"] if isinstance(a, str) and a.strip())
+            for nm in names_for_dec:
+                nk = _norm_term_key(nm)
+                ck = _canonical_phrase_key(nm)
+                if nk:
+                    covered_keys.add(nk)
+                    if nk.endswith("s") and len(nk) > 4:
+                        covered_keys.add(nk[:-1])
+                    else:
+                        covered_keys.add(nk + "s")
+                if ck:
+                    covered_keys.add(ck)
+
+        missing_cands = [
+            str(c.get("term") or "")
+            for c in batch
+            if _norm_term_key(str(c.get("term") or "")) not in covered_keys
+            and _canonical_phrase_key(str(c.get("term") or "")) not in covered_keys
+        ]
+        if missing_cands:
             raise RuntimeError(
-                f"Pass-0 global glossary classification returned non-object decisions on batch {b_idx + 1}/{len(batches)}"
+                f"Pass-0 global glossary classification missing decisions on batch {b_idx + 1}/{len(batches)} for candidate(s): "
+                f"{', '.join(missing_cands[:8])}"
             )
 
-        if decisions:
-            added, chg = _apply_term_classification_decisions(
-                glossary_data,
-                decisions,
-                chunk_id="pass0",
-                stage="pass0_global",
-            )
-            if added or chg:
+        if isinstance(parsed, dict):
+            if not glossary_data.get("domain") and isinstance(parsed.get("domain"), str) and parsed["domain"].strip():
+                glossary_data["domain"] = parsed["domain"].strip()
                 any_changed = True
+            if not glossary_data.get("style") and isinstance(parsed.get("style"), str) and parsed["style"].strip():
+                glossary_data["style"] = parsed["style"].strip()
+                any_changed = True
+
+        added, chg = _apply_term_classification_decisions(
+            glossary_data,
+            decisions,
+            chunk_id="pass0",
+            stage="pass0_global",
+        )
+        if added or chg:
+            any_changed = True
 
     if not glossary_data.get("domain"):
         glossary_data["domain"] = "通用内容"
@@ -2921,6 +2968,61 @@ _NON_MODAL_SUFFIXES: dict[str, set[str]] = {
 }
 
 
+def _is_valid_spoken_candidate(
+    zh_text: str,
+    en_text: str,
+    glossary_data: dict[str, Any] | None = None,
+    ref_zh: str | None = None,
+) -> bool:
+    """Allow normal Chinese text, or pure kept-English glossary terms / acronyms / numbers without stray untranslated English."""
+    z = (zh_text or "").strip()
+    if len(z) < 2:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", z):
+        return True
+
+    alpha_tokens = re.findall(r"[A-Za-z][A-Za-z0-9._-]*", z)
+    has_digits = bool(re.search(r"\d", z))
+    if not alpha_tokens and not has_digits:
+        return False
+
+    if not alpha_tokens:
+        return True
+
+    allowed_words: set[str] = set()
+    if glossary_data:
+        for ent in match_terms_in_text(en_text, glossary_data, include_proposed=True):
+            policy = str(ent.get("policy") or "").strip().lower()
+            tgt = str(ent.get("target") or "")
+            is_kept_en = policy in ("keep", "keep_with_note") or (
+                tgt.isascii() and not re.search(r"[\u4e00-\u9fff]", tgt)
+            )
+            if not is_kept_en:
+                continue
+            for phrase in (ent.get("source"), tgt, *(ent.get("aliases") or [])):
+                for w in re.findall(r"[A-Za-z0-9]+", str(phrase or "").lower()):
+                    allowed_words.add(w)
+                    allowed_words.add(_canonical_sing_word(w))
+    for acr in re.findall(r"\b[A-Z]{2,5}\b", en_text or ""):
+        allowed_words.add(acr.lower())
+    if not allowed_words and ref_zh and not re.search(r"[\u4e00-\u9fff]", ref_zh):
+        for w in re.findall(r"[A-Za-z0-9]+", ref_zh.lower()):
+            allowed_words.add(w)
+            allowed_words.add(_canonical_sing_word(w))
+
+    if not allowed_words:
+        return False
+
+    for tok in alpha_tokens:
+        parts = re.findall(r"[a-z0-9]+", tok.lower())
+        if not parts:
+            return False
+        for p in parts:
+            if p not in allowed_words and _canonical_sing_word(p) not in allowed_words:
+                return False
+    return True
+
+
 def check_group_coherence(
     group_en_list: list[str],
     group_zh_list: list[str],
@@ -2939,7 +3041,8 @@ def check_group_coherence(
     # 1. Per-sibling non-empty & minimum syllable check + 2. Non-final continuation ellipsis check
     for idx, raw_z in enumerate(group_zh_list):
         z = (raw_z or "").strip()
-        if len(z) < 2 or not re.search(r"[\u4e00-\u9fff]", z):
+        ref_z = ref_zh_list[idx] if ref_zh_list and idx < len(ref_zh_list) else None
+        if not _is_valid_spoken_candidate(z, group_en_list[idx], glossary_data, ref_z):
             issues.append(f"empty_sibling:{idx}")
             continue
         req_min = 2
@@ -3026,7 +3129,7 @@ def check_semantic_integrity(
     cand = zh_candidate.strip()
     if len(cand) < 2:
         return False, ["empty_candidate"]
-    if not re.search(r"[\u4e00-\u9fff]", cand):
+    if not _is_valid_spoken_candidate(cand, text_en, glossary_data, zh_initial):
         return False, ["no_chinese_chars"]
 
     init_syl = count_spoken_syllables(zh_initial)
@@ -3035,7 +3138,8 @@ def check_semantic_integrity(
     if direction == "expand":
         if cand_syl < init_syl:
             issues.append("shorter_than_initial")
-        max_allowed_syl = max(init_syl + 4, int(init_syl * 1.75))
+        win_floor = (target_syllables + 4) if target_syllables is not None else 0
+        max_allowed_syl = max(init_syl + 4, int(math.ceil(init_syl * 1.75)), win_floor)
         if cand_syl > max_allowed_syl:
             issues.append("over_expanded")
     else:
@@ -3080,7 +3184,7 @@ def _reflection_candidate_ok(
     glossary_data: dict[str, Any] | None = None,
 ) -> bool:
     cand = zh_polished.strip()
-    if len(cand) < 2 or not re.search(r"[\u4e00-\u9fff]", cand):
+    if not _is_valid_spoken_candidate(cand, en_clean, glossary_data, zh_draft):
         return False
     draft_syl = count_spoken_syllables(zh_draft)
     cand_syl = count_spoken_syllables(cand)
@@ -3466,6 +3570,12 @@ def batch_rewrite_groups_tier2(
                             f"极短时间窗超长({c.get('measured_ms')}ms > {c.get('allowed_ms')}ms)，"
                             f"必须精炼到严格不超过 {t_syl} 音节（绝不加“咱们/这就/吧”等凑字词）"
                         )
+                    elif t_syl <= 6:
+                        action_note = (
+                            f"短时间窗超长({c.get('measured_ms')}ms > {c.get('allowed_ms')}ms)，"
+                            f"需精炼到约 {t_syl} 音节（绝不超越 {t_syl} 音节太长）；若必须保留的英文术语本身已占满预算，"
+                            "可直接省略多余的引导汉字（如“叫/即/就是/所以”）只保留术语本身，严禁把英文硬锁术语改译中文"
+                        )
                     else:
                         action_note = (
                             f"超长({c.get('measured_ms')}ms > {c.get('allowed_ms')}ms)，"
@@ -3474,7 +3584,9 @@ def batch_rewrite_groups_tier2(
                 elif direction == "expand":
                     action_note = (
                         f"偏短嘴动无声({c.get('measured_ms')}ms < {c.get('base_ms')}ms)，"
-                        f"需忠实原意说饱满到约 {t_syl} 音节（可从同组超长兄弟句顺滑承接子句），严禁瞎编注水"
+                        f"必须用自然完整的口语表达扩展至约 {t_syl} 音节（不少于 {max(4, t_syl - 1)} 音节）："
+                        "同组多条可从超长兄弟句顺滑承接子句；若为单句或原英文含口语停顿/省略（如 Uh/……），"
+                        "请结合前后句语境补全完整谓语与宾语、去掉干瘪省略号，确保忠实原意且不瞎编事实"
                     )
                 elif direction == "coherence":
                     action_note = (
@@ -3642,9 +3754,9 @@ def rewrite_cue_for_timing(
 原英文：{text_en}
 参考完整译文：{zh_initial}"""
     else:
-        prompt = f"""以下中文配音稿过于简短，容易出现“嘴动无声”。请严格对照英文原句，将其自然补全为约 {target_syllables} 个音节左右（1个汉字算1音节）的中文口语配音稿。
+        prompt = f"""以下中文配音稿过于简短，容易出现“嘴动无声”。请严格对照英文原句与前后文，将其自然补全为约 {target_syllables} 个音节（1个汉字算1音节，不少于 {max(4, target_syllables - 1)} 个音节）的中文口语配音稿。
 严格要求：
-1. **100%忠实于英文原句**：只还原原句已有主语、修饰语与自然衔接，**严禁编造事实或堆砌无意义水词**。
+1. **忠实于英文原句与前后语境**：还原原句隐含的主语、谓语、宾语及修饰语（若原英文有口语停顿如 `Uh` 或半句省略，可结合紧邻前后句自然说完），**严禁编造新事实或堆砌无意义水词**。
 2. 保留所有关键数字、英文缩写和指定术语。{num_hint}
 3. 不要加括号注释或解释，不要用“……”结尾，直接输出最终中文配音句子。
 {term_block}{ctx_block}

@@ -234,30 +234,49 @@ class TestGlobalPass0AndProjection(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             gpath = Path(td) / "glossary.json"
-            llm_reply = json.dumps(
-                {
-                    "domain": "软件工程",
-                    "style": "自然技术分享",
-                    "decisions": [
-                        {
-                            "source": "diagram",
-                            "action": "keep_with_note",
-                            "target": "diagram",
-                            "note": "可视化设计图对象",
-                            "status": "confirmed",
-                        },
-                        {
-                            "source": "prototype",
-                            "action": "translate",
-                            "target": "原型",
-                            "strictness": "soft",
-                            "status": "confirmed",
-                        },
-                    ],
-                },
-                ensure_ascii=False,
-            )
-            with mock.patch("yt2bili_proto.translator._call_llm_api", return_value=llm_reply) as mock_llm:
+
+            def _fake_llm_full_coverage(prompt: str, **kwargs):
+                marker = "全片候选词：\n"
+                raw_cands = json.loads(prompt.split(marker, 1)[1])
+                decs = []
+                for c in raw_cands:
+                    term = c["term"]
+                    low = term.lower()
+                    if low == "diagram":
+                        decs.append(
+                            {
+                                "source": term,
+                                "action": "keep_with_note",
+                                "target": "diagram",
+                                "note": "可视化设计图对象",
+                                "status": "confirmed",
+                            }
+                        )
+                    elif low == "prototype":
+                        decs.append(
+                            {
+                                "source": term,
+                                "action": "translate",
+                                "target": "原型",
+                                "strictness": "soft",
+                                "status": "confirmed",
+                            }
+                        )
+                    else:
+                        decs.append(
+                            {
+                                "source": term,
+                                "action": "ignore",
+                                "target": "",
+                                "status": "confirmed",
+                            }
+                        )
+                return json.dumps(
+                    {"domain": "软件工程", "style": "自然技术分享", "decisions": decs},
+                    ensure_ascii=False,
+                )
+
+            with mock.patch("yt2bili_proto.translator._call_llm_api", side_effect=_fake_llm_full_coverage) as mock_llm:
                 gd = translator.build_global_pass0_glossary(
                     chunks_cues,
                     meta={"video_id": "vid1", "title": "Test", "chapters": []},
@@ -862,7 +881,7 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
         chunks_cues = [
             (
                 {"chunk_index": 0, "chunk_id": "chunk_000", "title": "Intro"},
-                [{"id": 1, "text_en": "AlphaTool uses BetaSpec and GammaEngine in production."}],
+                [{"id": 1, "text_en": "AlphaTool uses BetaSpec, GammaEngine, and DeltaGraph in production."}],
             ),
             (
                 {"chunk_index": 1, "chunk_id": "chunk_001", "title": "Core"},
@@ -879,7 +898,17 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
         )
         cfg = translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="m1")
 
-        for bad_response in ("not valid json at all", json.dumps({"decisions": "wrong_type"}), ConnectionError("timeout")):
+        bad_payloads = (
+            "not valid json at all",
+            json.dumps({"decisions": "wrong_type"}),
+            json.dumps({"decisions": []}),
+            json.dumps([{}]),
+            json.dumps({"decisions": [{"source": "", "action": "keep", "target": "X"}]}),
+            json.dumps({"decisions": [{"source": "GammaEngine", "action": "bogus_action", "target": "GammaEngine"}]}),
+            json.dumps({"decisions": [{"source": "GammaEngine", "action": "keep", "target": "GammaEngine"}]}),  # partial/missing batch candidates
+            ConnectionError("timeout"),
+        )
+        for bad_response in bad_payloads:
             with tempfile.TemporaryDirectory() as td:
                 gpath = Path(td) / "glossary.json"
                 gpath.write_text(json.dumps(initial_gd, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -887,16 +916,23 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
 
                 call_n = 0
 
-                def _fake_llm(*args, **kwargs):
+                def _fake_llm(prompt: str, *args, **kwargs):
                     nonlocal call_n
                     call_n += 1
                     if call_n == 1:
+                        raw_cands = json.loads(prompt.split("全片候选词：\n", 1)[1])
                         return json.dumps(
                             {
                                 "domain": "Software",
                                 "style": "自然口语",
                                 "decisions": [
-                                    {"source": "AlphaTool", "action": "keep", "strictness": "hard", "target": "AlphaTool"}
+                                    {
+                                        "source": c["term"],
+                                        "action": "keep" if idx == 0 else "ignore",
+                                        "strictness": "hard",
+                                        "target": c["term"] if idx == 0 else "",
+                                    }
+                                    for idx, c in enumerate(raw_cands)
                                 ],
                             }
                         )
@@ -924,6 +960,46 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
                 self.assertEqual(gpath.read_text(encoding="utf-8"), initial_raw)
                 saved = json.loads(gpath.read_text(encoding="utf-8"))
                 self.assertFalse(saved.get("frozen", False))
+
+    def test_pass0_explicit_ignore_covering_batch_succeeds_and_freezes(self) -> None:
+        chunks_cues = [
+            (
+                {"chunk_index": 0, "chunk_id": "chunk_000", "title": "Intro"},
+                [{"id": 1, "text_en": "AlphaTool uses BetaSpec across chunk zero."}],
+            ),
+            (
+                {"chunk_index": 1, "chunk_id": "chunk_001", "title": "Core"},
+                [{"id": 2, "text_en": "AlphaTool uses BetaSpec across chunk one."}],
+            ),
+        ]
+        cfg = translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="m1")
+
+        def _fake_llm_all_ignore(prompt: str, *args, **kwargs):
+            raw_cands = json.loads(prompt.split("全片候选词：\n", 1)[1])
+            return json.dumps(
+                {
+                    "domain": "Software",
+                    "style": "自然口语",
+                    "decisions": [{"source": c["term"], "action": "ignore"} for c in raw_cands],
+                }
+            )
+
+        with tempfile.TemporaryDirectory() as td:
+            gpath = Path(td) / "glossary.json"
+            with mock.patch("yt2bili_proto.translator._call_llm_api", side_effect=_fake_llm_all_ignore):
+                gd = translator.build_global_pass0_glossary(
+                    chunks_cues,
+                    meta={"title": "Demo", "uploader": "Matt", "chapters": [], "description": ""},
+                    glossary_path=gpath,
+                    force=True,
+                    llm_config=cfg,
+                    batch_size=24,
+                    max_candidates=10,
+                    from_chunk=0,
+                    to_chunk=1,
+                )
+            self.assertTrue(gd["frozen"])
+            self.assertEqual(gd["glossary"], {})
 
 
 class TestSkipFlagsAndGlossaryFingerprint(unittest.TestCase):
@@ -985,6 +1061,7 @@ class TestSkipFlagsAndGlossaryFingerprint(unittest.TestCase):
                 {"chunk_index": 0, "chunk_id": "chunk_000", "title": "C0", "source_start_ms": 0, "source_end_ms": 20000},
                 {"chunk_index": 1, "chunk_id": "chunk_001", "title": "C1", "source_start_ms": 20000, "source_end_ms": 40000},
                 {"chunk_index": 2, "chunk_id": "chunk_002", "title": "C2", "source_start_ms": 40000, "source_end_ms": 60000},
+                {"chunk_index": 5, "chunk_id": "chunk_005", "title": "C5", "source_start_ms": 100000, "source_end_ms": 120000},
             ]
             (job_dir / "chunks.json").write_text(json.dumps(chunks), encoding="utf-8")
 
@@ -992,7 +1069,7 @@ class TestSkipFlagsAndGlossaryFingerprint(unittest.TestCase):
                 {
                     "scope": "global_pass0",
                     "frozen": True,
-                    "frozen_range": {"from_chunk": 2, "to_chunk": 2, "chunk_ids": ["chunk_002"]},
+                    "frozen_range": {"from_chunk": 2, "to_chunk": 5, "chunk_ids": ["chunk_002", "chunk_005"]},
                     "glossary": {"OldTerm": "旧术语"},
                 }
             )
@@ -1015,9 +1092,9 @@ class TestSkipFlagsAndGlossaryFingerprint(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # annotated_terms has a valid entry in chunk_000 (< start=1) and stale entries in chunks 1 and 2
+            # annotated_terms has valid upstream (<start=1) and downstream (>end=2) entries plus stale entries in 1..2
             (job_dir / "annotated_terms.json").write_text(
-                json.dumps({"KeepEarly": 0, "StaleMid": 1, "OldTerm": 2}),
+                json.dumps({"KeepEarly": 0, "StaleMid": 1, "OldTerm": 2, "KeepDownstream": 5}),
                 encoding="utf-8",
             )
 
@@ -1098,7 +1175,201 @@ class TestSkipFlagsAndGlossaryFingerprint(unittest.TestCase):
             self.assertEqual(out["executed"], 2)
             self.assertEqual(out["skipped"], 0)
             cleaned_am = json.loads((job_dir / "annotated_terms.json").read_text(encoding="utf-8"))
-            self.assertEqual(cleaned_am, {"KeepEarly": 0})
+            self.assertEqual(cleaned_am, {"KeepEarly": 0, "KeepDownstream": 5})
+
+
+class TestCue10OverflowAndCue18Underflow(unittest.TestCase):
+    def test_pure_kept_english_short_cue_passes_coherence_and_semantic_integrity(self) -> None:
+        gd = translator.ensure_glossary_schema(
+            {
+                "scope": "global_pass0",
+                "frozen": True,
+                "glossary": {
+                    "diagram": "diagram",
+                    "component": "component",
+                    "diagram component": "diagram component",
+                },
+                "term_entries": {
+                    "diagram": {"source": "diagram", "target": "diagram", "policy": "keep_with_note", "strictness": "hard", "note": "设计图"},
+                    "component": {"source": "component", "target": "component", "policy": "keep_with_note", "strictness": "hard", "note": "组件"},
+                    "diagram component": {"source": "diagram component", "target": "diagram component", "policy": "keep_with_note", "strictness": "hard", "note": "设计图组件"},
+                },
+            }
+        )
+        ok_coh, iss_coh = translator.check_group_coherence(
+            ["So a diagram component."],
+            ["diagram component。"],
+            min_syl_per_cue=[3],
+            ref_zh_list=["也就是改成 diagram component。"],
+            glossary_data=gd,
+        )
+        self.assertTrue(ok_coh, iss_coh)
+
+        ok_sem, iss_sem = translator.check_semantic_integrity(
+            "So a diagram component.",
+            "也就是改成 diagram component。",
+            "diagram component。",
+            target_syllables=5,
+            direction="shorten",
+            glossary_data=gd,
+        )
+        self.assertTrue(ok_sem, iss_sem)
+
+        # Untranslated normal English sentences still fail deterministically
+        ok_bad, iss_bad = translator.check_group_coherence(
+            ["So a diagram component."],
+            ["So a diagram component."],
+            min_syl_per_cue=[3],
+            ref_zh_list=["也就是改成 diagram component。"],
+            glossary_data=gd,
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn("empty_sibling:0", iss_bad)
+
+    def test_expand_semantic_guard_honors_window_target_and_dubber_converges_cue10_and_cue18(self) -> None:
+        import wave
+        import numpy as np
+        from yt2bili_proto import dubber
+
+        gd = translator.ensure_glossary_schema(
+            {
+                "scope": "global_pass0",
+                "frozen": True,
+                "glossary": {
+                    "diagram": "diagram",
+                    "component": "component",
+                    "diagram component": "diagram component",
+                },
+                "term_entries": {
+                    "diagram": {"source": "diagram", "target": "diagram", "policy": "keep_with_note", "strictness": "hard", "note": "设计图"},
+                    "component": {"source": "component", "target": "component", "policy": "keep_with_note", "strictness": "hard", "note": "组件"},
+                    "diagram component": {"source": "diagram component", "target": "diagram component", "policy": "keep_with_note", "strictness": "hard", "note": "设计图组件"},
+                },
+            }
+        )
+        ok_exp, iss_exp = translator.check_semantic_integrity(
+            "I still want Uh the way.",
+            "我还是希望它……",
+            "我还是希望保持原来的工作方式。",
+            target_syllables=14,
+            direction="expand",
+            glossary_data=gd,
+        )
+        self.assertTrue(ok_exp, iss_exp)
+
+        durations_ms = {
+            "也就是改成 diagram component。": 2259,
+            "叫 diagram component。": 1710,
+            "diagram component。": 1438,
+            "我还是希望它……": 842,
+            "我还是希望保持原来的工作方式。": 2517,
+        }
+
+        def _write_silence_wav(path: Path, dur_ms: int) -> None:
+            n_samples = max(1, int(round(dubber.SAMPLE_RATE * dur_ms / 1000.0)))
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(dubber.SAMPLE_RATE)
+                wf.writeframes(np.zeros(n_samples, dtype=np.int16).tobytes())
+
+        class _FakeAdapter:
+            provider_name = "fake-edge"
+
+            def resolve_voice(self, voice: str) -> str:
+                return voice
+
+            def synthesize(self, text: str, cache_dir: Path) -> dubber.TTSResult:
+                dur = durations_ms.get(text, max(400, len(text) * 160))
+                p = cache_dir / f"{abs(hash(text))}.wav"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                _write_silence_wav(p, dur)
+                return dubber.TTSResult(
+                    wav_path=p,
+                    duration_ms=dur,
+                    leading_trim_ms=0,
+                    word_boundaries=[{"text": text, "start_ms": 0, "end_ms": dur, "duration_ms": dur}],
+                )
+
+            def synthesize_batch(self, texts: list[str], cache_dir: Path, max_concurrency: int = 3) -> dict[str, dubber.TTSResult]:
+                return {t: self.synthesize(t, cache_dir) for t in texts}
+
+        captured_targets: dict[int, list[int]] = {}
+
+        def _fake_tier2_groups(flagged_groups, **kwargs):
+            out = {}
+            for g in flagged_groups:
+                for c in g["cues"]:
+                    cid = int(c["id"])
+                    captured_targets.setdefault(cid, []).append(int(c["target_syl"]))
+                    if cid == 10:
+                        out[cid] = "diagram component。"
+                    elif cid == 18:
+                        self.assertGreaterEqual(int(c["target_syl"]), 13)
+                        out[cid] = "我还是希望保持原来的工作方式。"
+            return out
+
+        def _fake_rb(in_w: Path, out_w: Path, tempo: float):
+            with wave.open(str(in_w), "rb") as wf:
+                in_ms = int(round(wf.getnframes() * 1000.0 / wf.getframerate()))
+            out_ms = max(1, int(round(in_ms / tempo)))
+            _write_silence_wav(out_w, out_ms)
+            return out_w, out_ms
+
+        cues = [
+            {
+                "id": 10,
+                "sentence_id": 8,
+                "start_ms": 0,
+                "end_ms": 1360,
+                "base_window_ms": 1360,
+                "allowed_window_ms": 1360,
+                "text_en": "So a diagram component.",
+                "en_clean": "So a diagram component.",
+                "zh_draft": "也就是改成 diagram component。",
+                "zh_initial": "也就是改成 diagram component。",
+            },
+            {
+                "id": 18,
+                "sentence_id": 16,
+                "start_ms": 1400,
+                "end_ms": 4173,
+                "base_window_ms": 2773,
+                "allowed_window_ms": 3223,
+                "text_en": "I still want Uh the way.",
+                "en_clean": "I still want Uh the way.",
+                "zh_draft": "我还是希望它……",
+                "zh_initial": "我还是希望它……",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as td:
+            cdir = Path(td)
+            with (
+                mock.patch("yt2bili_proto.dubber.get_tts_adapter", return_value=_FakeAdapter()),
+                mock.patch("yt2bili_proto.dubber.batch_rewrite_groups_tier2", side_effect=_fake_tier2_groups),
+                mock.patch("yt2bili_proto.dubber.apply_rubberband_tempo", side_effect=_fake_rb),
+            ):
+                synced, _ = dubber.sync_cues_and_assemble(
+                    cues,
+                    chunk_dir=cdir,
+                    chunk_duration_ms=4500,
+                    glossary=gd["glossary"],
+                    glossary_data=gd,
+                    tier2_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
+                )
+
+        c10, c18 = synced[0], synced[1]
+        self.assertEqual(c10["final_zh"], "diagram component。")
+        self.assertFalse(c10["timing_overflow"])
+        self.assertFalse(c10["needs_review"])
+        self.assertEqual(c10["overlap_ms"], 0)
+        self.assertLessEqual(c10["applied_tempo"], 1.08)
+
+        self.assertEqual(c18["final_zh"], "我还是希望保持原来的工作方式。")
+        self.assertFalse(c18["timing_underflow"])
+        self.assertFalse(c18["needs_review"])
+        self.assertGreaterEqual(c18["fill_ratio"], 0.82)
 
 
 if __name__ == "__main__":

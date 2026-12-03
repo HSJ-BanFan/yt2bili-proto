@@ -1400,19 +1400,19 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                     raw_am = read_json(annotated_terms_path)
                     if isinstance(raw_am, dict):
                         rerun_indices = {
-                            int(ch.get("chunk_index", 0))
+                            int(ch.get("chunk_index", start + p_idx))
                             for p_idx, ch in enumerate(target_chunks)
                             if not skip_flags[p_idx]
                         }
                         cleaned_am = {
                             str(k): int(v)
                             for k, v in raw_am.items()
-                            if int(v) < start and int(v) not in rerun_indices
+                            if int(v) not in rerun_indices
                         }
                         if cleaned_am != raw_am:
                             write_json(annotated_terms_path, cleaned_am)
                             _log(
-                                f"[Pass-0] Cleaned stale annotated_terms.json entries for chunk >= {start} "
+                                f"[Pass-0] Cleaned stale annotated_terms.json entries for rerun chunks {sorted(rerun_indices)} "
                                 f"({len(raw_am)} -> {len(cleaned_am)})"
                             )
                 except Exception:
