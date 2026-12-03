@@ -1372,5 +1372,212 @@ class TestCue10OverflowAndCue18Underflow(unittest.TestCase):
         self.assertGreaterEqual(c18["fill_ratio"], 0.82)
 
 
+class TestTier1IdAlignmentGuard(unittest.TestCase):
+    def test_clean_en_text_preserves_valid_asr_cleanup_and_rejects_drift(self) -> None:
+        self.assertEqual(
+            translator._clean_en_text("Q34, I agree.", "Q thirty-four, I agree."),
+            "Q34, I agree.",
+        )
+        self.assertEqual(
+            translator._clean_en_text("and ADR 060.", "and ADR O six oh."),
+            "and ADR 060.",
+        )
+        self.assertEqual(
+            translator._clean_en_text(
+                "Nine seems fine to me, I'm just gonna say Yep, looks good.",
+                "Each ticket says what it's blocked by, and I'm not gonna review this too much.",
+            ),
+            "Each ticket says what it's blocked by, and I'm not gonna review this too much.",
+        )
+
+    def _make_gd(self) -> dict:
+        return translator.ensure_glossary_schema(
+            {"scope": "global_pass0", "frozen": True, "style": "自然技术口语", "glossary": {}}
+        )
+
+    def test_plus1_shift_triggers_split_and_prevents_neighbor_drift(self) -> None:
+        cues = [
+            {"id": 1, "sentence_id": 1, "start_ms": 0, "end_ms": 2000, "text_en": "That's going to be very handy later for debugging."},
+            {"id": 2, "sentence_id": 2, "start_ms": 2000, "end_ms": 4500, "text_en": "Each ticket says what it's blocked by right now."},
+            {"id": 3, "sentence_id": 3, "start_ms": 4500, "end_ms": 7000, "text_en": "Nine seems fine to me, looks completely reasonable."},
+            {"id": 4, "sentence_id": 4, "start_ms": 7000, "end_ms": 9500, "text_en": "Now the plan is to compact the grilling session."},
+            {"id": 5, "sentence_id": 5, "start_ms": 9500, "end_ms": 12000, "text_en": "Then we run implement spec automatically overnight."},
+            {"id": 6, "sentence_id": 6, "start_ms": 12000, "end_ms": 14500, "text_en": "We already wrote a prototype UI for it earlier."},
+        ]
+        zh_exact = {
+            1: "这东西回头调试的时候会非常顺手。",
+            2: "每张工单都标明了它当前被什么阻塞着。",
+            3: "九个工单我觉得挺好，看起来完全合理。",
+            4: "接下来的计划是把这场盘问会话压缩一下。",
+            5: "然后连夜自动运行这个规范落地技能。",
+            6: "其实我们之前早就搭好了一个原型界面。",
+        }
+        calls: list[int] = []
+
+        def _fake_llm(prompt: str, **kwargs) -> str:
+            if "输入：\n" in prompt:
+                items = json.loads(prompt.split("输入：\n", 1)[1])
+                calls.append(len(items))
+                if len(items) == 6:
+                    # Simulate chunk_015 +1 shift: cue 1 ok, cues 2..5 carry text of cues 3..6 (5/6 = 83% > 70%!)
+                    shifted = [{"id": 1, "en": cues[0]["text_en"], "zh": zh_exact[1]}]
+                    for idx in (2, 3, 4, 5):
+                        shifted.append({"id": idx, "en": cues[idx]["text_en"], "zh": zh_exact[idx + 1]})
+                    return json.dumps({"summary": "g", "cues": shifted}, ensure_ascii=False)
+                return json.dumps(
+                    {
+                        "summary": "g",
+                        "cues": [{"id": it["id"], "en": it["en"], "zh": zh_exact[int(it["id"])]} for it in items],
+                    },
+                    ensure_ascii=False,
+                )
+            cid = next(c["id"] for c in cues if c["text_en"] in prompt)
+            return zh_exact[cid]
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("yt2bili_proto.translator._call_llm_api", side_effect=_fake_llm):
+                out = translator.translate_cues_in_blocks(
+                    cues,
+                    meta={"title": "Demo"},
+                    chunk={"chunk_id": "chunk_015", "title": "C15"},
+                    glossary_data=self._make_gd(),
+                    out_path=Path(td) / "translated_cues.json",
+                    llm_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="m1"),
+                    block_size=24,
+                )
+
+        self.assertGreater(len(calls), 1)
+        for c in out:
+            cid = int(c["id"])
+            self.assertEqual(c["en_clean"], cues[cid - 1]["text_en"])
+            self.assertEqual(c["zh_draft"], zh_exact[cid])
+
+    def test_merged_and_duplicated_cue_triggers_split(self) -> None:
+        cues = [
+            {"id": 1, "sentence_id": 1, "start_ms": 0, "end_ms": 2000, "text_en": "I still don't think compacting is perfect yet."},
+            {"id": 2, "sentence_id": 2, "start_ms": 2000, "end_ms": 4000, "text_en": "thing like auto-compact is still a little bit dodgy,"},
+            {"id": 3, "sentence_id": 3, "start_ms": 4000, "end_ms": 6000, "text_en": "because the timing sometimes just absolutely womps you."},
+            {"id": 4, "sentence_id": 4, "start_ms": 6000, "end_ms": 8500, "text_en": "Something important will be taken out of context."},
+        ]
+        zh_exact = {
+            1: "但我依然觉得现在的压缩功能还称不上完美。",
+            2: "像自动压缩这种机制目前用起来还是有点悬，",
+            3: "因为它的触发时机有时候简直能把人坑惨。",
+            4: "一些重要上下文可能会在压缩时被误删掉。",
+        }
+        calls: list[int] = []
+
+        def _fake_llm(prompt: str, **kwargs) -> str:
+            if "输入：\n" in prompt:
+                items = json.loads(prompt.split("输入：\n", 1)[1])
+                calls.append(len(items))
+                if len(items) == 4:
+                    # Simulate chunk_016 merge+duplicate: id 2 swallows id 3; id 3 & 4 duplicate id 4
+                    bad = [
+                        {"id": 1, "en": cues[0]["text_en"], "zh": zh_exact[1]},
+                        {
+                            "id": 2,
+                            "en": "thing like auto-compact is still a little bit dodgy, because the timing sometimes just absolutely womps you.",
+                            "zh": "像自动压缩有时还是有点悬，因为触发时机真的会把人坑惨。",
+                        },
+                        {"id": 3, "en": cues[3]["text_en"], "zh": zh_exact[4]},
+                        {"id": 4, "en": cues[3]["text_en"], "zh": zh_exact[4]},
+                    ]
+                    return json.dumps({"summary": "g", "cues": bad}, ensure_ascii=False)
+                return json.dumps(
+                    {
+                        "summary": "g",
+                        "cues": [{"id": it["id"], "en": it["en"], "zh": zh_exact[int(it["id"])]} for it in items],
+                    },
+                    ensure_ascii=False,
+                )
+            cid = next(c["id"] for c in cues if c["text_en"] in prompt)
+            return zh_exact[cid]
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("yt2bili_proto.translator._call_llm_api", side_effect=_fake_llm):
+                out = translator.translate_cues_in_blocks(
+                    cues,
+                    meta={"title": "Demo"},
+                    chunk={"chunk_id": "chunk_016", "title": "C16"},
+                    glossary_data=self._make_gd(),
+                    out_path=Path(td) / "translated_cues.json",
+                    llm_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="m1"),
+                    block_size=24,
+                )
+
+        self.assertGreater(len(calls), 1)
+        for c in out:
+            cid = int(c["id"])
+            self.assertEqual(c["en_clean"], cues[cid - 1]["text_en"])
+            self.assertEqual(c["zh_draft"], zh_exact[cid])
+
+    def test_plus7_shift_and_partial_drop_never_passes_07_threshold(self) -> None:
+        cues = [
+            {"id": 1, "sentence_id": 1, "start_ms": 0, "end_ms": 2000, "text_en": "Alright, we have our comment audit finished here."},
+            {"id": 2, "sentence_id": 2, "start_ms": 2000, "end_ms": 4000, "text_en": "It scanned around two thousand lines of comments."},
+            {"id": 3, "sentence_id": 3, "start_ms": 4000, "end_ms": 6000, "text_en": "Seven comments are already stale across files."},
+            {"id": 4, "sentence_id": 4, "start_ms": 6000, "end_ms": 8000, "text_en": "Because I wrote this comment, I took a shortcut."},
+            {"id": 5, "sentence_id": 5, "start_ms": 8000, "end_ms": 10000, "text_en": "Whereas if comments were banned you design cleanly."},
+            {"id": 6, "sentence_id": 6, "start_ms": 10000, "end_ms": 13000, "text_en": "Tell me which workarounds should become ADR docs."},
+            {"id": 7, "sentence_id": 7, "start_ms": 13000, "end_ms": 16000, "text_en": "Use something without comments and delete unneeded ones."},
+            {"id": 8, "sentence_id": 8, "start_ms": 16000, "end_ms": 18000, "text_en": "Let us inspect the report output closely."},
+            {"id": 9, "sentence_id": 9, "start_ms": 18000, "end_ms": 20000, "text_en": "Surprisingly this tool totally agrees with me."},
+            {"id": 10, "sentence_id": 10, "start_ms": 20000, "end_ms": 21000, "text_en": "Haha."},
+        ]
+        zh_exact = {
+            1: "好了，我们已经把代码注释审计跑完了。",
+            2: "它一共扫描了大约两千行的代码注释。",
+            3: "其中已经有七条注释明确过期失效了。",
+            4: "因为写了这条注释，我就图省事绕了路。",
+            5: "要是不准写注释，你反而会好好改设计。",
+            6: "告诉我哪些权宜方案应当沉淀成文档。",
+            7: "挑出无需注释的写法并直接删掉废话。",
+            8: "我们凑近看看它最终给出了什么结论。",
+            9: "有意思的是这个工具完全赞同我的想法。",
+            10: "哈哈。",
+        }
+        calls: list[int] = []
+
+        def _fake_llm(prompt: str, **kwargs) -> str:
+            if "输入：\n" in prompt:
+                items = json.loads(prompt.split("输入：\n", 1)[1])
+                calls.append(len(items))
+                if len(items) == 10:
+                    # Simulate 8/10 (>=0.70 old threshold!) with +2/+3/+7 shifts onto id 6..8
+                    bad = [{"id": i, "en": cues[i - 1]["text_en"], "zh": zh_exact[i]} for i in range(1, 6)]
+                    bad.append({"id": 6, "en": cues[7]["text_en"], "zh": zh_exact[8]})
+                    bad.append({"id": 7, "en": cues[9]["text_en"], "zh": zh_exact[10]})  # "Haha." on cue 7!
+                    bad.append({"id": 8, "en": cues[8]["text_en"], "zh": zh_exact[9]})
+                    return json.dumps({"summary": "g", "cues": bad}, ensure_ascii=False)
+                return json.dumps(
+                    {
+                        "summary": "g",
+                        "cues": [{"id": it["id"], "en": it["en"], "zh": zh_exact[int(it["id"])]} for it in items],
+                    },
+                    ensure_ascii=False,
+                )
+            cid = next(c["id"] for c in cues if c["text_en"] in prompt)
+            return zh_exact[cid]
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("yt2bili_proto.translator._call_llm_api", side_effect=_fake_llm):
+                out = translator.translate_cues_in_blocks(
+                    cues,
+                    meta={"title": "Demo"},
+                    chunk={"chunk_id": "chunk_022", "title": "C22"},
+                    glossary_data=self._make_gd(),
+                    out_path=Path(td) / "translated_cues.json",
+                    llm_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="m1"),
+                    block_size=24,
+                )
+
+        self.assertGreater(len(calls), 1)
+        for c in out:
+            cid = int(c["id"])
+            self.assertEqual(c["en_clean"], cues[cid - 1]["text_en"])
+            self.assertEqual(c["zh_draft"], zh_exact[cid])
+
+
 if __name__ == "__main__":
     unittest.main()

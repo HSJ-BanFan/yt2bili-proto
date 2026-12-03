@@ -2318,6 +2318,62 @@ def _clean_spoken_zh(text: str) -> str:
     return s
 
 
+_MATCH_EN_STOPWORDS = frozenset(
+    {
+        "i", "m", "s", "t", "re", "ve", "ll", "d", "the", "a", "an", "to", "of", "and", "in", "is",
+        "it", "that", "this", "gonna", "wanna", "yeah", "yes", "no", "oh", "uh", "um", "you", "we",
+        "they", "he", "she", "so", "just", "like", "be", "are", "was", "were", "have", "has", "had",
+        "do", "does", "did", "for", "on", "with", "at", "as", "but", "or", "if", "now", "well",
+        "ok", "okay",
+    }
+)
+_MATCH_SPOKEN_NUM_WORDS = frozenset(
+    {
+        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+        "hundred", "thousand", "million", "o", "oh",
+    }
+)
+
+
+def _norm_en_tokens_for_match(text: str) -> list[str]:
+    """Normalize alphanumeric English tokens, collapsing digits & spoken numbers to '#num'."""
+    out: list[str] = []
+    for tok in re.findall(r"[a-z]+|[0-9]+", str(text or "").lower()):
+        if tok.isdigit() or tok in _MATCH_SPOKEN_NUM_WORDS:
+            if not out or out[-1] != "#num":
+                out.append("#num")
+        else:
+            out.append(tok[:-1] if len(tok) > 4 and tok.endswith("s") else tok)
+    return out
+
+
+def _en_lexical_match_ok(candidate: str, original: str) -> bool:
+    """Verify an LLM-cleaned English cue still aligns lexically with the original ASR cue."""
+    orig_toks = _norm_en_tokens_for_match(original)
+    cand_toks = _norm_en_tokens_for_match(candidate)
+    if not orig_toks:
+        return True
+    if not cand_toks:
+        return False
+    if len(cand_toks) > max(len(orig_toks) + 6, int(len(orig_toks) * 1.65)):
+        return False
+    if len(orig_toks) >= 5 and len(cand_toks) < max(2, int(len(orig_toks) * 0.45)):
+        return False
+
+    orig_c = {t for t in orig_toks if t not in _MATCH_EN_STOPWORDS and t != "#num"}
+    cand_c = {t for t in cand_toks if t not in _MATCH_EN_STOPWORDS and t != "#num"}
+    if not orig_c or not cand_c:
+        oa, ca = set(orig_toks), set(cand_toks)
+        return (len(oa & ca) / max(1, len(oa | ca))) >= 0.30
+    jaccard_c = len(orig_c & cand_c) / max(1, len(orig_c | cand_c))
+    if jaccard_c >= 0.35:
+        return True
+    oa, ca = set(orig_toks), set(cand_toks)
+    return (len(oa & ca) / max(1, len(oa | ca))) >= 0.50
+
+
 def _clean_en_text(candidate: str | None, fallback: str) -> str:
     if not candidate:
         return fallback
@@ -2325,6 +2381,8 @@ def _clean_en_text(candidate: str | None, fallback: str) -> str:
     if not s or re.search(r"[\u4e00-\u9fff]", s):
         return fallback
     if len(fallback) >= 12 and (len(s) < len(fallback) * 0.45 or len(s) > len(fallback) * 2.1):
+        return fallback
+    if fallback and not _en_lexical_match_ok(s, fallback):
         return fallback
     return s
 
@@ -2745,7 +2803,9 @@ def translate_cues_in_blocks(
                 parsed_list = []
 
         block_out: dict[int, tuple[str, str]] = {}
-        orig_by_id = {int(c["id"]): c["text_en"] for c in block}
+        orig_by_id = {int(c["id"]): str(c["text_en"]) for c in block}
+        rejected_shift_cnt = 0
+        seen_long_zh: dict[str, int] = {}
         for item in parsed_list:
             if not isinstance(item, dict) or "id" not in item:
                 continue
@@ -2758,14 +2818,34 @@ def translate_cues_in_blocks(
                 continue
             try:
                 cid = int(item["id"])
+                if cid not in orig_by_id:
+                    rejected_shift_cnt += 1
+                    continue
+                orig_en = orig_by_id[cid]
+                raw_en = item.get("en") if item.get("en") is not None else item.get("en_clean")
+                if raw_en is not None and str(raw_en).strip():
+                    cand_en_str = re.sub(r"\s+", " ", str(raw_en).strip().strip('"').strip("'"))
+                    if not _en_lexical_match_ok(cand_en_str, orig_en):
+                        rejected_shift_cnt += 1
+                        continue
                 zh = _clean_spoken_zh(str(raw_zh))
-                en_c = _clean_en_text(item.get("en") or item.get("en_clean"), orig_by_id.get(cid, ""))
-                if zh:
-                    block_out[cid] = (en_c, zh)
+                if not zh:
+                    continue
+                zh_key = re.sub(r"[\s，。！？、,.!?；;：:“”\"']+", "", zh)
+                if len(zh_key) >= 8 and zh_key in seen_long_zh:
+                    prev_cid = seen_long_zh[zh_key]
+                    if prev_cid != cid and not _en_lexical_match_ok(orig_en, orig_by_id.get(prev_cid, "")):
+                        rejected_shift_cnt += 1
+                        continue
+                en_c = _clean_en_text(raw_en, orig_en)
+                if zh_key:
+                    seen_long_zh[zh_key] = cid
+                block_out[cid] = (en_c, zh)
             except (ValueError, TypeError):
                 pass
 
-        if len(block_out) < max(1, int(len(block) * 0.7)) and len(block) > 1:
+        min_accept = len(block) if len(block) <= 4 else max(1, int(math.ceil(len(block) * 0.9)))
+        if (rejected_shift_cnt > 0 or len(block_out) < min_accept) and len(block) > 1:
             left, right = _split_block_group_safe(block)
             _process_block(left, want_summary=False)
             _process_block(right, want_summary=want_summary)
