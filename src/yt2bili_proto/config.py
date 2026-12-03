@@ -1,4 +1,4 @@
-"""Validated TOML settings and resolution for OpenAI-compatible LLM roles."""
+"""Validated TOML settings and resolution for LLM roles and audio mixing."""
 
 from __future__ import annotations
 
@@ -26,6 +26,87 @@ ENV_TIER2_MODEL = f"{_ENV_PREFIX}TIER2_MODEL"
 
 class ConfigError(ValueError):
     """Invalid application configuration."""
+
+
+@dataclass(frozen=True)
+class AudioMixConfig:
+    """Resolved mix settings; weights are linear gains before loudness normalization.
+
+    Select styles with resolve_audio_mix_config(preset=...), which applies the
+    preset before explicit parameters. Direct construction validates all fields.
+    """
+
+    preset: str = "wilderness"
+    dub_weight: float = 1.0
+    orig_weight: float = 0.14
+    bgm_weight: float = 0.65
+    duck_threshold: float = 0.012
+    duck_ratio: float = 12.0
+    duck_attack_ms: float = 12.0
+    duck_release_ms: float = 750.0
+    duck_knee: float = 4.0
+    orig_vocal_cut_db: float = -5.0
+    target_lufs: float = -16.0
+    bgm_mode: str = "auto"
+
+    def __post_init__(self) -> None:
+        for name, value in asdict(self).items():
+            _validate_audio_field(name, value, f"audio.{name}")
+        object.__setattr__(self, "preset", AUDIO_PRESET_ALIASES.get(self.preset, self.preset))
+
+
+AUDIO_PRESET_ALIASES = {"discovery": "wilderness", "dub-only": "clean"}
+AUDIO_PRESETS: dict[str, dict[str, float]] = {
+    "wilderness": {},
+    "balanced": dict(orig_weight=0.22, bgm_weight=0.75, duck_ratio=8.0,
+                     duck_release_ms=450.0, orig_vocal_cut_db=-2.5),
+    "subtle": dict(orig_weight=0.08, bgm_weight=0.5, duck_ratio=14.0,
+                   duck_release_ms=900.0, orig_vocal_cut_db=-7.0),
+    "clean": dict(orig_weight=0.0, bgm_weight=0.0, orig_vocal_cut_db=0.0),
+    "custom": {},
+}
+_AUDIO_BOUNDS = {
+    "dub_weight": (0.0, 2.0), "orig_weight": (0.0, 2.0), "bgm_weight": (0.0, 2.0),
+    "duck_threshold": (0.001, 1.0), "duck_ratio": (1.0, 20.0),
+    "duck_attack_ms": (0.1, 2000.0), "duck_release_ms": (10.0, 9000.0),
+    "duck_knee": (1.0, 8.0), "orig_vocal_cut_db": (-18.0, 0.0),
+    "target_lufs": (-24.0, -9.0),
+}
+_AUDIO_FIELDS = set(_AUDIO_BOUNDS) | {"preset", "bgm_mode"}
+AUDIO_BGM_MODES = ("auto", "none", "duck-original", "separate-cpu")
+
+
+def _validate_audio_field(name: str, value: Any, location: str) -> None:
+    if name == "preset":
+        valid = isinstance(value, str) and value in (AUDIO_PRESETS.keys() | AUDIO_PRESET_ALIASES.keys())
+    elif name == "bgm_mode":
+        valid = isinstance(value, str) and value in AUDIO_BGM_MODES
+    else:
+        low, high = _AUDIO_BOUNDS[name]
+        valid = type(value) in (int, float) and (type(value) is int or math.isfinite(value))
+        if valid:
+            valid = low <= value <= high and (name != "dub_weight" or value > 0)
+    if not valid:
+        raise ConfigError(f"{location}: invalid type or out-of-range value for {name}")
+
+
+def _audio_table(value: Any, location: str) -> dict[str, Any]:
+    table = _table(value, _AUDIO_FIELDS, location)
+    for name, item in table.items():
+        _validate_audio_field(name, item, f"{location}.{name}")
+    return table
+
+
+def _apply_audio_layer(values: dict[str, Any], layer: dict[str, Any]) -> None:
+    """A preset replaces lower layers; explicit fields in its own layer win."""
+    _audio_table(layer, "audio")
+    if "preset" in layer:
+        preset = AUDIO_PRESET_ALIASES.get(layer["preset"], layer["preset"])
+        # Styles change gains/EQ/ducking, while BGM routing has its own priority.
+        values.update({name: value for name, value in asdict(AudioMixConfig()).items() if name != "bgm_mode"})
+        values.update(AUDIO_PRESETS[preset])
+        values["preset"] = preset
+    values.update({name: value for name, value in layer.items() if name != "preset"})
 
 
 @dataclass(frozen=True)
@@ -59,6 +140,10 @@ class AppConfig:
     tier2: RoleConfig = field(default_factory=RoleConfig)
     fallback: RoleConfig = field(default_factory=RoleConfig)
     stages: dict[str, StageLLMParams] = field(default_factory=dict)
+    audio: AudioMixConfig | None = None
+    # None means a directly constructed AudioMixConfig supplies all fields.
+    # Loaded TOML retains the explicit field set so defaults are not overrides.
+    _audio_fields: frozenset[str] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -207,7 +292,7 @@ def load_app_config(config_path: str | Path | None = None) -> AppConfig:
                     reject_plaintext(child)
 
         reject_plaintext(raw.get("llm", {}))
-        _table(raw, {"llm"}, "config")
+        _table(raw, {"llm", "audio"}, "config")
         llm = _table(raw.get("llm", {}), {"tier1", "tier2", "fallback", "stages"}, "llm")
         role_fields = {f.name for f in fields(RoleConfig)}
         roles = {
@@ -227,9 +312,58 @@ def load_app_config(config_path: str | Path | None = None) -> AppConfig:
             if "max_tokens_per_cue" in allowed:
                 allowed |= {"max_tokens_cap", "max_tokens_offset"}
             stages[canonical] = StageLLMParams(**_table(values, allowed, f"llm.stages.{name}"))
-        return AppConfig(**roles, stages=stages)
+        audio_raw = _audio_table(raw["audio"], "audio") if "audio" in raw else None
+        audio_values = asdict(AudioMixConfig())
+        if audio_raw is not None:
+            _apply_audio_layer(audio_values, audio_raw)
+        return AppConfig(
+            **roles, stages=stages,
+            audio=AudioMixConfig(**audio_values) if audio_raw is not None else None,
+            _audio_fields=frozenset(audio_raw) if audio_raw is not None else None,
+        )
     except ConfigError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
+
+
+def resolve_audio_mix_config(
+    *, app_config: AppConfig | None = None, **overrides: Any,
+) -> AudioMixConfig:
+    """Resolve CLI > environment > TOML, applying presets at their own layer.
+
+    A higher-layer preset resets lower-layer settings to the selected style;
+    explicit fields at the same or a higher layer survive that style selection.
+    All fields support YT2BILI_AUDIO_<FIELD_NAME> environment variables.
+    """
+    unknown = overrides.keys() - _AUDIO_FIELDS
+    if unknown:
+        raise ConfigError(f"Unknown audio overrides: {', '.join(sorted(unknown))}")
+    values = asdict(AudioMixConfig())
+    if app_config is not None and app_config.audio is not None:
+        file_values = asdict(app_config.audio)
+        if app_config._audio_fields is not None:
+            file_values = {name: file_values[name] for name in app_config._audio_fields}
+        _apply_audio_layer(values, file_values)
+    env_values: dict[str, Any] = {}
+    for name in _AUDIO_FIELDS:
+        env_name = f"YT2BILI_AUDIO_{name.upper()}"
+        value = os.environ.get(env_name, "").strip()
+        if not value:
+            continue
+        if name in _AUDIO_BOUNDS:
+            try:
+                value = float(value)
+            except ValueError:
+                raise ConfigError(f"{env_name} must be a number") from None
+        _validate_audio_field(name, value, env_name)
+        env_values[name] = value
+    _apply_audio_layer(values, env_values)
+    _apply_audio_layer(values, {name: value for name, value in overrides.items() if value is not None})
+    return AudioMixConfig(**values)
+
+
+def sanitize_audio_config_for_report(cfg: AudioMixConfig) -> dict[str, Any]:
+    """Serialize the validated, finite mix settings as JSON-safe metadata."""
+    return asdict(cfg)
 
 
 def _is_index_endpoint(url: str) -> bool:

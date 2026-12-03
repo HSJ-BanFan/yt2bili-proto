@@ -10,6 +10,33 @@
 # extra_body accepts JSON data but rejects request control/credential keys,
 # including model, messages, api_key, authorization, stream, max_tokens, temperature.
 
+# Audio: wilderness (alias discovery) keeps quiet original ambience/cadence under
+# the Chinese dub, with a soft knee, slow release and a gentle 1800 Hz vocal dip.
+# balanced keeps more original audio; subtle is quieter; clean (alias dub-only)
+# sets both background weights to zero. custom starts from wilderness defaults.
+# Select a preset, then uncomment only the fields you want to override. Weights
+# are linear gains BEFORE loudness normalization, not percentages of final LUFS.
+# Every field supports YT2BILI_AUDIO_<UPPERCASE_FIELD>, e.g.
+# YT2BILI_AUDIO_PRESET=subtle, YT2BILI_AUDIO_ORIG_WEIGHT=0.1,
+# YT2BILI_AUDIO_DUCK_RELEASE_MS=900, YT2BILI_AUDIO_BGM_MODE=duck-original.
+# Precedence: CLI > env > TOML. A preset resets lower-layer style values;
+# explicit values at its own or a higher layer override that preset.
+[audio]
+preset = "wilderness"
+bgm_mode = "auto"              # auto | none | duck-original | separate-cpu
+# Set bgm_mode="duck-original" for this blend on every video, even when auto
+# detection recommends none. separate-cpu requires a real instrumental stem.
+# dub_weight = 1.0             # (0, 2], main narration and ducking detector gain.
+# orig_weight = 0.14           # [0, 2], original audio in duck-original mode.
+# bgm_weight = 0.65            # [0, 2], instrumental stem in separate-cpu mode.
+# duck_threshold = 0.012       # [0.001, 1], normalized detector amplitude.
+# duck_ratio = 12.0            # [1, 20]. Higher values suppress more background.
+# duck_attack_ms = 12.0        # [0.1, 2000]. Short attack protects speech onset.
+# duck_release_ms = 750.0      # [10, 9000]. Slow recovery bridges clause pauses.
+# duck_knee = 4.0              # [1, 8]. Soft transition into compression.
+# orig_vocal_cut_db = -5.0     # [-18, 0]. 0 disables the original vocal EQ dip.
+# target_lufs = -16.0          # [-24, -9], final integrated loudness target.
+
 [llm.tier1]
 base_url = "https://api.example.com/v1"
 model = "your-tier1-model"
