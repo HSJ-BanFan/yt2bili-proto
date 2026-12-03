@@ -15,8 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    AUDIO_BGM_MODES, AUDIO_PRESETS, AUDIO_PRESET_ALIASES, AudioMixConfig,
     AppConfig, StageLLMParams, load_app_config, resolve_app_llm_configs,
-    sanitize_llm_config_for_report,
+    resolve_audio_mix_config, sanitize_audio_config_for_report, sanitize_llm_config_for_report,
 )
 from .asr import build_asr_initial_prompt, build_canonical_cues, transcribe_chunk_auto
 from .dubber import VOICE_PRESETS, resolve_voice, sync_cues_and_assemble
@@ -76,6 +77,17 @@ def _resolve_cli_llm_configs(args: argparse.Namespace) -> tuple[LLMConfig, LLMCo
     for role, prefix in (("tier1", "llm"), ("tier2", "tier2"), ("fallback", "fallback")):
         overrides[role] = {name: getattr(args, f"{prefix}_{name}", None) for name in names}
     return resolve_app_llm_configs(app, overrides)
+
+
+def _resolve_cli_audio_config(args: argparse.Namespace) -> AudioMixConfig:
+    app = load_app_config(getattr(args, "config", None))
+    overrides = {
+        f.name: getattr(args, "audio_preset" if f.name == "preset" else f.name, None)
+        for f in fields(AudioMixConfig) if f.name != "bgm_mode"
+    }
+    if getattr(args, "_explicit_bgm_mode", False):
+        overrides["bgm_mode"] = args.bgm_mode
+    return resolve_audio_mix_config(app_config=app, **overrides)
 
 
 def _resolve_cli_llm_config(
@@ -343,12 +355,16 @@ def _dub_mix_and_render(
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
     llm_config: LLMConfig | None = None,
+    audio_config: AudioMixConfig | None = None,
 ) -> dict[str, Any]:
     actual_dur_ms = int(src_info["duration_ms"])
     resolved_voice = resolve_voice(voice)
     effective_bgm_mode = (
         str((bgm_profile or {}).get("recommended_mode") or "none") if bgm_mode == "auto" else bgm_mode
     )
+    if effective_bgm_mode == "duck-original" and audio_config is not None and audio_config.orig_weight <= 0:
+        effective_bgm_mode = "none"
+    audio_metadata = sanitize_audio_config_for_report(audio_config) if audio_config is not None else None
     enc_info = resolve_video_encoder(video_encoder)
     encoder_label = f"{enc_info['name']} ({enc_info['codec']})"
     if enc_info.get("fallback_reason"):
@@ -540,6 +556,7 @@ def _dub_mix_and_render(
         bgm_mode=effective_bgm_mode,
         stem_wav=stem_wav,
         bgm_profile=bgm_profile,
+        audio_config=audio_config,
     )
 
     bilingual_mp4: Path | None = None
@@ -670,6 +687,7 @@ def _dub_mix_and_render(
             bilingual=False,
             llm_usage=llm_usage,
             video_encoder=encoder_label,
+            audio_config=audio_metadata,
         )
     else:
         mode_lbl = "strict 2-line bilingual" if bilingual else "strict 1-line ZH"
@@ -716,6 +734,7 @@ def _dub_mix_and_render(
             bilingual=bilingual,
             llm_usage=llm_usage,
             video_encoder=encoder_label,
+            audio_config=audio_metadata,
         )
 
     outputs: dict[str, Any] = {
@@ -749,6 +768,8 @@ def _dub_mix_and_render(
     }
     if llm_usage is not None:
         out["llm_usage"] = llm_usage
+    if audio_metadata is not None:
+        out["audio_mix"] = audio_metadata
     return out
 
 
@@ -947,6 +968,7 @@ def _execute_chunk_stage(
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
     before_render_wait: Callable[[], None] | None = None,
+    audio_config: AudioMixConfig | None = None,
 ) -> dict[str, Any]:
     """Steps 5-8 (glossary + living terms + 2-layer story memory -> sync dub -> mix -> render & review)."""
     cid = chunk["chunk_id"]
@@ -1079,6 +1101,7 @@ def _execute_chunk_stage(
         tts_concurrency=tts_concurrency,
         enable_term_notes=enable_term_notes,
         before_render_wait=before_render_wait,
+        audio_config=audio_config,
     )
     asr_summary: dict[str, Any] = {
         "provider": asr_data.get("provider"),
@@ -1122,6 +1145,7 @@ def _run_single_chunk(
     video_encoder: str = "auto",
     tts_concurrency: int = 3,
     enable_term_notes: bool = True,
+    audio_config: AudioMixConfig | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     _log(f"=== Running {chunk['chunk_id']} ({chunk['title']}) ===")
@@ -1159,13 +1183,15 @@ def _run_single_chunk(
         video_encoder=video_encoder,
         tts_concurrency=tts_concurrency,
         enable_term_notes=enable_term_notes,
+        audio_config=audio_config,
     )
     res["elapsed_s"] = round(time.perf_counter() - t0, 3)
     return res
 
 
-def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
+def cmd_run_chunk(args: argparse.Namespace, *, audio_config: AudioMixConfig | None = None) -> dict[str, Any]:
     llm_cfg, tier2_cfg, fallback_cfg = _resolve_cli_llm_configs(args)
+    audio_cfg = audio_config or _resolve_cli_audio_config(args)
     job_dir = Path(args.jobs_dir) / args.job
     meta = read_json(job_dir / "meta.json")
     chunks = read_json(job_dir / "chunks.json")
@@ -1181,7 +1207,7 @@ def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
         voice=args.voice,
         tts_provider=args.tts_provider,
         tts_rate=args.tts_rate,
-        bgm_mode=args.bgm_mode,
+        bgm_mode=audio_cfg.bgm_mode,
         bilingual=args.bilingual,
         both_subs=args.both_subs,
         sub_box=args.sub_box,
@@ -1196,11 +1222,13 @@ def cmd_run_chunk(args: argparse.Namespace) -> dict[str, Any]:
         video_encoder=args.video_encoder,
         tts_concurrency=args.tts_concurrency,
         enable_term_notes=not getattr(args, "no_term_notes", False),
+        audio_config=audio_cfg,
     )
 
 
-def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
+def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None = None) -> dict[str, Any]:
     llm_cfg, tier2_cfg, fallback_cfg = _resolve_cli_llm_configs(args)
+    audio_cfg = audio_config or _resolve_cli_audio_config(args)
     t_total = time.perf_counter()
     job_dir = Path(args.jobs_dir) / args.job
     meta = read_json(job_dir / "meta.json")
@@ -1364,7 +1392,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 voice=args.voice,
                 tts_provider=args.tts_provider,
                 tts_rate=args.tts_rate,
-                bgm_mode=args.bgm_mode,
+                bgm_mode=audio_cfg.bgm_mode,
                 bilingual=args.bilingual,
                 both_subs=args.both_subs,
                 sub_box=args.sub_box,
@@ -1378,6 +1406,7 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
                 tts_concurrency=args.tts_concurrency,
                 enable_term_notes=not getattr(args, "no_term_notes", False),
                 before_render_wait=_drain_prefetch_before_render if next_fut is not None else None,
+                audio_config=audio_cfg,
             )
             res["skipped"] = False
             res["prefetched"] = was_prefetched
@@ -1405,8 +1434,9 @@ def cmd_run_all(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
+def cmd_re_render(args: argparse.Namespace, *, audio_config: AudioMixConfig | None = None) -> dict[str, Any]:
     llm_cfg, tier2_cfg, fallback_cfg = _resolve_cli_llm_configs(args)
+    audio_cfg = audio_config or _resolve_cli_audio_config(args)
     job_dir = Path(args.jobs_dir) / args.job
     meta = read_json(job_dir / "meta.json")
     chunks = read_json(job_dir / "chunks.json")
@@ -1467,7 +1497,7 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         polished_cues=polished_cues,
         glossary_data=glossary_data,
         bgm_profile=bgm_profile,
-        bgm_mode=args.bgm_mode,
+        bgm_mode=audio_cfg.bgm_mode,
         voice=args.voice,
         tts_provider=args.tts_provider,
         tts_rate=args.tts_rate,
@@ -1482,6 +1512,7 @@ def cmd_re_render(args: argparse.Namespace) -> dict[str, Any]:
         video_encoder=args.video_encoder,
         tts_concurrency=args.tts_concurrency,
         enable_term_notes=not getattr(args, "no_term_notes", False),
+        audio_config=audio_cfg,
     )
     res["command"] = "re-render"
     return res
@@ -1506,7 +1537,34 @@ def cmd_stitch(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+class _ExplicitBgmModeAction(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        setattr(namespace, self.dest, values)
+        namespace._explicit_bgm_mode = True
+
+
+def _add_audio_mix_flags(p: argparse.ArgumentParser) -> None:
+    group = p.add_argument_group("audio mix overrides")
+    group.add_argument(
+        "--audio-preset", default=None,
+        choices=[*AUDIO_PRESETS, *AUDIO_PRESET_ALIASES],
+        help="Mix style (default: wilderness; discovery and dub-only are aliases)",
+    )
+    for name in (
+        "orig-weight", "dub-weight", "bgm-weight", "duck-threshold", "duck-ratio",
+        "duck-attack-ms", "duck-release-ms", "duck-knee", "orig-vocal-cut-db", "target-lufs",
+    ):
+        group.add_argument(f"--{name}", type=float, default=None)
+    p.set_defaults(_explicit_bgm_mode=False)
+    group.add_argument(
+        "--bgm-mode", default="auto", action=_ExplicitBgmModeAction, choices=AUDIO_BGM_MODES,
+        help="BGM handling (default: config/environment, otherwise auto via detect_bgm_profile)",
+    )
+
+
 def _add_dub_render_flags(p: argparse.ArgumentParser) -> None:
+    _add_audio_mix_flags(p)
     presets_txt = "/".join(VOICE_PRESETS.keys())
     p.add_argument(
         "--voice",
@@ -1520,12 +1578,6 @@ def _add_dub_render_flags(p: argparse.ArgumentParser) -> None:
         type=int,
         default=3,
         help="Max concurrent async TTS synthesis requests (default: 3)",
-    )
-    p.add_argument(
-        "--bgm-mode",
-        default="auto",
-        choices=["auto", "none", "duck-original", "separate-cpu"],
-        help="BGM handling mode (default: auto via detect_bgm_profile)",
     )
     p.add_argument("--bilingual", action="store_true", help="Render strict 2-line ZH+EN bilingual hardsubs")
     p.add_argument(

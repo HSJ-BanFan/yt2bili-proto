@@ -12,6 +12,7 @@ import warnings
 from pathlib import Path
 from typing import Any
 
+from .config import AudioMixConfig
 from .utils import (
     ensure_dir,
     escape_ffmpeg_filter_path,
@@ -54,6 +55,36 @@ def _get_jieba_posseg() -> Any:
 # ---------------------------------------------------------------------------
 
 
+def build_audio_mix_filtergraph(effective_mode: str, audio_config: AudioMixConfig) -> str:
+    """Build an FFmpeg audio filter graph without filesystem or process effects.
+
+    Dub-only graphs are used with -af and a single dub input. Mixed graphs use
+    input 0 for original audio or the instrumental stem and input 1 for the dub.
+    """
+    cfg = audio_config
+    dub_gain = f"volume={cfg.dub_weight}," if cfg.dub_weight != 1.0 else ""
+    loudnorm = f"loudnorm=I={cfg.target_lufs}:TP=-1.5:LRA=11"
+    if effective_mode == "none" or (effective_mode == "duck-original" and cfg.orig_weight <= 0):
+        return dub_gain + loudnorm
+    if effective_mode not in ("duck-original", "separate-cpu"):
+        raise ValueError(f"Unsupported bgm_mode: {effective_mode}")
+    original = effective_mode == "duck-original"
+    label = "orig" if original else "bgm"
+    weight = cfg.orig_weight if original else cfg.bgm_weight
+    vocal_eq = (
+        f"equalizer=f=1800:t=q:w=1.2:g={cfg.orig_vocal_cut_db},"
+        if original and cfg.orig_vocal_cut_db < 0 else ""
+    )
+    return (
+        f"[0:a]aresample=48000,aformat=channel_layouts=stereo,{vocal_eq}volume={weight}[{label}];"
+        f"[1:a]{dub_gain}asplit=2[dub_main][dub_det];"
+        f"[{label}][dub_det]sidechaincompress=threshold={cfg.duck_threshold}:"
+        f"ratio={cfg.duck_ratio}:attack={cfg.duck_attack_ms}:release={cfg.duck_release_ms}:"
+        f"knee={cfg.duck_knee}[bg_ducked];"
+        f"[bg_ducked][dub_main]amix=inputs=2:duration=first:normalize=0,{loudnorm}[out]"
+    )
+
+
 def mix_audio(
     *,
     source_video: Path,
@@ -62,15 +93,18 @@ def mix_audio(
     bgm_mode: str = "none",
     stem_wav: Path | None = None,
     bgm_profile: dict[str, Any] | None = None,
+    audio_config: AudioMixConfig | None = None,
 ) -> Path:
     """Mix dubbed voice track with optional BGM/original ducking and broadcast loudnorm."""
     ensure_dir(out_wav.parent)
+    cfg = audio_config or AudioMixConfig()
 
     effective_mode = bgm_mode
     if effective_mode == "auto":
         effective_mode = str((bgm_profile or {}).get("recommended_mode") or "none")
 
-    if effective_mode == "none":
+    filtergraph = build_audio_mix_filtergraph(effective_mode, cfg)
+    if effective_mode == "none" or (effective_mode == "duck-original" and cfg.orig_weight <= 0):
         run_cmd(
             [
                 "ffmpeg",
@@ -79,39 +113,7 @@ def mix_audio(
                 "-i",
                 str(dub_master_wav),
                 "-af",
-                "loudnorm=I=-16:TP=-1.5:LRA=11",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-c:a",
-                "pcm_s16le",
-                str(out_wav),
-            ]
-        )
-        return out_wav
-
-    if effective_mode == "duck-original":
-        # Preview/degraded mode: duck original audio under dubbing via sidechaincompress
-        run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-i",
-                str(source_video),
-                "-i",
-                str(dub_master_wav),
-                "-filter_complex",
-                (
-                    "[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.22[orig];"
-                    "[1:a]asplit=2[dub_main][dub_det];"
-                    "[orig][dub_det]sidechaincompress=threshold=0.015:ratio=10:attack=15:release=300[bg_ducked];"
-                    "[bg_ducked][dub_main]amix=inputs=2:duration=first:normalize=0,"
-                    "loudnorm=I=-16:TP=-1.5:LRA=11[out]"
-                ),
-                "-map",
-                "[out]",
+                filtergraph,
                 "-ac",
                 "2",
                 "-ar",
@@ -129,37 +131,16 @@ def mix_audio(
                 "bgm_mode='separate-cpu' requires a pre-separated instrumental stem (bgm_stem.wav) "
                 "produced by an isolated CPU MDX separator; refusing to silently fake separation."
             )
-        run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-hide_banner",
-                "-i",
-                str(stem_wav),
-                "-i",
-                str(dub_master_wav),
-                "-filter_complex",
-                (
-                    "[0:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.75[bgm];"
-                    "[1:a]asplit=2[dub_main][dub_det];"
-                    "[bgm][dub_det]sidechaincompress=threshold=0.02:ratio=6:attack=20:release=320[bgm_ducked];"
-                    "[bgm_ducked][dub_main]amix=inputs=2:duration=first:normalize=0,"
-                    "loudnorm=I=-16:TP=-1.5:LRA=11[out]"
-                ),
-                "-map",
-                "[out]",
-                "-ac",
-                "2",
-                "-ar",
-                "48000",
-                "-c:a",
-                "pcm_s16le",
-                str(out_wav),
-            ]
-        )
-        return out_wav
-
-    raise ValueError(f"Unsupported bgm_mode: {bgm_mode}")
+    run_cmd(
+        [
+            "ffmpeg", "-y", "-hide_banner",
+            "-i", str(stem_wav if effective_mode == "separate-cpu" else source_video),
+            "-i", str(dub_master_wav),
+            "-filter_complex", filtergraph, "-map", "[out]",
+            "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(out_wav),
+        ]
+    )
+    return out_wav
 
 
 # ---------------------------------------------------------------------------
@@ -1909,6 +1890,7 @@ def verify_and_build_review_html(
     bilingual: bool = False,
     llm_usage: dict[str, Any] | None = None,
     video_encoder: str | None = None,
+    audio_config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Compute quantitative A/V sync report and generate upgraded self-contained browser review.html."""
     ensure_dir(chunk_dir)
@@ -2006,6 +1988,8 @@ def verify_and_build_review_html(
         "subtitle_cards": cards,
         "cues": synced_cues,
     }
+    if audio_config is not None:
+        report["config"]["audio_mix"] = dict(audio_config)
     write_json(chunk_dir / "sync_report.json", report)
 
     # Group subtitle cards by cue_id for per-row preview
@@ -2190,6 +2174,16 @@ def verify_and_build_review_html(
         )
         enc_meta_str = f" | Encoder: {html.escape(enc_label)}"
 
+    audio_meta_str = ""
+    if audio_config is not None:
+        audio_summary = (
+            f"Audio mix: {audio_config.get('preset', 'custom')} "
+            f"(dub={audio_config.get('dub_weight')}, orig={audio_config.get('orig_weight')}, "
+            f"bgm={audio_config.get('bgm_weight')}; release={audio_config.get('duck_release_ms')}ms; "
+            f"vocal EQ={audio_config.get('orig_vocal_cut_db')}dB; {audio_config.get('target_lufs')} LUFS)"
+        )
+        audio_meta_str = f" | {html.escape(audio_summary)}"
+
     llm_card_html = ""
     if isinstance(llm_usage, dict):
         tot_calls = int(llm_usage.get("total_calls", 0))
@@ -2282,7 +2276,7 @@ def verify_and_build_review_html(
 </head>
 <body>
   <h1>{html.escape(str(meta.get('title', '')))} — [{html.escape(str(chunk.get('chunk_id', '')))}] {html.escape(str(chunk.get('title', '')))}</h1>
-  <div class="meta">原片区间：{ms_to_hms(chunk['source_start_ms'])} → {ms_to_hms(chunk['source_end_ms'])} | ASR: {html.escape(asr_model)} | TTS: {html.escape(voice)} | BGM: {html.escape(bgm_mode)}{bgm_meta_str}{enc_meta_str} | 原片/成片时长差：{src_delta_ms} ms | 成片音画差：{av_delta_ms} ms</div>
+  <div class="meta">原片区间：{ms_to_hms(chunk['source_start_ms'])} → {ms_to_hms(chunk['source_end_ms'])} | ASR: {html.escape(asr_model)} | TTS: {html.escape(voice)} | BGM: {html.escape(bgm_mode)}{bgm_meta_str}{audio_meta_str}{enc_meta_str} | 原片/成片时长差：{src_delta_ms} ms | 成片音画差：{av_delta_ms} ms</div>
 
   <div class="grid">
     <div class="card"><div class="k">平均填满率 (fill%)</div><div class="v {fill_card_cls}">{m['avg_fill_pct']}%</div><div class="s">最低单句 {m['min_fill_pct']}% · 共 {m['cue_count']} 句</div></div>
