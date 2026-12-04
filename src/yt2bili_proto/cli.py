@@ -201,6 +201,11 @@ def _add_llm_flags(p: argparse.ArgumentParser) -> None:
             group.add_argument(f"--{prefix}-{name}", type=float, default=None)
         for name in ("max-tokens", "max-tokens-per-cue", "max-tokens-offset", "max-tokens-cap", "retries", "max-batch-size", "max-cues-per-batch"):
             group.add_argument(f"--{prefix}-{name}", type=int, default=None)
+        if prefix == "tier2":
+            group.add_argument(
+                "--tier2-max-concurrency", type=int, default=None,
+                help="Concurrent same-round group rewrite batches (default: 2; 1 runs serially)",
+            )
         for name in ("supports-temperature", "enable-thinking-false"):
             group.add_argument(f"--{prefix}-{name}", action=argparse.BooleanOptionalAction, default=None)
         group.add_argument(

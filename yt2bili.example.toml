@@ -68,6 +68,7 @@ max_tokens_cap = 16384
 retries = 2
 max_batch_size = 10
 max_cues_per_batch = 12
+max_concurrency = 2             # Same-round group batches; 1 preserves serial execution.
 # supports_temperature = true
 # thinking_protocol = "auto"   # Inherits Tier-1 thinking_protocol when base_url is inherited.
 # thinking_level = "auto"      # Custom gateways resolve to "unknown" unless thinking_protocol is set.

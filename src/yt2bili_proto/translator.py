@@ -11,10 +11,12 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, fields
 from difflib import SequenceMatcher
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from .profiles import ToneCardConfig
@@ -173,9 +175,15 @@ def _is_context_length_error(detail: str) -> bool:
 
 def _llm_cache_settings(cfg: LLMConfig) -> dict[str, str]:
     safe = sanitize_llm_config_for_report(cfg)
+    # Scheduling does not change inference inputs or invalidate accepted text.
+    safe.pop("max_concurrency", None)
+    for params in safe["stages"].values():
+        params.pop("max_concurrency", None)
+    safe["stages"] = {name: params for name, params in safe["stages"].items()
+                      if any(value is not None for value in params.values())}
     configured = (
-        cfg.stage_overrides or cfg.extra_body
-        or any(getattr(cfg, f.name) is not None for f in fields(StageLLMParams))
+        safe["stages"] or cfg.extra_body
+        or any(getattr(cfg, f.name) is not None for f in fields(StageLLMParams) if f.name != "max_concurrency")
         or cfg.base_url != safe["base_url"]
         or cfg.supports_temperature != _model_supports_temperature(cfg.model)
         or cfg.enable_thinking_false != _is_index_endpoint(cfg.base_url)
@@ -3813,12 +3821,21 @@ def batch_rewrite_groups_tier2(
     if not flagged_groups:
         return {}
 
-    eff_glossary_src: dict[str, Any] = glossary_data if glossary_data is not None else glossary
+    params = resolve_stage_params(tier2_config, "batch_group_rewrite")
+    concurrency = params.max_concurrency
+    if type(concurrency) is not int or concurrency < 1:
+        raise ConfigError("batch_group_rewrite.max_concurrency must be a positive integer")
+    flagged_groups = deepcopy(flagged_groups)
+    eff_glossary_src: dict[str, Any] = deepcopy(glossary_data if glossary_data is not None else glossary)
     last_leaf_err: Exception | None = None
+    abort = Event()
 
-    def _run_group_subbatch(sub_groups: list[dict[str, Any]]) -> dict[int, str]:
-        nonlocal last_leaf_err
-        if not sub_groups:
+    def _run_group_subbatch(
+        sub_groups: list[dict[str, Any]],
+        call_tracker: LLMCallTracker | None,
+        leaf_errors: list[Exception],
+    ) -> dict[int, str]:
+        if not sub_groups or abort.is_set():
             return {}
 
         all_cues = [c for g in sub_groups for c in (g.get("cues") or [])]
@@ -3927,20 +3944,21 @@ def batch_rewrite_groups_tier2(
                 llm_config=tier2_config,
                 **stage_call_kwargs(tier2_config, "batch_group_rewrite", len(all_cues)),
                 retry_on_timeout=(len(sub_groups) == 1),
-                tracker=tracker,
+                tracker=call_tracker,
                 tier="tier2",
                 stage="batch_group_rewrite",
                 cue_count=len(all_cues),
             )
         except (ConfigError, LLMRequestRejectedError):
+            abort.set()
             raise
         except Exception as exc:
             if len(sub_groups) > 1:
                 mid = len(sub_groups) // 2
-                left = _run_group_subbatch(sub_groups[:mid])
-                right = _run_group_subbatch(sub_groups[mid:])
+                left = _run_group_subbatch(sub_groups[:mid], call_tracker, leaf_errors)
+                right = _run_group_subbatch(sub_groups[mid:], call_tracker, leaf_errors)
                 return {**left, **right}
-            last_leaf_err = exc
+            leaf_errors.append(exc)
             return {}
 
         sub_out: dict[int, str] = {}
@@ -3967,8 +3985,8 @@ def batch_rewrite_groups_tier2(
 
         if not sub_out and len(sub_groups) > 1:
             mid = len(sub_groups) // 2
-            left = _run_group_subbatch(sub_groups[:mid])
-            right = _run_group_subbatch(sub_groups[mid:])
+            left = _run_group_subbatch(sub_groups[:mid], call_tracker, leaf_errors)
+            right = _run_group_subbatch(sub_groups[mid:], call_tracker, leaf_errors)
             return {**left, **right}
 
         # Always guarantee locked cues remain verbatim if present in the parsed batch
@@ -3998,11 +4016,38 @@ def batch_rewrite_groups_tier2(
                 accepted.update(zip(ids, zhs))
         return accepted
 
-    cap = max_cues_per_batch if max_cues_per_batch is not None else resolve_stage_params(tier2_config, "batch_group_rewrite").max_cues_per_batch
+    def _run_batch(batch: list[dict[str, Any]]) -> tuple[dict[int, str], list[dict[str, Any]], Exception | None]:
+        call_tracker = LLMCallTracker() if tracker is not None else None
+        leaf_errors: list[Exception] = []
+        try:
+            result = _run_group_subbatch(batch, call_tracker, leaf_errors)
+            error = leaf_errors[-1] if leaf_errors else None
+        except (ConfigError, LLMRequestRejectedError) as exc:
+            abort.set()
+            result, error = {}, exc
+        return result, call_tracker.calls if call_tracker is not None else [], error
+
+    cap = max_cues_per_batch if max_cues_per_batch is not None else params.max_cues_per_batch
     batches = _pack_groups_for_tier2(flagged_groups, cap)
     merged: dict[int, str] = {}
-    for batch in batches:
-        merged.update(_run_group_subbatch(batch))
+    fatal_error: Exception | None = None
+    executor = ThreadPoolExecutor(max_workers=min(concurrency, len(batches))) if concurrency > 1 and len(batches) > 1 else None
+    batch_results = executor.map(_run_batch, batches) if executor is not None else map(_run_batch, batches)
+    try:
+        for result, calls, error in batch_results:
+            if tracker is not None:
+                tracker.calls.extend(calls)
+            if isinstance(error, (ConfigError, LLMRequestRejectedError)):
+                if fatal_error is None:
+                    fatal_error = error
+            if error is not None:
+                last_leaf_err = error
+            merged.update(result)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+    if fatal_error is not None:
+        raise fatal_error
 
     # Simultaneous candidates in different groups/batches must not introduce
     # a new collision that neither group's original neighbor context contained.
