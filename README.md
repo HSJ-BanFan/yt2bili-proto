@@ -51,7 +51,8 @@ Key flags:
 - `--asr-model`: `faster-whisper` fallback/CJK model (`tiny|base|small|medium|turbo|large-v3-turbo`, default `small`)
 - `--asr-device`: `auto|cpu|cuda` (default `auto`)
 - `--voice`: preset (`tech` -> `zh-CN-YunxiNeural`, `news` -> `zh-CN-YunyangNeural`, `lively` -> `zh-CN-YunjianNeural`, `female` -> `zh-CN-XiaoxiaoNeural`) or any raw Edge-TTS voice ID (default `tech`)
-- `--tts-provider`: pluggable TTS adapter (`edge`; documented hooks for `azure-f0`, `fish-audio`, `indextts-2.5`)
+- `--tts-provider`: pluggable TTS adapter (`edge` or `fish-audio`; documented hooks for `azure-f0`, `indextts-2.5`)
+- `--diarizer`: optional `pause_turn` offline heuristic or lazy `pyannote` adapter
 - `--tts-rate`: base speaking rate (default `+0%`)
 - `--tts-concurrency`: max concurrent async TTS synthesis requests (default `3`)
 - `--bgm-mode`: `auto|none|duck-original|separate-cpu` (default `auto`)
@@ -62,6 +63,20 @@ Key flags:
 - `--sub-box`: semi-opaque dark box behind subtitles
 - `--max-height`: max download resolution height (default `1080`)
 - `--no-scene-detect`, `--force-glossary`
+
+Fish Audio uses `FISH_AUDIO_API_KEY` from the environment and Fish voice reference
+IDs in `--voice` or `tts.speaker_voices`. Synthesized WAVs are cached by text,
+voice, model, and rate. For a diarized `podcast_interview` Style Profile, configure
+`speaker_voices = { SPEAKER_00 = "FISH_VOICE_ID_A", SPEAKER_01 = "FISH_VOICE_ID_B" }`
+under `[tts]`; Edge users can use `tech` and `female` instead. Unmapped cues use
+the default voice. `pause_turn` alternates labels at pauses and does not identify
+speakers acoustically; labels restart per Chunk. `pyannote` requires the optional
+`pyannote.audio` package, accepted community-1 model terms, and `HF_TOKEN` when
+loading an uncached model. Its pipeline runs only when selected.
+
+For JSON-first upload and resumable post-publish enrichment, follow
+[the publishing skill](skills/yt2bili-publish/SKILL.md). The optional `mcp-serve`
+command exposes the same four publishing services over stateless stdio JSON-RPC.
 
 ### 3. `run-all` — Batch range with single-download fast-cut, auto-resume & staggered prefetch
 

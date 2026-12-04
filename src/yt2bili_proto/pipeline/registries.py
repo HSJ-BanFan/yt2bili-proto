@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Generic, Protocol, TypeVar, runtime_checkable
+from typing import Any, Callable, Generic, Protocol, TypeVar, runtime_checkable, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..diarization import SpeakerSegment
 
 T = TypeVar("T")
 
@@ -40,6 +43,11 @@ class TTSProvider(Protocol):
     def synthesize_batch(
         self, texts: list[str], cache_dir: Path, max_concurrency: int = 3
     ) -> dict[str, Any]: ...
+
+
+@runtime_checkable
+class SpeakerDiarizer(Protocol):
+    def diarize(self, audio_path: Path, *, cues: list[dict] | None = None) -> list[SpeakerSegment]: ...
 
 
 @runtime_checkable
@@ -119,11 +127,31 @@ def _edge_factory(**kwargs: Any) -> TTSProvider:
     return EdgeTTSAdapter(**kwargs)
 
 
+def _fish_factory(**kwargs: Any) -> TTSProvider:
+    from ..dubber import FishAudioTTSAdapter
+    return FishAudioTTSAdapter(**kwargs)
+
+
+def _pause_turn_factory(**kwargs: Any) -> SpeakerDiarizer:
+    from ..diarization import PauseTurnDiarizer
+    return PauseTurnDiarizer(**kwargs)
+
+
+def _pyannote_factory(**kwargs: Any) -> SpeakerDiarizer:
+    from ..diarization import PyannoteDiarizer
+    return PyannoteDiarizer(**kwargs)
+
+
 tts_registry: PluginRegistry[TTSProvider] = PluginRegistry()
+diarizer_registry: PluginRegistry[SpeakerDiarizer] = PluginRegistry()
 audio_mixer_registry: PluginRegistry[AudioMixer] = PluginRegistry()
 subtitle_styler_registry: PluginRegistry[SubtitleStyler] = PluginRegistry()
 timing_rewriter_registry: PluginRegistry[TimingRewriter] = PluginRegistry()
 tts_registry.register("edge", _edge_factory)
+tts_registry.register("fish-audio", _fish_factory)
+tts_registry.register("fish_audio", _fish_factory)
+diarizer_registry.register("pause_turn", _pause_turn_factory)
+diarizer_registry.register("pyannote", _pyannote_factory)
 audio_mixer_registry.register("ffmpeg", FFmpegAudioMixer)
 subtitle_styler_registry.register("strict_single_line_ass", StrictSingleLineAssStyler)
 timing_rewriter_registry.register("translator", TranslatorTimingRewriter)
