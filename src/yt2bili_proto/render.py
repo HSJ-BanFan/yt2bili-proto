@@ -16,6 +16,7 @@ from .config import AudioMixConfig
 from .utils import (
     ensure_dir,
     escape_ffmpeg_filter_path,
+    ffmpeg_seek_window_args,
     ffprobe_media,
     ms_to_ass_time,
     ms_to_hms,
@@ -55,7 +56,12 @@ def _get_jieba_posseg() -> Any:
 # ---------------------------------------------------------------------------
 
 
-def build_audio_mix_filtergraph(effective_mode: str, audio_config: AudioMixConfig) -> str:
+def build_audio_mix_filtergraph(
+    effective_mode: str,
+    audio_config: AudioMixConfig,
+    *,
+    trim_duration_s: float | None = None,
+) -> str:
     """Build an FFmpeg audio filter graph without filesystem or process effects.
 
     Dub-only graphs are used with -af and a single dub input. Mixed graphs use
@@ -71,12 +77,17 @@ def build_audio_mix_filtergraph(effective_mode: str, audio_config: AudioMixConfi
     original = effective_mode == "duck-original"
     label = "orig" if original else "bgm"
     weight = cfg.orig_weight if original else cfg.bgm_weight
+    trim_chain = (
+        f"atrim=0:{trim_duration_s:.6f},asetpts=PTS-STARTPTS,"
+        if (original and trim_duration_s is not None and trim_duration_s > 0)
+        else ""
+    )
     vocal_eq = (
         f"equalizer=f=1800:t=q:w=1.2:g={cfg.orig_vocal_cut_db},"
         if original and cfg.orig_vocal_cut_db < 0 else ""
     )
     return (
-        f"[0:a]aresample=48000,aformat=channel_layouts=stereo,{vocal_eq}volume={weight}[{label}];"
+        f"[0:a]aresample=48000,{trim_chain}aformat=channel_layouts=stereo,{vocal_eq}volume={weight}[{label}];"
         f"[1:a]{dub_gain}asplit=2[dub_main][dub_det];"
         f"[{label}][dub_det]sidechaincompress=threshold={cfg.duck_threshold}:"
         f"ratio={cfg.duck_ratio}:attack={cfg.duck_attack_ms}:release={cfg.duck_release_ms}:"
@@ -105,7 +116,15 @@ def mix_audio(
     if effective_mode == "auto":
         effective_mode = str((bgm_profile or {}).get("recommended_mode") or "none")
 
-    filtergraph = build_audio_mix_filtergraph(effective_mode, cfg)
+    direct_seek = (
+        effective_mode == "duck-original"
+        and source_start_ms is not None
+        and source_duration_ms is not None
+    )
+    trim_dur_s = (max(1, int(source_duration_ms)) / 1000.0) if direct_seek else None
+    filtergraph = build_audio_mix_filtergraph(
+        effective_mode, cfg, trim_duration_s=trim_dur_s
+    )
     if effective_mode == "none" or (effective_mode == "duck-original" and cfg.orig_weight <= 0):
         run_cmd(
             [
@@ -133,27 +152,16 @@ def mix_audio(
                 "bgm_mode='separate-cpu' requires a pre-separated instrumental stem (bgm_stem.wav) "
                 "produced by an isolated CPU MDX separator; refusing to silently fake separation."
             )
-    input0_args = ["-i", str(stem_wav if effective_mode == "separate-cpu" else source_video)]
-    if (
-        effective_mode == "duck-original"
-        and source_start_ms is not None
-        and source_duration_ms is not None
-    ):
-        dur_s = max(1, int(source_duration_ms)) / 1000.0
-        input0_args = [
-            "-ss",
-            f"{max(0, int(source_start_ms)) / 1000.0:.3f}",
-            "-t",
-            f"{dur_s:.3f}",
+    input0_args = (
+        [
+            *ffmpeg_seek_window_args(source_start_ms, source_duration_ms),
             "-vn",
             "-i",
             str(source_video),
         ]
-        filtergraph = filtergraph.replace(
-            "[0:a]aresample=48000,",
-            f"[0:a]aresample=48000,atrim=0:{dur_s:.6f},asetpts=PTS-STARTPTS,",
-            1,
-        )
+        if direct_seek
+        else ["-i", str(stem_wav if effective_mode == "separate-cpu" else source_video)]
+    )
     run_cmd(
         [
             "ffmpeg", "-y", "-hide_banner",
@@ -1745,21 +1753,12 @@ def render_chunk_outputs(
     ensure_dir(chunk_dir)
     clean_mp4 = chunk_dir / "output_dub_clean.mp4"
     sub_mp4 = chunk_dir / sub_filename
-    direct_slice = source_start_ms is not None and source_duration_ms is not None
-    seek_args: list[str] = (
-        [
-            "-ss",
-            f"{max(0, int(source_start_ms)) / 1000.0:.3f}",
-            "-t",
-            f"{max(1, int(source_duration_ms)) / 1000.0:.3f}",
-        ]
-        if direct_slice
-        else []
-    )
+    direct_seek = source_start_ms is not None and source_duration_ms is not None
+    seek_args = ffmpeg_seek_window_args(source_start_ms, source_duration_ms)
     scale_filter = (
-        f"scale='if(gt(ih,{int(max_height)}),-2,iw)':'if(gt(ih,{int(max_height)}),{int(max_height)},ih)'"
-        if (direct_slice and max_height is not None and int(max_height) > 0)
-        else ""
+        f"scale='if(gt(ih,{int(max_height)}),-2,iw)':'if(gt(ih,{int(max_height)}),{int(max_height)},ih)',setsar=1"
+        if (direct_seek and max_height is not None and int(max_height) > 0)
+        else ("setsar=1" if direct_seek else "")
     )
 
     def _run_encoded_video_cmd(out_mp4: Path, vf_chain: str) -> None:
@@ -1802,42 +1801,51 @@ def render_chunk_outputs(
                 raise
 
     # 1. Clean dubbed video (zero re-encoding when pre-sliced; single-stage encode on direct source)
-    if not skip_clean:
-        if direct_slice:
-            clean_vf = ",".join(p for p in (scale_filter, "setpts=PTS-STARTPTS") if p)
-            _run_encoded_video_cmd(clean_mp4, clean_vf)
-        else:
-            run_cmd(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-hide_banner",
-                    "-i",
-                    str(source_video),
-                    "-i",
-                    str(mix_wav),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-movflags",
-                    "+faststart",
-                    str(clean_mp4),
-                ]
-            )
+    if skip_clean:
+        clean_mp4.unlink(missing_ok=True)
+    elif direct_seek:
+        clean_vf = ",".join(p for p in (scale_filter, "setpts=PTS-STARTPTS") if p)
+        _run_encoded_video_cmd(clean_mp4, clean_vf)
+    else:
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-i",
+                str(source_video),
+                "-i",
+                str(mix_wav),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(clean_mp4),
+            ]
+        )
 
     if ass_path is None:
         return clean_mp4, clean_mp4
 
-    # 2. Single-pass hardsubbed MP4 with uniform 90kHz timescale for zero-drift stitch
+    # 2. Single-pass hardsubbed MP4 with PTS normalized to 0 before libass and uniform 90kHz timescale
     escaped_ass = escape_ffmpeg_filter_path(ass_path)
-    vf_parts = [p for p in (scale_filter, f"ass='{escaped_ass}'", "setpts=PTS-STARTPTS" if direct_slice else "") if p]
+    vf_parts = [
+        p
+        for p in (
+            scale_filter,
+            "setpts=PTS-STARTPTS" if direct_seek else "",
+            f"ass='{escaped_ass}'",
+        )
+        if p
+    ]
     _run_encoded_video_cmd(sub_mp4, ",".join(vf_parts))
     return clean_mp4, sub_mp4
 

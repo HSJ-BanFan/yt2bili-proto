@@ -30,7 +30,6 @@ from .config import (
     HOMURA_MODEL, INDEX_API_URL, INDEX_CALL_DEFAULTS, INDEX_USER_AGENT, TRANSLATE_MODEL,
     ConfigError, LLMConfig, LLMRequestRejectedError, StageLLMParams,
     _is_index_endpoint, _model_supports_temperature, _normalize_chat_url,
-    detect_thinking_protocol,
     resolve_fallback_config, resolve_llm_config, resolve_thinking_payload, resolve_tier2_config,
     resolve_stage_params, sanitize_llm_config_for_report, sanitize_llm_error, stage_call_kwargs,
     validate_extra_body,
@@ -2542,6 +2541,7 @@ def _repair_tier1_group_terminology(
     llm_config: LLMConfig,
     tracker: LLMCallTracker | None,
     prev_neighbor: tuple[str, str] | None = None,
+    next_neighbor: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run one lightweight targeted single-group pre-TTS repair for terminology, coherence, or gross length blowups."""
     gid = _cue_group_id(group[0])
@@ -2654,15 +2654,36 @@ def _repair_tier1_group_terminology(
     blocking_coh = [
         iss
         for iss in coh_issues
-        if iss.startswith(("empty_sibling:", "group_dropped_number:", "group_dropped_acronym:", "term_", "continuation_ellipsis:"))
+        if iss.startswith(
+            (
+                "empty_sibling:",
+                "group_dropped_number:",
+                "group_dropped_acronym:",
+                "term_",
+                "continuation_ellipsis:",
+                "boundary_duplicate:",
+            )
+        )
     ]
     if not ok_coh and blocking_coh:
         return record
 
-    adj_en = [prev_neighbor[0], *g_en] if prev_neighbor is not None else list(g_en)
-    adj_zh = [prev_neighbor[1], *repaired_zhs] if prev_neighbor is not None else list(repaired_zhs)
-    adj_prot = [True, *([False] * len(g_en))] if prev_neighbor is not None else None
-    ok_adj, _ = check_adjacent_cue_coherence(adj_en, adj_zh, protected_cues=adj_prot)
+    adj_en = list(g_en)
+    adj_zh = list(repaired_zhs)
+    adj_prot = [False] * len(g_en)
+    if prev_neighbor is not None:
+        adj_en.insert(0, prev_neighbor[0])
+        adj_zh.insert(0, prev_neighbor[1])
+        adj_prot.insert(0, True)
+    if next_neighbor is not None:
+        adj_en.append(next_neighbor[0])
+        adj_zh.append(next_neighbor[1])
+        adj_prot.append(True)
+    ok_adj, _ = check_adjacent_cue_coherence(
+        adj_en,
+        adj_zh,
+        protected_cues=adj_prot if (prev_neighbor is not None or next_neighbor is not None) else None,
+    )
     if not ok_adj:
         return record
 
@@ -2988,7 +3009,8 @@ def translate_cues_in_blocks(
         prev_gate_neighbor: tuple[str, str] | None = (
             (rolling_ctx[-1]["en"], rolling_ctx[-1]["zh"]) if rolling_ctx else None
         )
-        for group in _group_contiguous_cues(block):
+        groups_in_block = _group_contiguous_cues(block)
+        for g_idx_in_block, group in enumerate(groups_in_block):
             last_gid_cid = int(group[-1]["id"])
             if any(c.get("locked") or c.get("manual_override") for c in group):
                 prev_gate_neighbor = (block_out[last_gid_cid][0], block_out[last_gid_cid][1])
@@ -3004,7 +3026,7 @@ def translate_cues_in_blocks(
                 if iss.startswith(
                     (
                         "continuation_ellipsis:",
-                        "boundary_repeat:",
+                        "boundary_duplicate:",
                         "group_dropped_number:",
                         "group_dropped_acronym:",
                         "empty_sibling:",
@@ -3026,6 +3048,13 @@ def translate_cues_in_blocks(
 
             gate_issues = list(dict.fromkeys([*term_issues, *pre_tts_coh, *adj_issues, *overrun_issues]))
             if gate_issues:
+                next_gate_neighbor: tuple[str, str] | None = None
+                if g_idx_in_block + 1 < len(groups_in_block):
+                    nxt_cid = int(groups_in_block[g_idx_in_block + 1][0]["id"])
+                    next_gate_neighbor = (block_out[nxt_cid][0], block_out[nxt_cid][1])
+                repair_extra_kwargs: dict[str, Any] = {}
+                if next_gate_neighbor is not None:
+                    repair_extra_kwargs["next_neighbor"] = next_gate_neighbor
                 rep_rec = _repair_tier1_group_terminology(
                     group,
                     block_out=block_out,
@@ -3037,6 +3066,7 @@ def translate_cues_in_blocks(
                     llm_config=cfg,
                     tracker=tracker,
                     prev_neighbor=prev_gate_neighbor,
+                    **repair_extra_kwargs,
                 )
                 tier1_term_repairs.append(rep_rec)
                 if rep_rec.get("accepted"):
@@ -3882,11 +3912,19 @@ def _pack_groups_for_tier2(
     return batches
 
 
+_HIGH_RISK_EN_TOKEN_RE = re.compile(
+    r"\b(?:not|no|never|without|cannot|can't|don't|doesn't|didn't|won't|isn't|aren't|wasn't|weren't|"
+    r"it|its|this|that|these|those|they|them|their|he|him|his|she|her|which)\b",
+    re.IGNORECASE,
+)
+
+
 def batch_rewrite_groups_tier2(
     flagged_groups: list[dict[str, Any]],
     *,
     glossary: dict[str, str],
     tier2_config: LLMConfig,
+    low_risk_config: LLMConfig | None = None,
     glossary_data: dict[str, Any] | None = None,
     tracker: LLMCallTracker | None = None,
     max_cues_per_batch: int | None = None,
@@ -3904,10 +3942,6 @@ def batch_rewrite_groups_tier2(
     eff_glossary_src: dict[str, Any] = deepcopy(glossary_data if glossary_data is not None else glossary)
     last_leaf_err: Exception | None = None
     abort = Event()
-    has_custom_stage_budget = (
-        tier2_config.max_tokens is not None
-        or "batch_group_rewrite" in (tier2_config.stage_overrides or {})
-    )
 
     def _is_high_risk_group(g: dict[str, Any]) -> bool:
         if g.get("coherence_issues"):
@@ -3921,44 +3955,31 @@ def batch_rewrite_groups_tier2(
             zh_cur = str(c.get("zh_current") or "")
             if "……" in zh_cur or "..." in zh_cur:
                 return True
+            en_txt = str(c.get("en_clean") or "")
+            if extract_numbers_and_codes(en_txt) or _HIGH_RISK_EN_TOKEN_RE.search(en_txt):
+                return True
             for ent in match_terms_in_text(
-                str(c.get("en_clean") or ""), eff_glossary_src, include_proposed=False
+                en_txt, eff_glossary_src, include_proposed=False
             ):
                 if ent.get("strictness") == "hard":
                     return True
         return False
 
     def _resolve_low_risk_call_config(cue_cnt: int) -> tuple[LLMConfig, dict[str, Any]]:
-        call_kwargs = stage_call_kwargs(tier2_config, "batch_group_rewrite", cue_cnt)
+        base_cfg = low_risk_config if low_risk_config is not None else tier2_config
+        has_custom_stage_budget = (
+            base_cfg.max_tokens is not None
+            or "batch_group_rewrite" in (base_cfg.stage_overrides or {})
+        )
+        call_kwargs = stage_call_kwargs(base_cfg, "batch_group_rewrite", cue_cnt)
         if has_custom_stage_budget:
-            return tier2_config, call_kwargs
+            return base_cfg, call_kwargs
         call_kwargs = dict(call_kwargs)
         call_kwargs["max_tokens"] = min(
             int(call_kwargs["max_tokens"]),
             max(1024, 320 * max(1, cue_cnt)),
         )
-        eff_cfg = tier2_config
-        if (
-            tier2_config.thinking_level in (None, "auto")
-            and not tier2_config.enable_thinking_false_explicit
-            and not tier2_config.extra_body
-        ):
-            proto = detect_thinking_protocol(
-                tier2_config.base_url, tier2_config.thinking_protocol
-            )
-            cand_level = (
-                "low"
-                if proto in ("openai_effort", "openrouter")
-                else ("off" if proto in ("deepseek_thinking", "chat_template") else None)
-            )
-            if cand_level is not None:
-                cand_cfg = replace(tier2_config, thinking_level=cand_level)
-                try:
-                    resolve_thinking_payload(cand_cfg, "batch_group_rewrite")
-                    eff_cfg = cand_cfg
-                except ConfigError:
-                    eff_cfg = tier2_config
-        return eff_cfg, call_kwargs
+        return base_cfg, call_kwargs
 
     def _run_group_subbatch(
         sub_groups: list[dict[str, Any]],

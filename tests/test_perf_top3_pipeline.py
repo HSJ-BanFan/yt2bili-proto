@@ -680,13 +680,21 @@ def test_batch_rewrite_groups_isolates_high_risk_semantic_from_low_risk_timing_a
         payload_part = prompt.split("待精修整句组：\n", 1)[1]
         groups_sent = json.loads(payload_part)
         ids = [int(c["id"]) for g in groups_sent for c in g["cues"]]
-        calls.append({"ids": ids, "max_tokens": kwargs.get("max_tokens"), "llm_config": kwargs.get("llm_config")})
-        return json.dumps([{"id": cid, "zh": "精修通过。"} for cid in ids], ensure_ascii=False)
+        calls.append(
+            {
+                "ids": ids,
+                "max_tokens": kwargs.get("max_tokens"),
+                "llm_config": kwargs.get("llm_config"),
+            }
+        )
+        zh_by_id = {1: "精修通过。", 2: "构建完后，", 3: "运行快多了。", 4: "省下40帧。"}
+        return json.dumps([{"id": cid, "zh": zh_by_id[cid]} for cid in ids], ensure_ascii=False)
 
     monkeypatch.setattr(translator, "_call_llm_api", fake_call_llm)
-    cfg = LLMConfig(base_url="https://api.openai.com/v1/chat/completions", api_key="k", model="o4-mini")
+    high_cfg = LLMConfig(base_url="https://api.openai.com/v1/chat/completions", api_key="k", model="o4-mini")
+    low_cfg = LLMConfig(base_url="https://api.openai.com/v1/chat/completions", api_key="k", model="gpt-4.1-mini")
     groups = [
-        # Low-risk 1-cue timing group (no coherence issues, no hard terms)
+        # Low-risk 1-cue timing group (no coherence issues, no hard terms, no digits/negations/pronouns)
         {
             "sentence_id": 1,
             "coherence_issues": [],
@@ -706,15 +714,243 @@ def test_batch_rewrite_groups_isolates_high_risk_semantic_from_low_risk_timing_a
                  "measured_ms": 1900, "base_ms": 1400, "allowed_ms": 1400, "target_syl": 5},
             ],
         },
+        # High-risk 1-cue group containing numeric literal (must NOT be downgraded to low-risk!)
+        {
+            "sentence_id": 3,
+            "coherence_issues": [],
+            "cues": [
+                {"id": 4, "en_clean": "Save 40 frames.", "zh_current": "一下子省下整整四十帧。", "direction": "shorten",
+                 "measured_ms": 1900, "base_ms": 1400, "allowed_ms": 1400, "target_syl": 5}
+            ],
+        },
     ]
-    out = translator.batch_rewrite_groups_tier2(groups, glossary={}, tier2_config=cfg)
-    assert set(out) == {1, 2, 3}
-    # Must split into 2 isolated batches: low-risk [1] with tight token cap (<4096) and high-risk [2, 3] with full 8192 headroom!
+    out = translator.batch_rewrite_groups_tier2(
+        groups, glossary={}, tier2_config=high_cfg, low_risk_config=low_cfg
+    )
+    assert set(out) == {1, 2, 3, 4}
     assert len(calls) == 2
     low_call = next(c for c in calls if c["ids"] == [1])
-    high_call = next(c for c in calls if c["ids"] == [2, 3])
+    high_call = next(c for c in calls if c["ids"] == [2, 3, 4])
     assert low_call["max_tokens"] < 4096
-    assert low_call["llm_config"].thinking_level == "low"
+    assert low_call["llm_config"].model == "gpt-4.1-mini"
+    assert low_call["llm_config"].thinking_level == high_cfg.thinking_level
     assert high_call["max_tokens"] == 8192
+    assert high_call["llm_config"].model == "o4-mini"
+
+
+def test_render_chunk_outputs_places_setpts_before_ass_filter_on_direct_seek(tmp_path, monkeypatch):
+    captured_cmds: list[list[str]] = []
+
+    def fake_run_cmd(argv, **kwargs):
+        captured_cmds.append(list(argv))
+        Path(argv[-1]).write_bytes(b"0" * 60_000)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(render, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(
+        render,
+        "resolve_video_encoder",
+        lambda _: {"name": "x264", "codec": "libx264", "args": ["-c:v", "libx264"], "hardware": False},
+    )
+    ass_path = tmp_path / "subtitles.ass"
+    ass_path.write_text("[Script Info]\n", encoding="utf-8")
+    stale_clean = tmp_path / "output_dub_clean.mp4"
+    stale_clean.write_bytes(b"stale")
+
+    _, sub_mp4 = render.render_chunk_outputs(
+        source_video=tmp_path / "full_source.mp4",
+        mix_wav=tmp_path / "mix_final.wav",
+        ass_path=ass_path,
+        chunk_dir=tmp_path,
+        skip_clean=True,
+        video_encoder="x264",
+        source_start_ms=2000,
+        source_duration_ms=2000,
+        max_height=720,
+    )
+    assert sub_mp4.is_file()
+    assert not stale_clean.exists()
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    vf_arg = cmd[cmd.index("-vf") + 1]
+    assert "setsar=1" in vf_arg
+    assert vf_arg.index("setpts=PTS-STARTPTS") < vf_arg.index("ass=")
+
+
+def test_pre_tts_gate_catches_boundary_duplicate_and_checks_next_neighbor(tmp_path, monkeypatch):
+    gd = translator.ensure_glossary_schema({"scope": "global_pass0", "frozen": True, "glossary": {}})
+    cues = [
+        {"id": 1, "sentence_id": 1, "start_ms": 0, "end_ms": 1800, "base_window_ms": 1800, "text_en": "This design actually can"},
+        {"id": 2, "sentence_id": 1, "start_ms": 1820, "end_ms": 3600, "base_window_ms": 1780, "text_en": "help teams ship faster."},
+        {"id": 3, "sentence_id": 2, "start_ms": 3700, "end_ms": 5600, "base_window_ms": 1900, "text_en": "Everything else stays clean."},
+    ]
+    stages: list[str] = []
+
+    def fake_llm(prompt: str, **kwargs):
+        st = kwargs.get("stage", "")
+        stages.append(st)
+        if st == "translate_budgeted":
+            return json.dumps(
+                {
+                    "summary": "提速。",
+                    "cues": [
+                        {"id": 1, "en": "This design actually can", "zh": "这个设计其实能"},
+                        {"id": 2, "en": "help teams ship faster.", "zh": "能帮团队更快交付。"},
+                        {"id": 3, "en": "Everything else stays clean.", "zh": "其余部分保持干净利落。"},
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        if st == "tier1_term_repair":
+            assert "boundary_duplicate:" in prompt
+            return json.dumps(
+                [
+                    {"id": 1, "zh": "这个设计其实可以"},
+                    {"id": 2, "zh": "帮团队更快完成交付。"},
+                ],
+                ensure_ascii=False,
+            )
+        raise AssertionError(f"Unexpected stage: {st}")
+
+    monkeypatch.setattr(translator, "_call_llm_api", fake_llm)
+    out = translator.translate_cues_in_blocks(
+        cues,
+        meta={"title": "Demo"},
+        chunk={"chunk_index": 0, "chunk_id": "chunk_000", "title": "C0"},
+        glossary_data=gd,
+        out_path=tmp_path / "translated_cues.json",
+        llm_config=LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t1"),
+    )
+    assert stages == ["translate_budgeted", "tier1_term_repair"]
+    assert out[0]["zh_initial"] == "这个设计其实可以"
+    assert out[1]["zh_initial"] == "帮团队更快完成交付。"
+
+
+def test_rerun_with_new_asr_model_or_max_height_never_duplicates_pass0_asr(tmp_path):
+    jobs_dir = tmp_path / "jobs"
+    job_dir = jobs_dir / "rerun_job"
+    job_dir.mkdir(parents=True)
+
+    full_source = job_dir / "full_source.mp4"
+    full_source.write_bytes(b"A" * 200_000)
+    full_audio = _write_pcm_wav(job_dir / "full_audio.wav", duration_ms=10_000)
+
+    meta = {
+        "video_id": "v_rerun",
+        "title": "Rerun Demo",
+        "source_type": "local",
+        "source": str(full_source),
+        "full_audio_path": str(full_audio),
+        "language": "en",
+        "duration_ms": 10_000,
+        "chapters": [],
+    }
+    chunks = [
+        {"chunk_index": 0, "chunk_id": "chunk_000", "title": "P0", "source_start_ms": 0, "source_end_ms": 5000, "duration_ms": 5000},
+        {"chunk_index": 1, "chunk_id": "chunk_001", "title": "P1", "source_start_ms": 5000, "source_end_ms": 10_000, "duration_ms": 5000},
+    ]
+    write_json(job_dir / "meta.json", meta)
+    write_json(job_dir / "chunks.json", chunks)
+
+    asr_calls: list[tuple[str, str]] = []
+
+    def fake_asr(wav_p: Path, out_json: Path, *, model_size: str = "small", **kwargs) -> dict:
+        cid = wav_p.parent.name
+        asr_calls.append((cid, model_size))
+        payload = {
+            "provider": "synthetic",
+            "model_size": model_size,
+            "device_used": "cpu",
+            "compute_type": "int8",
+            "elapsed_s": 0.01,
+            "words": [{"word": f"Word_{model_size}", "start_ms": 100, "end_ms": 800}],
+        }
+        write_json(out_json, payload)
+        return payload
+
+    def fake_pass0_glossary(chunks_cues, **kwargs):
+        gd = translator.ensure_glossary_schema(
+            {
+                "scope": "global_pass0",
+                "frozen": True,
+                "frozen_range": {"from_chunk": 0, "to_chunk": 1, "chunk_ids": ["chunk_000", "chunk_001"]},
+                "glossary": {},
+            }
+        )
+        if kwargs.get("glossary_path") is not None:
+            write_json(kwargs["glossary_path"], gd)
+        return gd
+
+    services = {
+        "download_full_source": lambda m, jd, **kw: full_source,
+        "extract_chunk_audio_from_full": lambda fa, ch, wo: _write_pcm_wav(wo, duration_ms=int(ch["duration_ms"])),
+        "detect_scenes": lambda vp, *a, **kw: [2000],
+        "transcribe_chunk_auto": fake_asr,
+        "ffprobe_media": lambda p: {
+            "path": str(p),
+            "duration_ms": 10_000,
+            "video_duration_ms": 10_000,
+            "audio_duration_ms": 10_000,
+            "width": 1920,
+            "height": 1080,
+            "fps": 30.0,
+            "has_video": True,
+            "has_audio": True,
+        },
+        "build_global_pass0_glossary": fake_pass0_glossary,
+        "_execute_chunk_stage": lambda jdir, ch, *, prep, before_render_wait=None, **kw: (
+            (before_render_wait() if before_render_wait else None)
+            or {"ok": True, "chunk_id": ch["chunk_id"], "chunk_title": ch["title"], "sync_metrics": {"needs_review_cues": 0}}
+        ),
+    }
+
+    with runner.pipeline_services(services):
+        # 1. Initial run: ASR runs once per chunk
+        runner.cmd_run_all(_base_run_all_args(jobs_dir, job="rerun_job", max_height=1080, asr_model="small"), audio_config=AudioMixConfig(bgm_mode="none"))
+        assert asr_calls == [("chunk_000", "small"), ("chunk_001", "small")]
+
+        # 2. Rerun with changed max_height=720: video/scenes refresh, ZERO new ASR calls!
+        asr_calls.clear()
+        runner.cmd_run_all(
+            _base_run_all_args(jobs_dir, job="rerun_job", max_height=720, asr_model="small", force_glossary=True),
+            audio_config=AudioMixConfig(bgm_mode="none"),
+        )
+        assert asr_calls == []
+
+        # 3. Rerun with changed asr_model="medium": Pass-0 runs ASR once per chunk and deferred video prep reuses it (2 calls, never 4!)
+        asr_calls.clear()
+        runner.cmd_run_all(
+            _base_run_all_args(jobs_dir, job="rerun_job", max_height=720, asr_model="medium", force_glossary=True),
+            audio_config=AudioMixConfig(bgm_mode="none"),
+        )
+        assert asr_calls == [("chunk_000", "medium"), ("chunk_001", "medium")]
+        cues_0 = read_json(job_dir / "chunks" / "chunk_000" / "cues.json")
+        assert "Word_medium" in cues_0[0]["text_en"]
+
+
+def test_replacing_full_source_bytes_invalidates_media_fingerprint_and_manifest_freshness(tmp_path):
+    import os
+
+    job_dir = tmp_path / "job_fp"
+    job_dir.mkdir(parents=True)
+    full_source = job_dir / "full_source.mp4"
+    full_source.write_bytes(b"A" * 150_000)
+    orig_stat = full_source.stat()
+
+    meta = {"source_type": "local", "source": str(full_source), "video_id": "v1", "language": "en"}
+    chunk = {"chunk_index": 0, "chunk_id": "chunk_000", "title": "P0", "source_start_ms": 0, "source_end_ms": 2000, "duration_ms": 2000}
+    write_json(job_dir / "meta.json", meta)
+    write_json(job_dir / "chunks.json", [chunk])
+
+    fp1 = media.compute_chunk_media_fingerprint(meta, chunk, full_source_path=full_source)
+    assert "content_digest" in fp1["source_stat"]
+    assert "mtime_ns" not in fp1["source_stat"]
+
+    # Replace bytes with identical file size and restore identical mtime_ns -> digest MUST still change!
+    full_source.write_bytes(b"B" * 150_000)
+    os.utime(full_source, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    fp2 = media.compute_chunk_media_fingerprint(meta, chunk, full_source_path=full_source)
+    assert fp2["fingerprint"] != fp1["fingerprint"]
+
 
 
