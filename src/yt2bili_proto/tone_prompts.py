@@ -130,3 +130,9 @@ def build_translate_block_system_prompt(tone: ToneCardConfig) -> str:
 
 def build_tier2_rewrite_system_prompt(tone: ToneCardConfig) -> str:
     return _render(_TIER2, tone)
+
+
+def build_single_rewrite_system_prompt(tone: ToneCardConfig) -> str:
+    kernel = _kernel("Rewrite this single Cue under the supplied syllable budget. Return an object with zh only.",
+                     _object({"zh": _STRING}))
+    return _render(kernel, tone)

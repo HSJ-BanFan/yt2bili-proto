@@ -12,26 +12,13 @@ from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import edge_tts
 import numpy as np
 
-from .config import ConfigError
-from .translator import (
-    HOMURA_MODEL,
-    INDEX_API_URL,
-    LLMCallTracker,
-    LLMConfig,
-    LLMRequestRejectedError,
-    audit_group_terminology,
-    batch_rewrite_cues_tier2,
-    batch_rewrite_groups_tier2,
-    check_adjacent_cue_coherence,
-    check_group_coherence,
-    check_semantic_integrity,
-    rewrite_cue_for_timing,
-)
+from .config import ConfigError, HOMURA_MODEL, INDEX_API_URL, LLMConfig, LLMRequestRejectedError
+from .pipeline.registries import TimingRewriter, tts_registry
 from .utils import (
     count_spoken_syllables,
     ensure_dir,
@@ -41,6 +28,38 @@ from .utils import (
     wav_duration_ms,
     write_json,
 )
+
+if TYPE_CHECKING:
+    from .translator import LLMCallTracker
+
+def audit_group_terminology(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.audit_group_terminology(*args, **kwargs)
+
+def batch_rewrite_cues_tier2(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.batch_rewrite_cues_tier2(*args, **kwargs)
+
+def batch_rewrite_groups_tier2(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.batch_rewrite_groups_tier2(*args, **kwargs)
+
+def check_adjacent_cue_coherence(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.check_adjacent_cue_coherence(*args, **kwargs)
+
+def check_group_coherence(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.check_group_coherence(*args, **kwargs)
+
+def check_semantic_integrity(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.check_semantic_integrity(*args, **kwargs)
+
+def rewrite_cue_for_timing(*args: Any, **kwargs: Any) -> Any:
+    from . import translator
+    return translator.rewrite_cue_for_timing(*args, **kwargs)
+
 
 SAMPLE_RATE = 48000
 
@@ -428,7 +447,9 @@ def get_tts_adapter(
     p = (provider or "edge").strip().lower()
     resolved_voice = resolve_voice(voice)
     if p in ("edge", "edge-tts", "edgetts"):
-        return EdgeTTSAdapter(voice=resolved_voice, rate=rate)
+        return tts_registry.create("edge", voice=resolved_voice, rate=rate)
+    if p in tts_registry.names():
+        return tts_registry.create(p, voice=resolved_voice, rate=rate)
     if p in ("azure-f0", "fish-audio", "indextts-2.5"):
         raise NotImplementedError(
             f"TTS provider '{p}' is a documented extension hook not yet implemented. "
@@ -717,6 +738,10 @@ def sync_cues_and_assemble(
     min_tempo: float = 0.88,
     max_tempo: float = 1.18,
     max_rewrites: int = 2,
+    max_slide_ms: int = 350,
+    voice_sps: float = 4.55,
+    timing_rewriter: TimingRewriter | None = None,
+    tts_adapter: TTSAdapter | None = None,
     editable_overrides: dict[int, dict[str, Any]] | None = None,
     tier2_config: LLMConfig | None = None,
     fallback_config: LLMConfig | None = None,
@@ -728,7 +753,9 @@ def sync_cues_and_assemble(
     eff_glossary_data: dict[str, Any] = glossary_data if glossary_data is not None else glossary
 
     resolved_voice = resolve_voice(voice)
-    adapter = get_tts_adapter(provider=tts_provider, voice=resolved_voice, rate=tts_rate)
+    adapter = tts_adapter or get_tts_adapter(provider=tts_provider, voice=resolved_voice, rate=tts_rate)
+    rewrite_groups = timing_rewriter.rewrite_groups if timing_rewriter else batch_rewrite_groups_tier2
+    rewrite_single = timing_rewriter.rewrite_single if timing_rewriter else rewrite_cue_for_timing
 
     # Phase 1: Resolve overrides & synthesize initial TTS for ALL cues concurrently via synthesize_batch
     prepared: list[dict[str, Any]] = []
@@ -765,11 +792,11 @@ def sync_cues_and_assemble(
             if ov_en:
                 en_clean = ov_en
             ov_zh = str(override.get("zh") or "").strip()
-            ov_locked = bool(override.get("locked", False))
+            ov_locked = bool(override.get("human_locked") or override.get("locked", False))
             if ov_zh and (ov_locked or ov_zh != zh_initial):
                 manual_override = True
                 seed_zh = ov_zh
-        elif bool(cue.get("locked") or cue.get("manual_override")):
+        elif bool(cue.get("human_locked") or cue.get("locked") or cue.get("manual_override")):
             manual_override = True
 
         prepared.append(
@@ -952,7 +979,7 @@ def sync_cues_and_assemble(
         if direction == "shorten":
             target_ms = allow_w * (0.95 if batch_round == 0 else 0.90)
             min_floor = _min_shorten_syllables(allow_w)
-            rate_sps = max(4.1, min(5.4, raw_rate))
+            rate_sps = max(4.1 * voice_sps / 4.55, min(5.4 * voice_sps / 4.55, raw_rate))
             raw_target = rate_sps * (target_ms / 1000.0)
             calc_syl = int(math.floor(raw_target)) if allow_w < 750 else int(round(raw_target))
             target_syl = max(min_floor, calc_syl)
@@ -964,7 +991,7 @@ def sync_cues_and_assemble(
                     target_syl = syl_now
             return target_syl
         if direction == "expand":
-            rate_cap = 5.6 if batch_round == 0 else 6.6
+            rate_cap = (5.6 if batch_round == 0 else 6.6) * voice_sps / 4.55
             target_ms = base_w * (0.90 if batch_round == 0 else 0.95)
             rate_sps = max(3.5, min(rate_cap, raw_rate))
             target_syl = max(syl_now + 2, int(round(rate_sps * (target_ms / 1000.0))))
@@ -987,7 +1014,7 @@ def sync_cues_and_assemble(
     for g_states in groups:
         _slide_group_boundaries(
             g_states,
-            max_slide_ms=350,
+            max_slide_ms=max_slide_ms,
             min_fill_ratio=min_fill_ratio,
             comfort_tempo=comfort_tempo,
             min_tempo=min_tempo,
@@ -1065,7 +1092,7 @@ def sync_cues_and_assemble(
                 break
 
             try:
-                rewrites = batch_rewrite_groups_tier2(
+                rewrites = rewrite_groups(
                     flagged_groups,
                     glossary=glossary,
                     glossary_data=eff_glossary_data,
@@ -1185,7 +1212,7 @@ def sync_cues_and_assemble(
 
                 _slide_group_boundaries(
                     cand_states,
-                    max_slide_ms=350,
+                    max_slide_ms=max_slide_ms,
                     min_fill_ratio=min_fill_ratio,
                     comfort_tempo=comfort_tempo,
                     min_tempo=min_tempo,
@@ -1284,7 +1311,7 @@ def sync_cues_and_assemble(
             cand_states[pos_in_group]["best_ms"] = cand_ms
             _slide_group_boundaries(
                 cand_states,
-                max_slide_ms=350,
+                max_slide_ms=max_slide_ms,
                 min_fill_ratio=min_fill_ratio,
                 comfort_tempo=comfort_tempo,
                 min_tempo=min_tempo,
@@ -1344,7 +1371,7 @@ def sync_cues_and_assemble(
                     else:
                         target_syl = syl_now
 
-                cand_zh = rewrite_cue_for_timing(
+                cand_zh = rewrite_single(
                     text_en=st["en_clean"],
                     zh_initial=st["zh_initial"],
                     target_syllables=target_syl,
@@ -1377,7 +1404,7 @@ def sync_cues_and_assemble(
                 target_syl = max(syl_now + 2, min(max_exp, int(round(rate_sps * (target_ms / 1000.0)))))
                 if target_syl <= syl_now:
                     break
-                cand_zh = rewrite_cue_for_timing(
+                cand_zh = rewrite_single(
                     text_en=st["en_clean"],
                     zh_initial=st["zh_initial"],
                     target_syllables=target_syl,
@@ -1556,6 +1583,8 @@ def sync_cues_and_assemble(
                 "homura_direction": homura_direction,
                 "rewrite_provider": st["rewrite_provider"],
                 "manual_override": manual_override,
+                "human_locked": bool(cue.get("human_locked") or (editable_overrides or {}).get(st["cid"], {}).get("human_locked")),
+                "speaker_id": cue.get("speaker_id"),
                 "rewrite_rounds": len(rewrite_history),
                 "rewrite_history": rewrite_history,
                 "timing_underflow": timing_underflow,

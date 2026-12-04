@@ -1480,4 +1480,9 @@ def stitch_chunks(
             "publish_export_error": publish_export_error,
         },
     )
+    from .pipeline.timeline import build_timeline_map
+    timeline = build_timeline_map(job_dir, stitched_video=out_path, subtitle_variant=variant,
+                                  chunk_ids=[p.parent.name for p in ready], media_info=media_info,
+                                  ffprobe_fn=ffprobe_media)
+    write_json(job_dir / "timeline_map.json", timeline)
     return out_path

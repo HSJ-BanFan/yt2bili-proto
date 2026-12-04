@@ -47,6 +47,10 @@ class ConfigError(ValueError):
     """Invalid application configuration."""
 
 
+class LLMRequestRejectedError(RuntimeError):
+    """Provider request parameters were rejected; do not silently fall back."""
+
+
 @dataclass(frozen=True)
 class AudioMixConfig:
     """Resolved mix settings; weights are linear gains before loudness normalization.
@@ -165,6 +169,11 @@ class AppConfig:
     # None means a directly constructed AudioMixConfig supplies all fields.
     # Loaded TOML retains the explicit field set so defaults are not overrides.
     _audio_fields: frozenset[str] | None = field(default=None, repr=False)
+    profile: dict[str, Any] = field(default_factory=dict)
+    channels: dict[str, Any] = field(default_factory=dict)
+    default_channel: str | None = None
+    production: dict[str, dict[str, Any]] = field(default_factory=dict)
+    project_root: Path | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -326,8 +335,9 @@ def load_app_config(config_path: str | Path | None = None) -> AppConfig:
         app = _app_config_from_raw(merged, path)
         if "audio" in raw:
             has_audio = True
-            audio_fields.update(raw["audio"])
-            _apply_audio_layer(audio_values, raw["audio"])
+            layer = _app_audio_table(raw["audio"])
+            audio_fields.update(layer)
+            _apply_audio_layer(audio_values, layer)
     if has_audio:
         app = replace(app, audio=AudioMixConfig(**audio_values), _audio_fields=frozenset(audio_fields))
     return app
@@ -340,6 +350,91 @@ def _merge_config_tables(lower: dict[str, Any], upper: dict[str, Any]) -> dict[s
         merged[key] = (_merge_config_tables(previous, value)
                        if isinstance(previous, dict) and isinstance(value, dict) else value)
     return merged
+
+
+def _app_audio_table(raw: Any) -> dict[str, Any]:
+    table = dict(_table(raw, _AUDIO_FIELDS | {"audio_consistency"}, "audio"))
+    consistency = table.pop("audio_consistency", "global")
+    if consistency not in ("global", "chunk", "per-chunk"):
+        raise ConfigError("audio.audio_consistency: expected global, chunk, or per-chunk")
+    if table.get("bgm_mode") == "dub-only":
+        table["bgm_mode"] = "none"
+    return _audio_table(table, "audio")
+
+
+@dataclass(frozen=True)
+class RuntimeConfig:
+    """Resolved account-independent production settings and optional Channel."""
+
+    style_profile: Any
+    channel: Any
+    audio: AudioMixConfig
+    audio_consistency: str
+    tone_active: bool = False
+    profile_explicit: bool = False
+
+
+def resolve_runtime_config(app: AppConfig | None = None, *, profile: str | None = None,
+                           channel: str | None = None, overrides: dict[str, dict[str, Any]] | None = None,
+                           audio_overrides: dict[str, Any] | None = None) -> RuntimeConfig:
+    """CLI > ENV > local TOML > project TOML > Channel policy > Style Profile.
+
+    Channel controls publishing policy only; it cannot change production aesthetics.
+    No cookie reference is opened during resolution.
+    """
+    from .profiles import ProfileConfigError, resolve_style_profile
+
+    app = app or AppConfig()
+    overrides = overrides or {}
+    profile_ref = profile or os.environ.get("YT2BILI_PROFILE", "").strip() or app.profile.get("path") or app.profile.get("name")
+    style = resolve_style_profile(profile_ref or "tech_walkthrough", project_root=app.project_root)
+    selected = channel or os.environ.get("YT2BILI_CHANNEL", "").strip() or app.default_channel
+    if selected is not None and selected not in app.channels:
+        raise ConfigError(f"Channel not found: {selected}")
+    selected_channel = app.channels.get(selected)
+    updated = {}
+    try:
+        for section in ("tts", "sync", "subtitle", "tone", "cover", "publish"):
+            attr = "publish_defaults" if section == "publish" else section
+            original = getattr(style, attr)
+            values = asdict(original)
+            values.update(app.production.get(section, {}))
+            for item in fields(original):
+                raw = os.environ.get(f"YT2BILI_{section.upper()}_{item.name.upper()}")
+                if raw is None:
+                    continue
+                default = getattr(original, item.name)
+                if type(default) is bool:
+                    if raw.lower() not in ("true", "false", "1", "0"):
+                        raise ConfigError(f"{section}.{item.name}: expected boolean environment value")
+                    value = raw.lower() in ("true", "1")
+                elif type(default) is int:
+                    value = int(raw)
+                elif type(default) is float:
+                    value = float(raw)
+                elif isinstance(default, (tuple, list, dict)):
+                    import json
+                    value = json.loads(raw)
+                else:
+                    value = raw
+                values[item.name] = value
+            values.update({k: v for k, v in overrides.get(section, {}).items() if v is not None})
+            updated[attr] = type(original)(**values)
+        style = replace(style, **updated)
+    except (ProfileConfigError, TypeError, ValueError) as exc:
+        raise ConfigError(str(exc)) from exc
+    # v0.5.x used automatic BGM detection without an explicit Style Profile.
+    # Preserve that default while named Style Profiles use their declared routing.
+    profile_audio = style.audio if profile_ref else replace(style.audio, bgm_mode="auto")
+    audio = resolve_audio_mix_config(app_config=app, profile_audio=profile_audio, **(audio_overrides or {}))
+    consistency = app.production.get("audio", {}).get("audio_consistency", style.audio.audio_consistency)
+    consistency = os.environ.get("YT2BILI_AUDIO_CONSISTENCY", consistency)
+    consistency = overrides.get("audio", {}).get("audio_consistency", consistency)
+    if consistency not in ("global", "chunk", "per-chunk"):
+        raise ConfigError("audio_consistency: expected global or per-chunk")
+    return RuntimeConfig(style, selected_channel, audio, "per-chunk" if consistency == "chunk" else consistency,
+                         bool(profile_ref) or "tone" in app.production or bool(overrides.get("tone"))
+                         or any(name.startswith("YT2BILI_TONE_") for name in os.environ), bool(profile_ref))
 
 
 def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
@@ -355,7 +450,33 @@ def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
                     reject_plaintext(child)
 
         reject_plaintext(raw.get("llm", {}))
-        _table(raw, {"llm", "audio"}, "config")
+        _table(raw, {"llm", "audio", "profile", "channels", "default_channel", "tts", "sync",
+                     "subtitle", "tone", "cover", "publish"}, "config")
+        from .profiles import (ChannelConfig, ChannelsConfig, ProfileConfigError,
+                               TTSProfileConfig, SyncProfileConfig, SubtitleProfileConfig,
+                               ToneCardConfig, CoverProfileConfig, PublishDefaultsConfig)
+        profile = _table(raw.get("profile", {}), {"name", "path"}, "profile")
+        if len(profile) > 1 or any(not isinstance(v, str) or not v.strip() for v in profile.values()):
+            raise ConfigError("profile: specify one nonempty name or path")
+        channels = {}
+        channel_tables = raw.get("channels", {})
+        if not isinstance(channel_tables, dict):
+            raise ConfigError("channels must be a table")
+        try:
+            for name, values in channel_tables.items():
+                table = _table(values, {f.name for f in fields(ChannelConfig)} - {"name"}, f"channels.{name}")
+                channels[name] = ChannelConfig(name=name, **table)
+            ChannelsConfig(channels, raw.get("default_channel"))
+            production = {}
+            for name, cls in (("tts", TTSProfileConfig), ("sync", SyncProfileConfig),
+                              ("subtitle", SubtitleProfileConfig), ("tone", ToneCardConfig),
+                              ("cover", CoverProfileConfig), ("publish", PublishDefaultsConfig)):
+                if name in raw:
+                    table = _table(raw[name], {f.name for f in fields(cls)}, name)
+                    cls(**table)
+                    production[name] = table
+        except ProfileConfigError as exc:
+            raise ConfigError(str(exc)) from exc
         llm = _table(raw.get("llm", {}), {"tier1", "tier2", "fallback", "stages"}, "llm")
         role_fields = {f.name for f in fields(RoleConfig)}
         roles = {
@@ -375,7 +496,9 @@ def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
             if "max_tokens_per_cue" in allowed:
                 allowed |= {"max_tokens_cap", "max_tokens_offset"}
             stages[canonical] = StageLLMParams(**_table(values, allowed, f"llm.stages.{name}"))
-        audio_raw = _audio_table(raw["audio"], "audio") if "audio" in raw else None
+        audio_raw = _app_audio_table(raw["audio"]) if "audio" in raw else None
+        if "audio" in raw and "audio_consistency" in raw["audio"]:
+            production["audio"] = {"audio_consistency": raw["audio"]["audio_consistency"]}
         audio_values = asdict(AudioMixConfig())
         if audio_raw is not None:
             _apply_audio_layer(audio_values, audio_raw)
@@ -383,13 +506,15 @@ def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
             **roles, stages=stages,
             audio=AudioMixConfig(**audio_values) if audio_raw is not None else None,
             _audio_fields=frozenset(audio_raw) if audio_raw is not None else None,
+            profile=profile, channels=channels, default_channel=raw.get("default_channel"),
+            production=production, project_root=path.resolve().parent,
         )
     except ConfigError as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
 
 def resolve_audio_mix_config(
-    *, app_config: AppConfig | None = None, **overrides: Any,
+    *, app_config: AppConfig | None = None, profile_audio: Any = None, **overrides: Any,
 ) -> AudioMixConfig:
     """Resolve CLI > environment > TOML, applying presets at their own layer.
 
@@ -401,6 +526,8 @@ def resolve_audio_mix_config(
     if unknown:
         raise ConfigError(f"Unknown audio overrides: {', '.join(sorted(unknown))}")
     values = asdict(AudioMixConfig())
+    if profile_audio is not None:
+        values.update(asdict(profile_audio.to_audio_mix_config()))
     if app_config is not None and app_config.audio is not None:
         file_values = asdict(app_config.audio)
         if app_config._audio_fields is not None:
