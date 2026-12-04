@@ -115,6 +115,8 @@ Subtitle Variant filenames are consistent across Chunk and stitched outputs:
 
 `sync_report.json` and `stitch_report.json` record `subtitle_variant`. With `--both-subs`, the sync report describes the primary `zh_single` output and lists both outputs in `subtitle_variants`. Legacy Jobs with bilingual `output_dub_sub.mp4` remain readable when their sync report has `bilingual: true`.
 
+`stitch` also exports `publish_package.json` with the shared glossary expressions, aligned title, description, and chapter metadata, and rendered-cue terminology checks. See the [publish package reference](docs/publish-package.md) for input files, validation fields, and reusable helpers.
+
 ## Configurable Audio Mixing
 
 `run-chunk`, `run-all`, and `re-render` accept an `[audio]` table in the same TOML configuration as the LLM settings. The default `wilderness` style (alias `discovery`) blends quiet original ambience and vocal cadence under the Chinese dub: original gain 0.14, a gentle −5 dB vocal-presence dip at 1800 Hz, and a soft ducking knee with 750 ms release to smooth short clause pauses. `balanced` keeps more original audio, `subtle` keeps less, and `clean` (alias `dub-only`) sets original and instrumental gains to zero. `custom` starts from the wilderness defaults.

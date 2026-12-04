@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from .publish import export_publish_package, read_publish_artifact
 from .utils import (
     ensure_dir,
     ffprobe_media,
@@ -1353,10 +1354,12 @@ def stitch_chunks(
         raise RuntimeError(f"No completed chunks found ({target_filename})")
 
     bgm_modes_seen = set()
+    bgm_artifact_errors: list[dict[str, Any]] = []
     for output in ready:
         report_path = output.parent / "sync_report.json"
-        if report_path.exists():
-            mode = read_json(report_path).get("config", {}).get("bgm_mode")
+        report = read_publish_artifact(report_path, job_dir=job_dir, kind="report", artifact_errors=bgm_artifact_errors)
+        if report is not None:
+            mode = report.get("config", {}).get("bgm_mode")
             if mode:
                 bgm_modes_seen.add(str(mode))
     bgm_mode_consistent = len(bgm_modes_seen) <= 1
@@ -1438,6 +1441,21 @@ def stitch_chunks(
     v_dur = media_info.get("video_duration_ms")
     a_dur = media_info.get("audio_duration_ms")
     av_delta_ms = abs(int(v_dur) - int(a_dur)) if (v_dur is not None and a_dur is not None) else None
+    publish_package_path: str | None = None
+    publish_consistent = False
+    publish_validation_complete = False
+    publish_export_error: dict[str, str] | None = None
+    try:
+        publish_package = export_publish_package(job_dir, [p.parent.name for p in ready])
+        publish_consistent = publish_package["consistent"]
+        publish_validation_complete = publish_package["validation_complete"]
+        publish_package_path = str(job_dir / "publish_package.json")
+    except Exception as exc:
+        publish_package_path = None
+        publish_consistent = False
+        publish_validation_complete = False
+        publish_export_error = {"type": type(exc).__name__, "error": "Publish package export failed"}
+        logging.getLogger(__name__).warning("Stitched video preserved; publish package export failed (%s)", type(exc).__name__)
 
     write_json(
         job_dir / "stitch_report.json",
@@ -1455,6 +1473,11 @@ def stitch_chunks(
             "bgm_modes_seen": sorted(bgm_modes_seen),
             "bgm_mode_consistent": bgm_mode_consistent,
             "bgm_consistency_warning": bgm_consistency_warning,
+            "bgm_artifact_errors": bgm_artifact_errors,
+            "publish_package": publish_package_path,
+            "publish_consistent": publish_consistent,
+            "publish_validation_complete": publish_validation_complete,
+            "publish_export_error": publish_export_error,
         },
     )
     from .pipeline.timeline import build_timeline_map

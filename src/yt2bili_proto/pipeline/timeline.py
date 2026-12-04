@@ -23,6 +23,16 @@ def map_source_ms_to_stitched_ms(timeline_map: dict[str, Any], source_ms: int) -
     raise ValueError(f"Source time {source_ms}ms is outside stitched Chunks")
 
 
+def _read_optional_dict(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        loaded = read_json(path)
+    except (OSError, ValueError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
 def build_timeline_map(
     job_dir: Path,
     *,
@@ -33,7 +43,7 @@ def build_timeline_map(
     ffprobe_fn: Callable = ffprobe_media,
 ) -> dict[str, Any]:
     meta_path, chunks_path = job_dir / "meta.json", job_dir / "chunks.json"
-    meta = read_json(meta_path) if meta_path.exists() else {}
+    meta = _read_optional_dict(meta_path)
     planned = read_json(chunks_path)
     by_id = {c["chunk_id"]: c for c in planned}
     mapped = []
@@ -44,26 +54,28 @@ def build_timeline_map(
         if not directory.exists():
             directory = job_dir / cid
         report_path = directory / "sync_report.json"
-        report = read_json(report_path) if report_path.exists() else {}
+        report = _read_optional_dict(report_path)
+        raw_chunk = report.get("chunk")
+        report_chunk = raw_chunk if isinstance(raw_chunk, dict) else {}
+        raw_media = report.get("media")
+        report_media = raw_media if isinstance(raw_media, dict) else {}
         source_start = int(
             chunk.get(
                 "source_start_ms",
-                report.get("chunk", {}).get("source_start_ms", source_total),
+                report_chunk.get("source_start_ms", source_total),
             )
         )
         source_end = int(
             chunk.get(
                 "source_end_ms",
-                report.get("chunk", {}).get("source_end_ms", source_start),
+                report_chunk.get("source_end_ms", source_start),
             )
         )
-        duration = report.get("media", {}).get("sub_duration_ms") or report.get(
-            "media", {}
-        ).get("clean_duration_ms")
+        duration = report_media.get("sub_duration_ms") or report_media.get("clean_duration_ms")
         if duration is None:
             from ..subtitle_variants import chunk_output_for_variant
 
-            output = chunk_output_for_variant(directory, subtitle_variant, report)
+            output = chunk_output_for_variant(directory, subtitle_variant)
             if output is not None:
                 probe = ffprobe_fn(output)
                 duration = probe.get("video_duration_ms") or probe.get("duration_ms")
@@ -107,7 +119,10 @@ def build_timeline_map(
         "chunks": mapped,
         "chapters_mapped": [],
     }
-    for chapter in meta.get("chapters", []):
+    raw_chapters = meta.get("chapters")
+    for chapter in (raw_chapters if isinstance(raw_chapters, list) else []):
+        if not isinstance(chapter, dict):
+            continue
         start = int(
             chapter.get(
                 "source_start_ms",
