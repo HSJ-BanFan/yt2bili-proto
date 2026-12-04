@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import math
 import os
+import re
 import time
+import tempfile
 import urllib.request
 import wave
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
 
 import edge_tts
 import numpy as np
@@ -429,6 +433,103 @@ class EdgeTTSAdapter(TTSAdapter):
         return results
 
 
+class FishAudioTTSAdapter(TTSAdapter):
+    """Fish Audio HTTP TTS with a content-addressed 48 kHz mono WAV cache.
+
+    ``transport(Request, timeout=...)`` may return bytes or a readable response.
+    ``audio_decoder(bytes)`` may return 48 kHz mono float samples for custom
+    response formats. The built-in decoder handles 16-bit PCM WAV or raw PCM.
+    See https://docs.fish.audio/features/text-to-speech for the wire contract.
+    """
+
+    provider_name = "fish-audio"
+
+    def __init__(self, voice: str = "", rate: str = "+0%", *, transport=None,
+                 audio_decoder=None, model: str = "s2-pro", audio_format: str = "wav",
+                 sample_rate: int = 44100, timeout_sec: float = 60):
+        self.voice, self.rate, self.model = voice, rate, model
+        self.transport, self.audio_decoder = transport, audio_decoder
+        self.audio_format, self.sample_rate, self.timeout_sec = audio_format, sample_rate, timeout_sec
+        if not isinstance(rate, str) or not re.fullmatch(r"[+-]\d+%", rate):
+            raise ConfigError("Fish Audio rate must be a signed integer percentage.")
+        try:
+            self.speed = 1 + int(rate.removesuffix("%")) / 100
+        except (ValueError, TypeError, AttributeError):
+            raise ConfigError("Fish Audio rate must be a signed integer percentage.") from None
+        if audio_format not in {"wav", "pcm"} or sample_rate <= 0 or timeout_sec <= 0 or not 0 < self.speed <= 2:
+            raise ConfigError("Fish Audio requires WAV/PCM, positive sample rate and timeout, and a rate above -100% up to +100%.")
+
+    def _decode(self, audio: bytes) -> np.ndarray:
+        if self.audio_decoder is not None:
+            return np.asarray(self.audio_decoder(audio), dtype=np.float32)
+        rate, channels = self.sample_rate, 1
+        if self.audio_format == "wav":
+            with wave.open(io.BytesIO(audio), "rb") as stream:
+                if stream.getsampwidth() != 2:
+                    raise ValueError("Expected 16-bit PCM WAV audio.")
+                rate, channels = stream.getframerate(), stream.getnchannels()
+                audio = stream.readframes(stream.getnframes())
+        samples = np.frombuffer(audio, dtype="<i2").reshape(-1, channels).astype(np.float32).mean(axis=1) / 32768
+        if len(samples) and rate != SAMPLE_RATE:
+            count = round(len(samples) * SAMPLE_RATE / rate)
+            samples = np.interp(np.arange(count) * rate / SAMPLE_RATE, np.arange(len(samples)), samples).astype(np.float32)
+        return samples
+
+    def synthesize(self, text: str, cache_dir: Path) -> TTSResult:
+        from .bilibili.catalog import atomic_save_json
+
+        cache_dir = ensure_dir(Path(cache_dir))
+        payload = {"text": text, "format": self.audio_format, "sample_rate": self.sample_rate,
+                   "prosody": {"speed": self.speed}}
+        if self.voice:
+            payload["reference_id"] = self.voice
+        key = sha256_text("fish_v1|" + self.model + "|" + json.dumps(payload, sort_keys=True, ensure_ascii=True))
+        wav_path, meta_path = cache_dir / f"{key}_48k.wav", cache_dir / f"{key}_meta.json"
+        try:
+            if wav_path.is_file() and meta_path.is_file():
+                meta = read_json(meta_path)
+                duration = wav_duration_ms(wav_path)
+                if duration > 0 and duration == meta["duration_ms"]:
+                    return TTSResult(wav_path, duration, meta["leading_trim_ms"])
+        except (OSError, ValueError, KeyError, wave.Error, EOFError):
+            pass
+        api_key = os.environ.get("FISH_AUDIO_API_KEY")
+        if not api_key:
+            raise ConfigError("Set FISH_AUDIO_API_KEY before live Fish Audio synthesis.")
+        request = urllib.request.Request(
+            "https://api.fish.audio/v1/tts", data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers={"Authorization": "Bearer " + api_key, "Content-Type": "application/json", "model": self.model})
+        temporary = None
+        try:
+            response = (self.transport or urllib.request.urlopen)(request, timeout=self.timeout_sec)
+            if isinstance(response, bytes):
+                audio = response
+            else:
+                try:
+                    audio = response.read()
+                finally:
+                    response.close()
+            samples = self._decode(audio)
+            if samples.ndim != 1 or not len(samples) or not np.isfinite(samples).all():
+                raise ValueError("Invalid audio samples.")
+            samples, trim_ms = _trim_dead_air_numpy(samples)
+            with tempfile.NamedTemporaryFile(dir=cache_dir, suffix=".wav", delete=False) as stream:
+                temporary = Path(stream.name)
+            _write_mono_s16(temporary, samples)
+            duration = wav_duration_ms(temporary)
+            if duration <= 0:
+                raise ValueError("Empty synthesized audio.")
+            temporary.replace(wav_path)
+            atomic_save_json(meta_path, {"provider": self.provider_name, "duration_ms": duration,
+                                        "leading_trim_ms": trim_ms, "word_boundaries": []})
+            return TTSResult(wav_path, duration, trim_ms)
+        except Exception:
+            raise RuntimeError("Fish Audio synthesis failed; check service availability, voice ID, and audio format.") from None
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+
 def get_tts_adapter(
     provider: str = "edge",
     voice: str = "zh-CN-YunxiNeural",
@@ -441,7 +542,6 @@ def get_tts_adapter(
 
     Documented extension hooks (implement ``TTSAdapter`` subclass to enable):
     - ``azure-f0``: Azure Speech SDK free tier with SSML prosody + WordBoundary events.
-    - ``fish-audio``: Fish Audio API zero-shot voice cloning.
     - ``indextts-2.5``: IndexTTS-2.5 duration-controlled expressive voice cloning.
     """
     p = (provider or "edge").strip().lower()
@@ -450,7 +550,7 @@ def get_tts_adapter(
         return tts_registry.create("edge", voice=resolved_voice, rate=rate)
     if p in tts_registry.names():
         return tts_registry.create(p, voice=resolved_voice, rate=rate)
-    if p in ("azure-f0", "fish-audio", "indextts-2.5"):
+    if p in ("azure-f0", "indextts-2.5"):
         raise NotImplementedError(
             f"TTS provider '{p}' is a documented extension hook not yet implemented. "
             "Add a TTSAdapter subclass and register it in get_tts_adapter()."
@@ -742,6 +842,8 @@ def sync_cues_and_assemble(
     voice_sps: float = 4.55,
     timing_rewriter: TimingRewriter | None = None,
     tts_adapter: TTSAdapter | None = None,
+    speaker_voices: dict[str, str] | None = None,
+    tts_adapter_factory: Callable[[str], TTSAdapter] | None = None,
     editable_overrides: dict[int, dict[str, Any]] | None = None,
     tier2_config: LLMConfig | None = None,
     fallback_config: LLMConfig | None = None,
@@ -754,6 +856,32 @@ def sync_cues_and_assemble(
 
     resolved_voice = resolve_voice(voice)
     adapter = tts_adapter or get_tts_adapter(provider=tts_provider, voice=resolved_voice, rate=tts_rate)
+    voice_adapters = {None: adapter}
+
+    def cue_route(cue):
+        speaker = cue.get("speaker_id")
+        return resolve_voice(speaker_voices[speaker]) if speaker and speaker_voices and speaker in speaker_voices else None
+
+    def cue_voice(cue):
+        return cue_route(cue) or resolved_voice
+
+    def cue_adapter(cue):
+        selected_voice = cue_route(cue)
+        if selected_voice not in voice_adapters:
+            voice_adapters[selected_voice] = (
+                tts_adapter_factory(selected_voice) if tts_adapter_factory else
+                get_tts_adapter(provider=tts_provider, voice=selected_voice, rate=tts_rate))
+        return voice_adapters[selected_voice]
+
+    def synthesize_for_cues(pairs):
+        batches: dict[str | None, list[str]] = {}
+        for cue, text in pairs:
+            selected_voice = cue_route(cue)
+            cue_adapter(cue)
+            batches.setdefault(selected_voice, []).append(text)
+        return {(selected_voice, text): result for selected_voice, texts in batches.items()
+                for text, result in voice_adapters[selected_voice].synthesize_batch(
+                    texts, cache_dir, max_concurrency=tts_concurrency).items()}
     rewrite_groups = timing_rewriter.rewrite_groups if timing_rewriter else batch_rewrite_groups_tier2
     rewrite_single = timing_rewriter.rewrite_single if timing_rewriter else rewrite_cue_for_timing
 
@@ -818,15 +946,11 @@ def sync_cues_and_assemble(
             }
         )
 
-    init_tts_map = adapter.synthesize_batch(
-        [p["seed_zh"] for p in prepared],
-        cache_dir,
-        max_concurrency=tts_concurrency,
-    )
+    init_tts_map = synthesize_for_cues([(p["cue"], p["seed_zh"]) for p in prepared])
 
     states: list[dict[str, Any]] = []
     for p in prepared:
-        init_res = init_tts_map[p["seed_zh"]]
+        init_res = init_tts_map[(cue_route(p["cue"]), p["seed_zh"])]
         states.append(
             {
                 "cue": p["cue"],
@@ -1119,7 +1243,7 @@ def sync_cues_and_assemble(
                 break
 
             valid_group_cands: list[tuple[dict[str, Any], list[dict[str, Any]], list[str]]] = []
-            texts_to_synth: list[str] = []
+            texts_to_synth: list[tuple[dict, str]] = []
 
             for g_req, g_states, _ in flagged_group_refs:
                 locked_violated = False
@@ -1190,10 +1314,10 @@ def sync_cues_and_assemble(
                 valid_group_cands.append((g_req, g_states, cand_zhs))
                 for cz, st in zip(cand_zhs, g_states):
                     if cz != st["best_zh"]:
-                        texts_to_synth.append(cz)
+                        texts_to_synth.append((st["cue"], cz))
 
             cand_tts_map = (
-                adapter.synthesize_batch(texts_to_synth, cache_dir, max_concurrency=tts_concurrency)
+                synthesize_for_cues(texts_to_synth)
                 if texts_to_synth
                 else {}
             )
@@ -1204,7 +1328,7 @@ def sync_cues_and_assemble(
                 for st, cz in zip(g_states, cand_zhs):
                     cloned = dict(st)
                     if cz != st["best_zh"]:
-                        c_res = cand_tts_map[cz]
+                        c_res = cand_tts_map[(cue_route(st["cue"]), cz)]
                         cloned["best_zh"] = cz
                         cloned["best_res"] = c_res
                         cloned["best_ms"] = c_res.duration_ms
@@ -1302,7 +1426,7 @@ def sync_cues_and_assemble(
                 )
                 return False, st["best_ms"]
 
-            cand_res = adapter.synthesize(cand_zh, cache_dir)
+            cand_res = cue_adapter(st["cue"]).synthesize(cand_zh, cache_dir)
             cand_ms = cand_res.duration_ms
             cur_score = _group_fit_score(g_states)
             cand_states = [dict(s) for s in g_states]
@@ -1596,8 +1720,8 @@ def sync_cues_and_assemble(
                 "infeasible_reason": "",
                 "sync_status": status,
                 "leading_trim_ms": best_res.leading_trim_ms,
-                "tts_provider": adapter.provider_name,
-                "tts_voice": resolved_voice,
+                "tts_provider": cue_adapter(cue).provider_name,
+                "tts_voice": cue_voice(cue),
                 "final_wav": str(final_wav),
                 "_rel_word_boundaries": rel_boundaries,
             }

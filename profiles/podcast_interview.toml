@@ -6,7 +6,8 @@ description = "保留对谈节奏与说话者差异的播客访谈。"
 provider = "edge"
 voice = "tech"
 voice_sps = 4.2
-# Reserved mapping for Phase 3 diarization; no speaker inference runs here.
+# Manual speaker labels. For --diarizer, map its IDs explicitly, e.g.
+# speaker_voices = { SPEAKER_00 = "tech", SPEAKER_01 = "female" }
 speaker_voices = { host = "tech", guest = "female" }
 
 [sync]

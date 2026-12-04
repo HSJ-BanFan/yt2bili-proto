@@ -13,6 +13,7 @@ from typing import Any, Literal
 from ..utils import read_json
 
 StageState = Literal[
+    "blocked",
     "pending",
     "running",
     "succeeded",
@@ -23,6 +24,7 @@ StageState = Literal[
 ]
 STAGE_STATES = frozenset(
     (
+        "blocked",
         "pending",
         "running",
         "succeeded",

@@ -78,6 +78,7 @@ from .bilibili.feedback import cmd_feedback_fetch
 cmd_publish_prepare = publish_flow.cmd_publish_prepare
 cmd_publish_validate = publish_flow.cmd_publish_validate
 cmd_publish = publish_flow.cmd_publish
+cmd_post_publish = publish_flow.cmd_post_publish
 
 def _route(function):
     @wraps(function)
@@ -218,6 +219,8 @@ def _add_llm_flags(p: argparse.ArgumentParser) -> None:
 
 
 def _add_render_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--diarizer", default=None, choices=["pause_turn", "pyannote"],
+                   help="Optional speaker assignment; pause_turn is an offline pause heuristic")
     p.add_argument(
         "--asr-engine",
         default="auto",
@@ -318,7 +321,8 @@ def main() -> None:
     p_st.add_argument("--clean", action="store_true", help="Stitch clean (no-hardsub) outputs instead")
     p_st.add_argument("--bilingual", action="store_true", help="Stitch bilingual hardsub outputs (output_dub_bilingual.mp4)")
 
-    for command in ("publish-prepare", "publish-validate", "publish"):
+    sub.add_parser("mcp-serve", help="Serve the stateless publishing MCP tools over stdio")
+    for command in ("publish-prepare", "publish-validate", "publish", "post-publish"):
         p = sub.add_parser(command, help="Agent-First publishing file contracts and safety gates")
         p.add_argument("--job", required=True)
         p.add_argument("--jobs-root", default=None, help="Job root (defaults to --jobs-dir)")
@@ -329,12 +333,17 @@ def main() -> None:
             p.add_argument("--emit-context-pack", action=argparse.BooleanOptionalAction, default=True)
             p.add_argument("--skip-keyframes", action="store_true")
             p.add_argument("--force", action="store_true", help="Explicitly replace human-edited plan files")
-        elif command == "publish":
+        elif command in ("publish", "post-publish"):
             mode = p.add_mutually_exclusive_group()
             mode.add_argument("--dry-run", action="store_true")
             mode.add_argument("--exec", action="store_true", help="Execute an explicitly authorized upload")
             p.add_argument("--confirm-public", action="store_true", help="Separate explicit public-release authorization")
-            p.add_argument("--cover-backend", default=None, choices=["html_playwright", "pillow_template", "external_gen"])
+            p.add_argument("--only", default=None, help="Comma-separated post-publish substeps")
+            if command == "publish":
+                p.add_argument("--cover-backend", default=None, choices=["html_playwright", "pillow_template", "external_gen"])
+                p.add_argument("--post-publish", action="store_true", help="Chain post-publish after a verified upload")
+            else:
+                p.add_argument("--refresh-catalog", action="store_true")
 
     p = sub.add_parser("feedback-fetch", help="Read public comments and danmaku with optional Job timeline alignment")
     p.add_argument("--bvid", default=None)
@@ -346,18 +355,19 @@ def main() -> None:
     p.add_argument("--json", action="store_true", help="One JSON object on stdout; diagnostic logs on stderr")
 
     args = parser.parse_args()
-    if args.cmd in ("publish-prepare", "publish-validate", "publish", "feedback-fetch"):
+    if args.cmd == "mcp-serve":
+        from .mcp_server import run_stdio_server
+        run_stdio_server()
+        return
+    if args.cmd in ("publish-prepare", "publish-validate", "publish", "post-publish", "feedback-fetch"):
         logs = io.StringIO()
         with contextlib.redirect_stdout(logs), contextlib.redirect_stderr(logs):
             try:
                 out = {"publish-prepare": cmd_publish_prepare, "publish-validate": cmd_publish_validate,
-                       "publish": cmd_publish, "feedback-fetch": cmd_feedback_fetch}[args.cmd](args)
+                       "publish": cmd_publish, "post-publish": cmd_post_publish,
+                       "feedback-fetch": cmd_feedback_fetch}[args.cmd](args)
             except Exception:
-                out = {"ok": False, "command": args.cmd, "job": args.job, "status": "blocked",
-                       "violations": [{"code": "operation_failed", "field": "job",
-                                       "message": "Configuration, Job contracts, or a local operation failed."}],
-                       "warnings": [], "checks": {},
-                       "next_action": "Inspect the Job contracts and configuration, correct the input, then retry --json."}
+                out = publish_flow.operation_failed(args.cmd, args.job)
         if logs.getvalue():
             print(publish_flow.sanitize_report(logs.getvalue()), file=sys.stderr)
         print(json.dumps(publish_flow.sanitize_report(out), ensure_ascii=True, allow_nan=False))

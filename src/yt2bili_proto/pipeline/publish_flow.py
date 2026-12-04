@@ -10,17 +10,19 @@ import re
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from ..bilibili.catalog import atomic_save_json
+from ..bilibili.catalog import BiliCatalogCache, atomic_save_json
+from ..bilibili.post_publish import SUBSTEPS, run_post_publish
 from ..bilibili.publisher import BiliupCliPublisher, PublishAttemptResult
 from ..bilibili.validators import (
     ValidationResult, contains_sensitive_data, redact_sensitive_data,
     validate_native_chapters, validate_publish_plan, validate_seek_directory,
 )
-from ..bilibili.web_client import HumanVerificationRequiredError
+from ..bilibili.web_client import BiliWebClient, HumanVerificationRequiredError
 from ..config import RuntimeConfig, load_app_config, resolve_runtime_config
 from ..cover import (
     CoverBuildResult, CoverBuilderRegistry, CoverPostGate, CoverSpec, KeyframeSampler,
@@ -31,6 +33,7 @@ from .manifest import JobManifest, content_digest, input_fingerprint
 from .timeline import synthesize_timeline_map_from_job
 
 PLAN_FILES = ("publish_plan.json", "chapters_plan.json", "comment_plan.json", "cover_spec.json")
+DEFAULT_JOBS_ROOT = Path(__file__).resolve().parents[3] / "jobs"
 MAX_CONTEXT_BYTES = 8000
 _CREDENTIAL_KEY = re.compile(r"cookie|token|secret|password|authorization|api.?key|csrf|voucher", re.I)
 _SECRET_TEXT = re.compile(r"(?:token|password|api_key|cookie|secret)\s*[\"']?\s*[:=]", re.I)
@@ -41,6 +44,7 @@ _TEMPLATE_ALIASES = {
     "interview": "quote_portrait_split", "science_diagram": "split_code_card",
     "bold_reaction": "keyframe_gradient_banner",
 }
+_HELD_PUBLISH_LOCKS: ContextVar[frozenset[Path]] = ContextVar("publish_locks", default=frozenset())
 
 
 def sanitize_report(value: Any, secrets: tuple[str, ...] = ()) -> Any:
@@ -236,14 +240,16 @@ def _save_context_pack(job_dir: Path, pack: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _record(job_dir: Path, runtime: RuntimeConfig, stage: str, status: str, metadata: dict) -> None:
+def _record(job_dir: Path, runtime: RuntimeConfig, stage: str, status: str, metadata: dict,
+            *, substeps: dict | None = None) -> None:
     _job_file(job_dir, "job_manifest.json")
     manifest = JobManifest.load(job_dir)
     manifest.configure(style_profile=runtime.style_profile.name,
                        channel=runtime.channel.name if runtime.channel else None,
                        config={"style_profile": runtime.style_profile.name,
                                "channel": sanitize_channel_for_report(runtime.channel) if runtime.channel else None})
-    manifest.set_state(stage, status, metadata=sanitize_report(metadata))
+    manifest.set_state(stage, status, metadata=sanitize_report(metadata),
+                       substeps=sanitize_report(substeps) if substeps is not None else None)
     manifest.save()
 
 
@@ -503,6 +509,11 @@ def _validation_report(job_dir: Path, gate: ValidationResult, checks: dict) -> d
 @contextmanager
 def _publish_lock(job_dir: Path):
     """Serialize local callers; an OS lock releases on crash without a stale fence."""
+    job_dir = job_dir.resolve()
+    held = _HELD_PUBLISH_LOCKS.get()
+    if job_dir in held:
+        yield
+        return
     with _job_file(job_dir, ".publish.lock").open("a+b") as stream:
         stream.seek(0, os.SEEK_END)
         if stream.tell() == 0:
@@ -515,9 +526,11 @@ def _publish_lock(job_dir: Path):
         else:
             import fcntl
             fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        token = _HELD_PUBLISH_LOCKS.set(held | {job_dir})
         try:
             yield
         finally:
+            _HELD_PUBLISH_LOCKS.reset(token)
             stream.seek(0)
             if os.name == "nt":
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
@@ -534,21 +547,40 @@ def _save_receipt(job_dir: Path, runtime: RuntimeConfig, receipt: dict) -> dict:
 
 def publish(job_dir: Path, runtime: RuntimeConfig, *, exec: bool = False,
             confirm_public: bool = False, cover_backend: str | None = None,
-            publisher=None, cover_registry=None) -> dict:
+            publisher=None, cover_registry=None, run_post_publish_after: bool = False,
+            web_client=None, only_substeps=None) -> dict:
+    if type(exec) is not bool or type(confirm_public) is not bool:
+        raise ValueError("Execution and public confirmation must be booleans.")
     job_dir = Path(job_dir).resolve()
+    if only_substeps is not None:
+        only_substeps = _selected_substeps(only_substeps)
     validation = publish_validate(job_dir, runtime)
     base = {"command": "publish", "job": job_dir.name, "warnings": validation["warnings"],
             "violations": validation["violations"], "is_only_self": 0 if confirm_public else 1}
     if not validation["ok"]:
         return base | {"ok": False, "status": "blocked", "next_action": validation["next_action"]}
     if not exec:
-        return base | {"ok": True, "status": "dry_run", "cover_build": "planned",
+        result = base | {"ok": True, "status": "dry_run", "cover_build": "planned",
                        "next_action": "Obtain explicit human confirmation before publish --exec --json; public release also requires separate --confirm-public authorization."}
+        if run_post_publish_after:
+            result["post_publish"] = _post_publish_run(
+                job_dir, runtime, {}, exec=False, confirm_public=confirm_public,
+                only_substeps=only_substeps)
+            result["ok"] = result["post_publish"]["ok"]
+        return result
     if runtime.channel is None or not runtime.channel.cookie_file:
         return base | {"ok": False, "status": "blocked", "next_action": "Configure a Channel with an external cookie_file reference; do not read the credentials."}
     try:
         with _publish_lock(job_dir):
-            return _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_registry)
+            result = _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_registry)
+            if run_post_publish_after and result["status"] == "succeeded":
+                result["post_publish"] = post_publish(
+                    job_dir, runtime, exec=True, confirm_public=confirm_public,
+                    only_substeps=only_substeps, web_client=web_client, publisher=publisher)
+                result["ok"] = result["post_publish"]["ok"]
+                result["status"] = result["post_publish"]["status"]
+                result["next_action"] = result["post_publish"]["next_action"]
+            return result
     except (BlockingIOError, PermissionError, OSError):
         return base | {"ok": False, "status": "blocked", "next_action": "Another publisher holds the Job lock or the workspace is not writable; inspect local state before retry."}
 
@@ -564,7 +596,7 @@ def _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_regist
     previous = _read(job_dir, "publish_receipt.json", optional=True)
     adapter = publisher if publisher is not None else BiliupCliPublisher()
     cookie_ref = runtime.channel.cookie_file
-    if previous.get("status") == "succeeded":
+    if previous.get("upload_status", previous.get("status")) == "succeeded":
         return base | {"ok": True, "status": "succeeded", "receipt": previous,
                        "is_only_self": previous.get("is_only_self", 1),
                        "next_action": "Release already uploaded; use the separately authorized post-publish workflow to change visibility."}
@@ -650,7 +682,7 @@ def _attempt_report(job_dir, runtime, base, attempt, result):
 
 
 def resolve_publish_job(args: argparse.Namespace) -> tuple[Path, RuntimeConfig]:
-    root = Path(args.jobs_root or args.jobs_dir).resolve()
+    root = Path(getattr(args, "jobs_root", None) or getattr(args, "jobs_dir", DEFAULT_JOBS_ROOT)).resolve()
     job_dir = (root / args.job).resolve()
     if not job_dir.is_relative_to(root) or not job_dir.is_dir():
         raise ValueError("Job must be an existing directory within jobs-root.")
@@ -671,4 +703,139 @@ def cmd_publish_validate(args: argparse.Namespace) -> dict:
 def cmd_publish(args: argparse.Namespace) -> dict:
     job_dir, runtime = resolve_publish_job(args)
     return publish(job_dir, runtime, exec=args.exec, confirm_public=args.confirm_public,
-                   cover_backend=args.cover_backend)
+                   cover_backend=args.cover_backend,
+                   run_post_publish_after=getattr(args, "post_publish", False),
+                   only_substeps=getattr(args, "only", None))
+
+
+def _selected_substeps(value) -> set[str]:
+    selected = set(SUBSTEPS) if value is None else set(value.split(",") if isinstance(value, str) else value)
+    selected = {item.strip() for item in selected}
+    if selected - set(SUBSTEPS):
+        raise ValueError("Unknown post-publish substeps: " + ", ".join(sorted(selected - set(SUBSTEPS))))
+    return selected
+
+
+def _post_publish_plan(job_dir: Path) -> dict:
+    documents = {name: _read(job_dir, name) for name in (
+        "publish_plan.json", "chapters_plan.json", "comment_plan.json", "timeline_map.json")}
+    gate = ValidationResult()
+    for name, data in documents.items():
+        if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+            raise ValueError("Post-publish contracts require schema_version integer 1.")
+        if name != "timeline_map.json":
+            _public_safety(gate, data, name, assets=("video_path", "video_paths", "videos", "files", "cover"))
+    if not gate.ok:
+        raise ValueError("Post-publish contracts contain sensitive data.")
+    plan = documents["publish_plan.json"]
+    result = {key: plan[key] for key in (
+        "human_type2", "collection", "season_id", "section_id", "episode_ids") if key in plan}
+    result.update(native_chapters=documents["chapters_plan.json"].get("native_chapters"),
+                  full_chapters=documents["chapters_plan.json"].get("full_chapters", []),
+                  seek_directory=documents["comment_plan.json"].get("seek_directory"),
+                  duration_sec=_duration(documents["timeline_map.json"]))
+    return result
+
+
+def _post_publish_run(job_dir, runtime, receipt, *, exec, confirm_public, only_substeps,
+                      refresh_catalog=False, web_client=None, publisher=None,
+                      timeout_sec=180, poll_interval_sec=10):
+    plan = _post_publish_plan(job_dir)
+    base = {"command": "post-publish", "job": job_dir.name}
+    cookie_ref = runtime.channel.cookie_file if runtime.channel else None
+    if exec:
+        if not cookie_ref:
+            result = base | {"ok": False, "status": "blocked", "next_action":
+                "Configure a Channel with an external cookie_file reference; do not read the credentials."}
+            _record(job_dir, runtime, "post_publish", "blocked", result, substeps=receipt.get("substeps", {}))
+            return result
+        if receipt.get("upload_status", receipt.get("status")) != "succeeded":
+            result = base | {"ok": False, "status": "blocked", "next_action":
+                "Reconcile the upload with publish --exec before running post-publish."}
+            _record(job_dir, runtime, "post_publish", "blocked", result, substeps=receipt.get("substeps", {}))
+            return result
+        receipt.setdefault("upload_status", "succeeded")
+        web_client = web_client if web_client is not None else BiliWebClient(cookie_ref)
+        publisher = publisher if publisher is not None else BiliupCliPublisher()
+        if refresh_catalog and receipt.get("status") == "awaiting_human" and hasattr(web_client, "refresh_cookies"):
+            web_client.refresh_cookies()
+    refresh = None
+    if refresh_catalog:
+        refresh = "planned"
+        if exec:
+            try:
+                catalog = {"human_type2": web_client.fetch_human_type2_list(),
+                           "viewpoint_rule": web_client.fetch_viewpoint_rule()}
+                BiliCatalogCache(_job_file(job_dir, "bili_catalog.json")).save(sanitize_report(catalog, (cookie_ref,)))
+                refresh = "succeeded"
+            except HumanVerificationRequiredError:
+                receipt.update(status="awaiting_human", human_pause={"next_action":
+                    "Resolve captcha or risk-control in a normal browser session, then resume."})
+                return _post_publish_report(job_dir, runtime, receipt, exec=True, catalog_refresh="awaiting_human")
+            except Exception:
+                receipt["status"] = "failed"
+                return _post_publish_report(job_dir, runtime, receipt, exec=True, catalog_refresh="failed")
+    # The runner persists sanitized write intents before each remote mutation.
+    receipt = sanitize_report(receipt, (cookie_ref,) if cookie_ref else ())
+    result = run_post_publish(
+        receipt, plan, web_client=web_client, publisher=publisher, cookie_file=cookie_ref,
+        receipt_path=_job_file(job_dir, "publish_receipt.json") if exec else None,
+        dry_run=not exec, confirm_public=confirm_public, only_substeps=only_substeps,
+        timeout_sec=timeout_sec, poll_interval_sec=poll_interval_sec)
+    return _post_publish_report(job_dir, runtime, result, exec=exec, catalog_refresh=refresh)
+
+
+def _post_publish_report(job_dir, runtime, receipt, *, exec, catalog_refresh=None):
+    cookie_ref = runtime.channel.cookie_file if runtime.channel else None
+    safe = sanitize_report(receipt, (cookie_ref,) if cookie_ref else ())
+    status = safe["status"]
+    if exec:
+        atomic_save_json(_job_file(job_dir, "publish_receipt.json"), safe)
+        _record(job_dir, runtime, "post_publish", status, safe, substeps=safe.get("substeps", {}))
+    next_action = {
+        "dry_run": "Review the substeps and obtain explicit authorization for --exec and separately for --confirm-public.",
+        "succeeded": "Inspect the verified Publish Receipt and post_publish Manifest substeps.",
+        "awaiting_human": "Resolve captcha or risk-control in a normal browser session, then rerun post-publish with the receipt intact.",
+        "uncertain": "Preserve the receipt and resume post-publish from remote readback; never duplicate an unverified write.",
+        "blocked": "Inspect the substep reason and authorization before resuming post-publish.",
+        "failed": "Correct the reported contract or remote failure before resuming post-publish.",
+    }[status]
+    report = {"command": "post-publish", "job": job_dir.name, "ok": status in {"succeeded", "dry_run"},
+              "status": status, "receipt": safe, "substeps": safe.get("substeps", {}), "next_action": next_action}
+    if catalog_refresh is not None:
+        report["catalog_refresh"] = catalog_refresh
+    return report
+
+
+def post_publish(job_dir: Path, runtime: RuntimeConfig, *, exec: bool = False,
+                 confirm_public: bool = False, only_substeps=None, refresh_catalog: bool = False,
+                 web_client=None, publisher=None, timeout_sec=180, poll_interval_sec=10) -> dict:
+    if type(exec) is not bool or type(confirm_public) is not bool:
+        raise ValueError("Execution and public confirmation must be booleans.")
+    job_dir = Path(job_dir).resolve()
+    selected = _selected_substeps(only_substeps)
+    kwargs = dict(exec=exec, confirm_public=confirm_public, only_substeps=selected,
+                  refresh_catalog=refresh_catalog, web_client=web_client, publisher=publisher,
+                  timeout_sec=timeout_sec, poll_interval_sec=poll_interval_sec)
+    if not exec:
+        return _post_publish_run(job_dir, runtime, _read(job_dir, "publish_receipt.json"), **kwargs)
+    try:
+        with _publish_lock(job_dir):
+            return _post_publish_run(job_dir, runtime, _read(job_dir, "publish_receipt.json"), **kwargs)
+    except (BlockingIOError, PermissionError, OSError):
+        return {"command": "post-publish", "job": job_dir.name, "ok": False, "status": "blocked",
+                "next_action": "Another publisher holds the Job lock or the workspace is not writable; inspect local state before retry."}
+
+
+def cmd_post_publish(args: argparse.Namespace) -> dict:
+    return post_publish(*resolve_publish_job(args), exec=args.exec, confirm_public=args.confirm_public,
+                        only_substeps=args.only, refresh_catalog=args.refresh_catalog)
+
+
+def operation_failed(command: str, job: str) -> dict:
+    """One safe error contract shared by CLI and MCP adapters."""
+    return {"ok": False, "command": command, "job": job, "status": "blocked",
+            "violations": [{"code": "operation_failed", "field": "job",
+                            "message": "Configuration, Job contracts, or a local operation failed."}],
+            "warnings": [], "checks": {},
+            "next_action": "Inspect the Job contracts and configuration, correct the input, then retry --json."}

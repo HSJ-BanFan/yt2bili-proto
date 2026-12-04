@@ -2,10 +2,12 @@
 
 from .manifest import JobManifest, StageSpec, StageState, input_fingerprint
 from .timeline import map_source_ms_to_stitched_ms, synthesize_timeline_map_from_job
-from .publish_flow import build_agent_context_pack, publish_prepare, publish_validate, publish
+from .publish_flow import build_agent_context_pack, publish_prepare, publish_validate, publish, post_publish
 from .registries import (
     PluginRegistry,
     TTSProvider,
+    SpeakerDiarizer,
+    diarizer_registry,
     AudioMixer,
     SubtitleStyler,
     TimingRewriter,
@@ -26,10 +28,13 @@ __all__ = [
     "publish_prepare",
     "publish_validate",
     "publish",
+    "post_publish",
 ]
 __all__ += [
     "PluginRegistry",
     "TTSProvider",
+    "SpeakerDiarizer",
+    "diarizer_registry",
     "AudioMixer",
     "SubtitleStyler",
     "TimingRewriter",

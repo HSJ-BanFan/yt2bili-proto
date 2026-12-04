@@ -360,6 +360,7 @@ def _production_stage_config(
         },
         "dubbing": {
             "voice": voice,
+            "speaker_voices": style.tts.speaker_voices if style else {},
             "provider": tts_provider,
             "rate": tts_rate,
             "sync": asdict(style.sync) if style else None,
@@ -487,7 +488,7 @@ def _cli_stage_config(
             "model": args.asr_model,
             "device": args.asr_device,
         },
-        cues={"detect_scene_cuts": not args.no_scene_detect},
+        cues={"detect_scene_cuts": not args.no_scene_detect, "diarizer": getattr(args, "diarizer", None)},
     )
     return config
 
@@ -1210,6 +1211,7 @@ def _dub_mix_and_render(
                         )
                     },
                     "voice_sps": style.tts.voice_sps,
+                    "speaker_voices": style.tts.speaker_voices,
                     "timing_rewriter": timing_rewriter_registry.create(
                         "translator",
                         tone=style.tone if runtime_config.tone_active else None,
@@ -1711,6 +1713,7 @@ def _prepare_chunk_stage(
     detect_scene_cuts: bool = True,
     force_glossary: bool = False,
     full_source_path: Path | None = None,
+    diarizer: str | None = None,
 ) -> dict[str, Any]:
     """Steps 1-4 (local media slice, audio/scene extraction, ASR, DP cues, BGM profile).
 
@@ -1729,7 +1732,7 @@ def _prepare_chunk_stage(
         "media": {"max_height": max_height, "chunk": chunk},
         "extract": {"detect_scene_cuts": detect_scene_cuts},
         "asr": {"engine": asr_engine, "model": asr_model, "device": asr_device},
-        "cues": {"detect_scene_cuts": detect_scene_cuts},
+        "cues": {"detect_scene_cuts": detect_scene_cuts, "diarizer": diarizer},
     }
     prep_specs = chunk_stage_specs(job_dir, chunk_dir, config=prep_config)[:4]
     if all(manifest.is_fresh(spec) for spec in prep_specs):
@@ -1963,6 +1966,13 @@ def _prepare_chunk_stage(
             f"ratio={bgm_profile['bg_to_speech_db']} dB -> recommended={bgm_profile['recommended_mode']}"
         )
 
+    if diarizer:
+        from ..diarization import assign_speakers_to_cues
+        from .registries import diarizer_registry
+        provider = diarizer_registry.create(diarizer)
+        segments = provider.diarize(wav_16k, cues=cues if diarizer == "pause_turn" else None)
+        cues = assign_speakers_to_cues(cues, segments)
+        _service("write_json")(cues_path, cues)
     manifest.record_success(prep_specs[3])
     manifest.save()
     return {
@@ -2298,6 +2308,7 @@ def _run_single_chunk(
     runtime_config: RuntimeConfig | None = None,
     reset_human_edits: bool = False,
     force_rerun: bool = False,
+    diarizer: str | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     _service("_log")(f"=== Running {chunk['chunk_id']} ({chunk['title']}) ===")
@@ -2308,6 +2319,7 @@ def _run_single_chunk(
         asr_engine=asr_engine,
         asr_model=asr_model,
         asr_device=asr_device,
+        diarizer=diarizer,
         max_height=max_height,
         detect_scene_cuts=detect_scene_cuts,
         force_glossary=force_glossary,
@@ -2377,6 +2389,7 @@ def cmd_run_chunk(
         asr_engine=args.asr_engine,
         asr_model=args.asr_model,
         asr_device=args.asr_device,
+        diarizer=getattr(args, "diarizer", None),
         voice=args.voice,
         tts_provider=args.tts_provider,
         tts_rate=args.tts_rate,
@@ -2601,6 +2614,7 @@ def cmd_run_all(
                     asr_engine=args.asr_engine,
                     asr_model=args.asr_model,
                     asr_device=args.asr_device,
+                    diarizer=getattr(args, "diarizer", None),
                     max_height=args.max_height,
                     detect_scene_cuts=not args.no_scene_detect,
                     force_glossary=bool(args.force_glossary),
@@ -2793,6 +2807,7 @@ def cmd_run_all(
                     asr_engine=args.asr_engine,
                     asr_model=args.asr_model,
                     asr_device=args.asr_device,
+                    diarizer=getattr(args, "diarizer", None),
                     max_height=args.max_height,
                     detect_scene_cuts=not args.no_scene_detect,
                     force_glossary=chunk_force_glossary,
@@ -2842,6 +2857,7 @@ def cmd_run_all(
                     asr_engine=args.asr_engine,
                     asr_model=args.asr_model,
                     asr_device=args.asr_device,
+                    diarizer=getattr(args, "diarizer", None),
                     max_height=args.max_height,
                     detect_scene_cuts=not args.no_scene_detect,
                     force_glossary=False,

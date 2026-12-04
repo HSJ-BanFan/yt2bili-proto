@@ -61,8 +61,26 @@ Before publishing work, read `GLOSSARY.md` and these accepted contracts:
    idempotent: rerunning does not upload again or change its actual visibility.
 9. If `status` is `awaiting_human`, stop for the human to resolve login, captcha,
    or risk-control in a normal browser session. Resume with the receipt intact
-   for reconciliation. Chapter submission and pinned-comment posting are separate
-   post-publish work and require their own authorized workflow.
+   for reconciliation.
+10. Review `yt2bili-proto post-publish --job JOB --jobs-root JOBS --dry-run --json`.
+    It loads the Publish Receipt, plans, and Timeline Map without credentials or
+    remote calls. After authorization, add `--channel NAME --exec`; public release
+    and public-only chapters/comments also require `--confirm-public`.
+    Use `--only human_type2,visibility_public,collection_season,native_chapters,pinned_comment`
+    to select unfinished substeps. `--refresh-catalog` plans a catalog refresh in
+    dry-run and atomically refreshes the Job's catalog during execution.
+    Preserve receipts across `awaiting_human` and `uncertain` results, resolve
+    challenges in a normal browser, then rerun to resume from remote readback.
+    Completed substeps are skipped, including previously posted comments.
+11. For a human-authorized combined run, add `--post-publish` (and optionally
+    `--only SUBSTEPS`) to `publish --exec --confirm-public --json`. Upload must
+    succeed before enrichment starts; blocked, uncertain, or awaiting-human
+    uploads stop the chain. Dry-run plans both stages. Without `--post-publish`,
+    the existing upload workflow retains its behavior.
+
+The optional `yt2bili-proto mcp-serve` (or `python -m yt2bili_proto.mcp_server`)
+exposes the same four services as stateless JSON-RPC tools. Tool results use the
+same sanitized JSON contracts and authorization defaults as the CLI.
 
 ## Hard safety rules
 
