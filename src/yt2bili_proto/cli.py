@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import concurrent.futures
 import json
+import io
 import os
 import sys
 import time
@@ -70,6 +72,11 @@ DEFAULT_JOBS_ROOT = Path(__file__).resolve().parents[2] / "jobs"
 
 from functools import wraps
 from .pipeline import runner
+from .pipeline import publish_flow
+
+cmd_publish_prepare = publish_flow.cmd_publish_prepare
+cmd_publish_validate = publish_flow.cmd_publish_validate
+cmd_publish = publish_flow.cmd_publish
 
 def _route(function):
     @wraps(function)
@@ -310,7 +317,43 @@ def main() -> None:
     p_st.add_argument("--clean", action="store_true", help="Stitch clean (no-hardsub) outputs instead")
     p_st.add_argument("--bilingual", action="store_true", help="Stitch bilingual hardsub outputs (output_dub_bilingual.mp4)")
 
+    for command in ("publish-prepare", "publish-validate", "publish"):
+        p = sub.add_parser(command, help="Agent-First publishing file contracts and safety gates")
+        p.add_argument("--job", required=True)
+        p.add_argument("--jobs-root", default=None, help="Job root (defaults to --jobs-dir)")
+        _add_identity_flags(p)
+        p.add_argument("--config", default=None, help="Hermetic TOML configuration path")
+        p.add_argument("--json", action="store_true", help="One JSON object on stdout; diagnostic logs on stderr")
+        if command == "publish-prepare":
+            p.add_argument("--emit-context-pack", action=argparse.BooleanOptionalAction, default=True)
+            p.add_argument("--skip-keyframes", action="store_true")
+            p.add_argument("--force", action="store_true", help="Explicitly replace human-edited plan files")
+        elif command == "publish":
+            mode = p.add_mutually_exclusive_group()
+            mode.add_argument("--dry-run", action="store_true")
+            mode.add_argument("--exec", action="store_true", help="Execute an explicitly authorized upload")
+            p.add_argument("--confirm-public", action="store_true", help="Separate explicit public-release authorization")
+            p.add_argument("--cover-backend", default=None, choices=["html_playwright", "pillow_template", "external_gen"])
+
     args = parser.parse_args()
+    if args.cmd in ("publish-prepare", "publish-validate", "publish"):
+        logs = io.StringIO()
+        with contextlib.redirect_stdout(logs), contextlib.redirect_stderr(logs):
+            try:
+                out = {"publish-prepare": cmd_publish_prepare, "publish-validate": cmd_publish_validate,
+                       "publish": cmd_publish}[args.cmd](args)
+            except Exception:
+                out = {"ok": False, "command": args.cmd, "job": args.job, "status": "blocked",
+                       "violations": [{"code": "operation_failed", "field": "job",
+                                       "message": "Configuration, Job contracts, or a local operation failed."}],
+                       "warnings": [], "checks": {},
+                       "next_action": "Inspect the Job contracts and configuration, correct the input, then retry --json."}
+        if logs.getvalue():
+            print(publish_flow.sanitize_report(logs.getvalue()), file=sys.stderr)
+        print(json.dumps(publish_flow.sanitize_report(out), ensure_ascii=True, allow_nan=False))
+        if not out.get("ok"):
+            raise SystemExit(2)
+        return
     if args.cmd == "plan":
         out = cmd_plan(args)
     elif args.cmd == "run-chunk":
