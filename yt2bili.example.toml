@@ -14,13 +14,15 @@
 base_url = "https://api.example.com/v1"
 model = "your-tier1-model"
 api_key_env = "OPENAI_API_KEY"
-timeout = 60                    # Positive seconds, accepts int or float.
+timeout = 60                    # Positive seconds (urllib socket timeout, not a strict whole-request deadline).
 temperature = 0.15              # 0.0 through 2.0. Explicit 0.0 is preserved.
 max_tokens = 2400               # Minimum budget before per-cue scaling/cap.
 retries = 3                     # Total attempts, at least 1.
 # Omit these capability flags to auto-detect the endpoint and model.
 # supports_temperature = true   # false omits temperature from requests.
-# enable_thinking_false = false # true disables thinking on Index endpoints.
+# enable_thinking_false = false # Legacy Index toggle; do not combine with explicit thinking_level.
+# thinking_protocol = "auto"    # auto | openai_effort | openrouter | chat_template | deepseek_thinking | none
+# thinking_level = "auto"       # auto | off | on | minimal | low | medium | high | xhigh | max
 # user_agent = "yt2bili-proto/1.0"
 extra_body = {}                 # Example safe field: { seed = 42 }
 
@@ -38,6 +40,8 @@ retries = 2
 max_batch_size = 10
 max_cues_per_batch = 12
 # supports_temperature = true
+# thinking_protocol = "auto"   # Inherits Tier-1 thinking_protocol when base_url is inherited.
+# thinking_level = "auto"      # Custom gateways resolve to "unknown" unless thinking_protocol is set.
 extra_body = {}
 
 [llm.fallback]
@@ -106,6 +110,7 @@ max_tokens_cap = 16384
 temperature = 0.15
 retries = 2
 max_cues_per_batch = 12
+# thinking_level = "medium"    # Stage-level override (requires a known/configured thinking_protocol).
 
 [llm.stages.timing_fallback]
 # homura_fallback is an alias. Specify only one of these table names.
