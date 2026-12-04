@@ -155,6 +155,9 @@ def test_70_minute_legacy_prepare_json_bounded_pack_edits_and_force(
     assert set(pack) == {"schema_version", "job", "style_profile", "channel", "source_meta",
                          "timeline_summary", "chapters_mapped", "story_summary", "glossary_highlights",
                          "catalog_snapshot", "cover_candidates", "plan_files", "estimated_tokens"}
+    assert pack["glossary_highlights"]
+    assert all({"term", "target", "translation", "policy", "strictness"} <= set(item)
+               for item in pack["glossary_highlights"])
     assert sampler.calls[0][2]["duration_ms"] == 4200000
     assert (legacy_job / "cover_grid.jpg").is_file()
     assert len(read(legacy_job, "cover_manifest.json")["candidates"]) == 4
@@ -221,7 +224,8 @@ def test_validation_valid_fixture(prepared_job, monkeypatch, capsys):
     code, data, _ = invoke(monkeypatch, capsys, prepared_job, "publish-validate")
     assert code == 0 and data["ok"]
     assert set(data) == {"ok", "command", "job", "violations", "warnings", "checks", "next_action"}
-    assert all(data["checks"][k] for k in ("publish_plan", "native_chapters", "seek_directory", "cover_spec"))
+    assert all(data["checks"][k] for k in ("publish_plan", "native_chapters", "seek_directory",
+                                            "cover_spec", "terminology_consistency"))
 
 
 @pytest.mark.parametrize("case,expected", [
