@@ -1638,6 +1638,9 @@ def cmd_stitch(args: argparse.Namespace) -> dict[str, Any]:
         "bgm_modes_seen": report.get("bgm_modes_seen"),
         "bgm_mode_consistent": report.get("bgm_mode_consistent"),
         "bgm_consistency_warning": report.get("bgm_consistency_warning"),
+        "publish_package": report.get("publish_package"),
+        "publish_consistent": report.get("publish_consistent"),
+        "publish_validation_complete": report.get("publish_validation_complete"),
     }
 
 

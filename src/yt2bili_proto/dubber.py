@@ -26,6 +26,7 @@ from .translator import (
     LLMRequestRejectedError,
     batch_rewrite_cues_tier2,
     batch_rewrite_groups_tier2,
+    check_adjacent_cue_coherence,
     check_group_coherence,
     check_semantic_integrity,
     rewrite_cue_for_timing,
@@ -767,7 +768,7 @@ def sync_cues_and_assemble(
             if ov_zh and (ov_locked or ov_zh != zh_initial):
                 manual_override = True
                 seed_zh = ov_zh
-        elif bool(cue.get("locked", False)):
+        elif bool(cue.get("locked") or cue.get("manual_override")):
             manual_override = True
 
         prepared.append(
@@ -906,6 +907,20 @@ def sync_cues_and_assemble(
             ref_zh_list=ref_list,
             glossary_data=eff_glossary_data,
         )
+        g_idx, _ = group_idx_by_cid[g_states[0]["cid"]]
+        adjacent_en = list(en_list)
+        adjacent_zh = list(zh_list)
+        if g_idx > 0:
+            neighbor = groups[g_idx - 1][-1]
+            adjacent_en.insert(0, neighbor["text_en"] or neighbor["en_clean"])
+            adjacent_zh.insert(0, neighbor["best_zh"])
+        if g_idx + 1 < len(groups):
+            neighbor = groups[g_idx + 1][0]
+            adjacent_en.append(neighbor["text_en"] or neighbor["en_clean"])
+            adjacent_zh.append(neighbor["best_zh"])
+        _, adjacent_issues = check_adjacent_cue_coherence(adjacent_en, adjacent_zh)
+        issues = list(dict.fromkeys([*issues, *adjacent_issues]))
+        ok = not issues
         # Guard against introducing a dangling trailing comma on the final cue of a group
         if zh_list and g_states:
             last_cand = zh_list[-1].strip()
@@ -1034,6 +1049,8 @@ def sync_cues_and_assemble(
                     "sentence_id": g_states[0]["sentence_id"],
                     "prev_group_zh": prev_group_zh,
                     "next_group_zh": next_group_zh,
+                    "prev_group_en": (groups[g_idx - 1][-1]["text_en"] if g_idx > 0 else ""),
+                    "next_group_en": (groups[g_idx + 1][0]["text_en"] if g_idx + 1 < len(groups) else ""),
                     "coherence_issues": coh_issues,
                     "cues": cue_payloads,
                 }

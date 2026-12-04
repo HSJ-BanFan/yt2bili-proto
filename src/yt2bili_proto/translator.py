@@ -10,7 +10,9 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass, field, fields
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -417,11 +419,63 @@ def filter_atomic_glossary(raw_glossary: dict[str, Any] | None) -> dict[str, str
             elif vv.isascii() and len(vv) > len(kk) + 1:
                 vv = kk
 
+        # Only newly generated entries pass through this filter. Loaded jobs keep
+        # their explicit English targets in ensure_glossary_schema.
+        generic_target = GENERIC_CONCEPT_TARGETS.get(_norm_term_key(kk))
+        if generic_target and _norm_term_key(vv) == _norm_term_key(kk):
+            vv = generic_target
         cleaned[kk] = vv
     return cleaned
 
 
 GLOSSARY_SCHEMA_V = 2
+
+GENERIC_CONCEPT_TARGETS = {
+    "concept": "概念",
+    "data model": "数据模型",
+    "context": "上下文",
+    "clean context": "干净的上下文",
+    "sub agent": "子助手",
+}
+
+_GENERIC_CONCEPT_RULE = """普通概念必须自然译成中文（concept→概念/构想，data model→数据模型，context→上下文），不能仅因技术语境就保留英文。只有明确的项目标识符、代码符号、CLI/斜杠命令、文件路径、品牌缩写和术语表明确锁定的 keep/keep_with_note 词保留英文；camelCase/snake_case/kebab-case、代码引用不可误译。"""
+
+_ADJACENT_CUE_RULE = """相邻 cue 即使 gid 不同也要联合理解。未完成的 false start/犹豫（如 This is pretty um，下一条重说 This is pretty similar to what I was imagining here.）不能提前扩成完整中文判断而与下一条重复；只表达当前片段已说出的信息，完成的中文意图只说一次。禁止连续整句重复/近重复，禁止把修饰语悬挂在“全新的/的”处后接压缩名词；with a clean context 不可压成“净上下文子 AI 助手”，应自然说“上下文干净的新子助手”。正常中文从句允许跨 cue 自然衔接。"""
+
+_LITERAL_SPAN_RE = re.compile(
+    r"`[^`\n]+`|\"[^\"\n]+\"|(?<![A-Za-z0-9])'[^'\n]+'(?![A-Za-z0-9])"
+    r"|(?<![A-Za-z0-9_])(?:/[A-Za-z0-9_./-]+|[A-Za-z]:[\\/][A-Za-z0-9_.\\/-]+|[A-Za-z0-9_.-]+[/\\][A-Za-z0-9_.\\/-]+)"
+    r"|(?<![A-Za-z0-9_])(?:[A-Za-z][A-Za-z0-9_]*[_-][A-Za-z0-9_-]+|[a-z]+[A-Z][A-Za-z0-9_]*"
+    r"|[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9]+|[A-Za-z][A-Za-z0-9_]*\(\))(?![A-Za-z0-9_])"
+)
+
+
+def literal_text_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of literal code/paths/commands, excluded from prose term lint/alignment."""
+    return [m.span() for m in _LITERAL_SPAN_RE.finditer(text)]
+
+
+def check_untranslated_generic_concepts(
+    zh_text: str, glossary_or_data: dict[str, Any] | None = None,
+) -> list[str]:
+    """Flag a small, explicit set of English concepts in Chinese prose, honoring keep terms."""
+    text = unicodedata.normalize("NFKC", str(zh_text or ""))
+    protected = literal_text_spans(text)
+    for ent in _iter_glossary_entries(glossary_or_data):
+        if ent["policy"] in ("keep", "keep_with_note") or ent.get("kind") == "identifier":
+            for form in [ent["target"], ent["source"], *ent.get("aliases", [])]:
+                protected.extend(m.span() for m in _compile_phrase_matcher(form).finditer(text))
+    issues: list[str] = []
+    claimed: list[tuple[int, int]] = []
+    for source in sorted(GENERIC_CONCEPT_TARGETS, key=len, reverse=True):
+        for match in _compile_phrase_matcher(source).finditer(text):
+            a, b = match.span()
+            if any(a < end and b > start for start, end in [*protected, *claimed]):
+                continue
+            claimed.append((a, b))
+            issues.append(f"generic_english:{source}")
+    return list(dict.fromkeys(issues))
+
 
 _TERM_RECALL_STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "while", "where", "which",
@@ -636,7 +690,7 @@ def _iter_glossary_entries(
     if not isinstance(glossary_or_data, dict):
         return []
     if "term_entries" in glossary_or_data or "glossary" in glossary_or_data:
-        gd = ensure_glossary_schema(dict(glossary_or_data))
+        gd = ensure_glossary_schema(deepcopy(glossary_or_data))
         entries = []
         for k, ent in (gd.get("term_entries") or {}).items():
             if not isinstance(ent, dict):
@@ -656,6 +710,8 @@ def _iter_glossary_entries(
                     "aliases": [str(a).strip() for a in (ent.get("aliases") or []) if str(a).strip()],
                     "status": status,
                     "first_chunk": str(ent.get("first_chunk") or ""),
+                    "kind": str(ent.get("kind") or ""),
+                    "zh_aliases": [str(a) for a in (ent.get("zh_aliases") or []) if isinstance(a, str)],
                 }
             )
         return entries
@@ -710,6 +766,7 @@ def match_terms_in_text(
     candidates.sort(key=lambda pair: (len(pair[0].split()), len(pair[0])), reverse=True)
 
     claimed_spans: list[tuple[int, int]] = []
+    literal_spans = literal_text_spans(norm_text)
 
     def _overlaps(a: int, b: int) -> bool:
         for s, e in claimed_spans:
@@ -723,6 +780,8 @@ def match_terms_in_text(
         for m in pat.finditer(norm_text):
             s, e = m.start(), m.end()
             if _overlaps(s, e):
+                continue
+            if ent["policy"] == "translate" and any(s < end and e > start for start, end in literal_spans):
                 continue
             claimed_spans.append((s, e))
             key = _norm_term_key(ent["source"])
@@ -767,16 +826,10 @@ def check_group_terminology(
     canonical ``target`` somewhere in ``group_zh_list``, and that ``keep_with_note`` terms do
     not leak inline parenthetical explanations into spoken TTS text.
     """
-    if not glossary_or_data:
-        return True, []
-
     combined_en = " ".join(str(x or "") for x in group_en_list)
     combined_zh = " ".join(str(x or "") for x in group_zh_list)
     matched = match_terms_in_text(combined_en, glossary_or_data, include_proposed=False)
-    if not matched:
-        return True, []
-
-    issues: list[str] = []
+    issues = check_untranslated_generic_concepts(combined_zh, glossary_or_data)
     for ent in matched:
         src = ent["source"]
         tgt = ent["target"]
@@ -792,6 +845,18 @@ def check_group_terminology(
             )
             if inline_pat.search(combined_zh):
                 issues.append(f"term_inline_gloss:{src}")
+
+    if glossary_or_data:
+        # Import at validation time: publish projects the translator's legacy
+        # schema, and all spoken/publish prose uses that same expression table.
+        from .publish import align_publish_text, build_publish_expression_table
+
+        alignment = align_publish_text(combined_zh, build_publish_expression_table(glossary_or_data), normalize=False)
+        for issue in alignment["issues"]:
+            if issue["type"] == "expression_drift":
+                issues.append(f"term_drift:{issue['source']}:{issue['surface']}->{issue['target']}")
+            elif issue["type"] == "ambiguous_expression":
+                issues.append(f"term_ambiguous:{issue['surface']}")
 
     return len(issues) == 0, issues
 
@@ -1086,6 +1151,7 @@ def enrich_chunk_glossary_before_translate(
 {existing_txt}
 
 分类规则（严格遵守）：
+{_GENERIC_CONCEPT_RULE}
 1. **`keep_with_note`（A类：核心领域实体 / 代码概念 / 文件名 / 项目自定义专名）**：
    - 例如 `diagram`、`diagram snapshot`、`active diagram`、`glossary.md`、`restore to head`、`skills` 等在本视频中被当作核心领域模型、对象实体或代码符号讨论的词；
    - **`target` 必须保留英文原词**（配音和底部双语字幕直接说/写英文，不翻成中文）；
@@ -1177,6 +1243,12 @@ def enrich_chunk_glossary_before_translate(
             if not tgt:
                 continue
 
+        kind = str(dec.get("kind") or "")
+        if src_key in GENERIC_CONCEPT_TARGETS and kind != "identifier":
+            action = "translate"
+            if not re.search(r"[一-鿿]", tgt):
+                tgt = GENERIC_CONCEPT_TARGETS[src_key]
+
         note = _clamp_term_note(str(dec.get("note") or ""))
         if action != "keep_with_note":
             note = ""
@@ -1237,6 +1309,7 @@ def enrich_chunk_glossary_before_translate(
             "aliases": aliases,
             "status": status,
             "first_chunk": chunk_id,
+            **({"kind": kind} if kind else {}),
         }
         term_entries[src] = entry
         existing_entry_lower[src_key] = src
@@ -1331,6 +1404,7 @@ def extract_or_load_glossary(
 4. 每个 `glossary` value 只能给 1 个最终用于配音朗读的译法，严禁括号注释、严禁斜杠备选。
 5. **项目/代码/领域核心实体词默认保留英文**作为 `glossary` 的 value，并在 `term_notes` 中配一条简短中文画面译注；行业高频短缩写（如 `PR`、`AI`、`API`、`CLI`、`DDD`、`ADR`、`AFK`、`FPS`、`GPU` 等）直接保留英文且无需填 `term_notes`。
 6. 挑出 8~18 个最核心、最容易误译的术语即可。
+7. {_GENERIC_CONCEPT_RULE}
 
 Title: {meta.get('title', '')}
 Author: {meta.get('uploader', '')}
@@ -1732,13 +1806,16 @@ def translate_cues_in_blocks(
     }
     cache_key = sha256_obj(
         {
-            "schema_v": 6,
+            "schema_v": 7,
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
             "cues": [(c["id"], _cue_group_id(c), c["text_en"], budgets[int(c["id"])]) for c in cues],
+            "protected": [(c["id"], c.get("locked"), c.get("manual_override"), c.get("zh_initial")) for c in cues],
             "glossary": glossary,
             "term_entries": term_entries_digest,
+            "term_expression_aliases": glossary_data.get("term_entries"),
+            "term_conflicts": glossary_data.get("term_conflicts"),
             "glossary_revision": int(glossary_data.get("revision") or 1),
             "style": style,
             "video_premise": (video_premise or "")[:300],
@@ -1757,6 +1834,7 @@ def translate_cues_in_blocks(
         cached = read_json(out_path)
         if cached.get("cache_key") == cache_key and len(cached.get("cues") or []) == len(cues):
             cached_cues = cached["cues"]
+            validate_translation_cues(cached_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None)
             if story_state_out is not None:
                 _update_story_state(
                     story_state_out,
@@ -1829,6 +1907,8 @@ def translate_cues_in_blocks(
 {glossary_txt}
 
 {ctx_block}严格规则：
+{_ADJACENT_CUE_RULE}
+{_GENERIC_CONCEPT_RULE}
 1. **`gid` 整句组联合翻译（最高优先级）**：
    - 共享同一个 `gid` 的相邻条目属于**同一句完整英文**，必须作为一个整体来理解、翻译并自然分配到各条 `id` 中，保证连读起来是一句完整通顺的中文；
    - 自然消融英文口语自我修正与填充词（如 `can be... can give` 直接保留最终意图、`uh/um` 去掉），不要机械直译两次半截谓语；
@@ -1931,6 +2011,7 @@ def translate_cues_in_blocks(
 {fallback_glossary_txt}
 
 英文：{c['text_en']}"""
+                single_prompt += f"\n{_ADJACENT_CUE_RULE}\n{_GENERIC_CONCEPT_RULE}\n相邻英文语境：" + " | ".join(str(x["text_en"]) for x in block)
                 zh = _clean_spoken_zh(
                     _call_llm_api(
                         single_prompt,
@@ -1962,8 +2043,13 @@ def translate_cues_in_blocks(
         item["zh_draft"] = zh
         item["zh_initial"] = zh
         item["target_syl_range"] = [lo_s, hi_s]
+        if c.get("locked") or c.get("manual_override"):
+            item["en_clean"] = str(c.get("en_clean") or c.get("text_en") or "")
+            item["zh_initial"] = str(c.get("zh_initial") or c.get("zh_draft") or c.get("final_zh") or "")
+            item["zh_draft"] = str(c.get("zh_draft") or item["zh_initial"])
         out_cues.append(item)
 
+    validate_translation_cues(out_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None)
     write_json(
         out_path,
         {
@@ -2089,6 +2175,103 @@ _NON_MODAL_SUFFIXES: dict[str, set[str]] = {
 }
 
 
+def _normalized_intent(text: str) -> str:
+    return "".join(ch.casefold() for ch in unicodedata.normalize("NFKC", text) if ch.isalnum())
+
+
+def _english_restart(left: str, right: str) -> bool:
+    words = re.findall(r"[a-z0-9]+(?:'[a-z]+)?", left.casefold())
+    following = re.findall(r"[a-z0-9]+(?:'[a-z]+)?", right.casefold())
+    had_filler = bool(words and words[-1] in {"um", "uh", "erm", "er"})
+    while words and words[-1] in {"um", "uh", "erm", "er"}:
+        words.pop()
+    return bool(
+        2 <= len(words) <= 8 and len(following) > len(words)
+        and following[:len(words)] == words
+        and (had_filler or not re.search(r"[.!?]\s*$", left))
+    )
+
+
+def check_adjacent_cue_coherence(
+    en_list: list[str], zh_list: list[str],
+) -> tuple[bool, list[str]]:
+    """Conservative full-intent duplicate and broken-modifier checks across any adjacent cues."""
+    if len(en_list) != len(zh_list):
+        return False, ["group_len_mismatch"]
+    issues: list[str] = []
+    for idx in range(len(zh_list) - 1):
+        left, right = str(zh_list[idx] or ""), str(zh_list[idx + 1] or "")
+        a, b = _normalized_intent(left), _normalized_intent(right)
+        restart = _english_restart(en_list[idx], en_list[idx + 1])
+        deliberate_repeat = (
+            _normalized_intent(en_list[idx]) == _normalized_intent(en_list[idx + 1])
+            and bool(re.search(r"[.!?]\s*$", en_list[idx]))
+        )
+        if a and b and not deliberate_repeat:
+            exact = a == b and len(a) >= (4 if restart else 8)
+            # Numbers, negation and modal changes can reverse the meaning of
+            # otherwise nearly identical Chinese. Never treat those as duplicates.
+            marker_pattern = r"\d+|[零一二三四五六七八九十百千万两]+|不|没|未|无|别|能|可|会|要|必须"
+            near = (
+                restart and min(len(a), len(b)) >= 8
+                and re.findall(marker_pattern, a) == re.findall(marker_pattern, b)
+                and SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.90
+            )
+            if exact or near:
+                issues.append(f"adjacent_duplicate:{idx}->{idx + 1}:{'restart' if restart else 'exact'}")
+
+        left_core = re.sub(r"[\s，。！？、,.!?；;：:]+$", "", left)
+        right_core = re.sub(r"^[\s，。！？、,.!?；;：:]+", "", right)
+        compressed = bool(re.search(r"(?:净|清洁)上下文(?:子)?\s*(?:AI\s*)?助手", right_core, re.IGNORECASE))
+        if compressed:
+            issues.append(f"compressed_modifier:{idx + 1}:clean_context")
+        strong_tail = left_core.endswith(("全新的", "崭新的", "干净的", "新的"))
+        independent_restart = bool(re.match(r"\s*(?:a|an)\s+(?:new|clean|fresh)\b", en_list[idx + 1], re.IGNORECASE))
+        # A possessive/nominalized 的 (e.g. 这是我的) is not a detached modifier.
+        clause_restart = bool(re.match(r"(?:然后|因此|所以|但是|接下来|我们(?:要|会)|它(?:会|能))", right_core))
+        if strong_tail and (compressed or independent_restart or clause_restart):
+            issues.append(f"dangling_modifier:{idx}->{idx + 1}")
+    # The malformed noun phrase can also occur in a single cue.
+    for idx, text in enumerate(zh_list):
+        if re.search(r"(?:净|清洁)上下文(?:子)?\s*(?:AI\s*)?助手", str(text), re.IGNORECASE):
+            issue = f"compressed_modifier:{idx}:clean_context"
+            if issue not in issues:
+                issues.append(issue)
+    return not issues, issues
+
+
+class TranslationCoherenceError(ValueError):
+    """Unsafe automatic cue text must be corrected before TTS/rendering."""
+
+    def __init__(self, issues: list[str]) -> None:
+        self.issues = issues
+        super().__init__("Unsafe cue translation: " + ", ".join(issues))
+
+
+def validate_translation_cues(
+    cues: list[dict[str, Any]], glossary_data: dict[str, Any] | None = None,
+    *, previous_cue: dict[str, Any] | None = None,
+) -> None:
+    """Fail closed on unsafe automatic text without changing protected cues or timing."""
+    en = [str(c.get("text_en") or c.get("en_clean") or "") for c in cues]
+    zh = [str(c.get("zh_initial") or c.get("zh_draft") or "") for c in cues]
+    _, issues = check_adjacent_cue_coherence(en, zh)
+    if previous_cue and cues:
+        prev_en = str(previous_cue.get("text_en") or previous_cue.get("en_clean") or "")
+        prev_zh = str(previous_cue.get("final_zh") or previous_cue.get("zh_initial") or previous_cue.get("zh_draft") or "")
+        _, boundary_issues = check_adjacent_cue_coherence([prev_en, en[0]], [prev_zh, zh[0]])
+        issues.extend("previous_chunk:" + issue for issue in boundary_issues)
+    for cue, text in zip(cues, zh):
+        if cue.get("locked") or cue.get("manual_override"):
+            continue
+        _, term_issues = check_group_terminology([str(cue.get("text_en") or "")], [text], glossary_data)
+        # Canonical terms may move between siblings, so per-cue missing-term
+        # checks belong to the whole-group gate, not this adjacent-cue audit.
+        issues.extend(f"cue:{cue['id']}:{i}" for i in term_issues if not i.startswith("term_missing:"))
+    if issues:
+        raise TranslationCoherenceError(issues)
+
+
 def check_group_coherence(
     group_en_list: list[str],
     group_zh_list: list[str],
@@ -2118,6 +2301,9 @@ def check_group_coherence(
             issues.append(f"short_sibling:{idx}:{syl}<{req_min}")
         if idx < n_cues - 1 and _CONTINUATION_ELLIPSIS_RE.search(z):
             issues.append(f"continuation_ellipsis:{idx}")
+
+    _, adjacent_issues = check_adjacent_cue_coherence(group_en_list, group_zh_list)
+    issues.extend(adjacent_issues)
 
     # 3. Duplicate boundary predicate / modal / connector collisions across adjacent siblings
     for idx in range(n_cues - 1):
@@ -2168,14 +2354,13 @@ def check_group_coherence(
             issues.append(f"group_dropped_acronym:{acr}")
 
     # 5. Deterministic terminology consistency gate across the whole sentence_id group
-    if glossary_data:
-        _, term_issues = check_group_terminology(
-            group_en_list,
-            group_zh_list,
-            glossary_data,
-            ref_zh_list=ref_zh_list,
-        )
-        issues.extend(term_issues)
+    _, term_issues = check_group_terminology(
+        group_en_list,
+        group_zh_list,
+        glossary_data,
+        ref_zh_list=ref_zh_list,
+    )
+    issues.extend(term_issues)
 
     return len(issues) == 0, issues
 
@@ -2196,6 +2381,7 @@ def check_semantic_integrity(
         return False, ["empty_candidate"]
     if not re.search(r"[\u4e00-\u9fff]", cand):
         return False, ["no_chinese_chars"]
+    issues.extend(check_untranslated_generic_concepts(cand, glossary_data))
 
     init_syl = count_spoken_syllables(zh_initial)
     cand_syl = count_spoken_syllables(cand)
@@ -2250,6 +2436,8 @@ def _reflection_candidate_ok(
     cand = zh_polished.strip()
     if len(cand) < 2 or not re.search(r"[\u4e00-\u9fff]", cand):
         return False
+    if check_untranslated_generic_concepts(cand, glossary_data):
+        return False
     draft_syl = count_spoken_syllables(zh_draft)
     cand_syl = count_spoken_syllables(cand)
     if draft_syl >= 8 and (cand_syl < max(4, int(draft_syl * 0.45)) or cand_syl > int(draft_syl * 1.85)):
@@ -2286,7 +2474,7 @@ def reflect_polish_cues(
 
     cache_key = sha256_obj(
         {
-            "schema_v": 2,
+            "schema_v": 3,
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
@@ -2295,12 +2483,16 @@ def reflect_polish_cues(
                 for c in translated_cues
             ],
             "glossary": glossary,
+            "term_entries": glossary_data.get("term_entries"),
+            "term_conflicts": glossary_data.get("term_conflicts"),
+            "protected": [(c["id"], c.get("locked"), c.get("manual_override"), c.get("zh_initial")) for c in translated_cues],
             "style": style,
         }
     )
     if out_path.exists():
         cached = read_json(out_path)
         if cached.get("cache_key") == cache_key and len(cached.get("cues") or []) == len(translated_cues):
+            validate_translation_cues(cached["cues"], glossary_data)
             return cached["cues"]
 
     glossary_txt = _format_glossary_lines(glossary)
@@ -2326,6 +2518,8 @@ def reflect_polish_cues(
         )
 
         prompt = f"""你是资深中文视频配音审校总监。请对每条初稿 `zh` 对照 `en` 做反思润色：彻底去除翻译腔、自然意译英文习语、保持原节奏与数字缩写不丢。严格输出 JSON 数组 `[{{"id":1,"zh":"..."}}]`，不要代码块或解释。
+{_ADJACENT_CUE_RULE}
+{_GENERIC_CONCEPT_RULE}
 
 术语表：
 {glossary_txt}
@@ -2405,8 +2599,11 @@ def reflect_polish_cues(
         item["en_clean"] = str(c.get("en_clean") or c.get("text_en", ""))
         item["zh_draft"] = str(c.get("zh_draft") or c.get("zh_initial", ""))
         item["zh_initial"] = polished_map[cid]
+        if c.get("locked") or c.get("manual_override"):
+            item["zh_initial"] = str(c.get("zh_initial") or c.get("zh_draft") or "")
         out_cues.append(item)
 
+    validate_translation_cues(out_cues, glossary_data)
     write_json(out_path, {"cache_key": cache_key, "model": cfg.model, "base_url": sanitize_llm_config_for_report(cfg)["base_url"], "cues": out_cues})
     return out_cues
 
@@ -2475,6 +2672,8 @@ def batch_rewrite_cues_tier2(
 {term_block}
 
 硬性要求：
+{_ADJACENT_CUE_RULE}
+{_GENERIC_CONCEPT_RULE}
 1. 严格贴近每条的 `target_syl`（常规句误差 ±2 音节内；若 `target_syl <= 3` 属极短时间窗，必须严格 `<= target_syl` 音节，禁止加“咱们/这就/吧”等凑字词），口语自然地道、绝不要电报体，英文习语按中文习惯意译。
 2. 严保所有数字、英文缩写和核心因果关系；严禁添加括号注释。
 3. 严格输出 JSON 数组 `[{{"id":1,"zh":"..."}}]`，不要代码块或任何多余解释。
@@ -2622,7 +2821,7 @@ def batch_rewrite_groups_tier2(
             g_cues_payload: list[dict[str, Any]] = []
             for c in g.get("cues") or []:
                 cid = int(c["id"])
-                locked = bool(c.get("locked", False))
+                locked = bool(c.get("locked") or c.get("manual_override"))
                 zh_cur = str(c.get("zh_current") or "")
                 direction = str(c.get("direction") or "ok")
                 t_syl = int(c.get("target_syl") or count_spoken_syllables(zh_cur))
@@ -2686,6 +2885,8 @@ def batch_rewrite_groups_tier2(
 
 硬性要求：
 1. **整句连贯优先**：同一组内所有 `cues` 连读起来必须是一句自然流畅、无翻译腔的中文，并与 `prev_group_zh`、`next_group_zh` 顺滑衔接。
+   - {_ADJACENT_CUE_RULE}
+   - {_GENERIC_CONCEPT_RULE}
 2. **组内自由挪移措辞与术语强锁定**：在保持整句组内所有数字、英文缩写、核心事实和**上方术语表 100% 守恒**的前提下（标为 `[保留英文...]` 的领域词哪怕为了压缩音节也**绝不能**替换成中文词，例如绝不能把 `diagram` 改成“图表/示意图”），可在同一组的未锁定兄弟 `cues` 之间自然挪移从句/修饰语以贴合各自的 `target_syl`（常规 ±2 音节；`target_syl <= 3` 极短窗严格 `<= target_syl`）。
 3. **锁定句绝对不动**：凡是 `"locked": true` 的条目，输出 `zh` 必须与 `zh_cur` **逐字完全一致**。
 4. **严禁跨条断层与重复**：
@@ -2720,6 +2921,8 @@ def batch_rewrite_groups_tier2(
             return {}
 
         sub_out: dict[int, str] = {}
+        expected_ids = {int(c["id"]) for c in all_cues}
+        seen_ids: set[int] = set()
         try:
             obj = _parse_json_lenient(raw)
             arr = obj.get("cues") if isinstance(obj, dict) else obj
@@ -2727,6 +2930,9 @@ def batch_rewrite_groups_tier2(
                 for it in arr:
                     if isinstance(it, dict) and "id" in it and (it.get("zh") or it.get("zh_new")):
                         cid = int(it["id"])
+                        if cid not in expected_ids or cid in seen_ids:
+                            return {}
+                        seen_ids.add(cid)
                         if cid in locked_verbatim:
                             sub_out[cid] = locked_verbatim[cid]
                         else:
@@ -2747,13 +2953,48 @@ def batch_rewrite_groups_tier2(
             for cid, orig_zh in locked_verbatim.items():
                 sub_out[cid] = orig_zh
 
-        return sub_out
+        accepted: dict[int, str] = {}
+        for group in sub_groups:
+            group_cues = group.get("cues") or []
+            ids = [int(c["id"]) for c in group_cues]
+            if not all(cid in sub_out for cid in ids):
+                continue
+            en_list = [str(c.get("en_clean") or c.get("text_en") or "") for c in group_cues]
+            zhs = [sub_out[cid] for cid in ids]
+            ok, _ = check_group_coherence(en_list, zhs, glossary_data=eff_glossary_src)
+            if not ok:
+                continue
+            boundary_en, boundary_zh = list(en_list), list(zhs)
+            if group.get("prev_group_zh"):
+                boundary_en.insert(0, str(group.get("prev_group_en") or ""))
+                boundary_zh.insert(0, str(group["prev_group_zh"]))
+            if group.get("next_group_zh"):
+                boundary_en.append(str(group.get("next_group_en") or ""))
+                boundary_zh.append(str(group["next_group_zh"]))
+            if check_adjacent_cue_coherence(boundary_en, boundary_zh)[0]:
+                accepted.update(zip(ids, zhs))
+        return accepted
 
     cap = max_cues_per_batch if max_cues_per_batch is not None else resolve_stage_params(tier2_config, "batch_group_rewrite").max_cues_per_batch
     batches = _pack_groups_for_tier2(flagged_groups, cap)
     merged: dict[int, str] = {}
     for batch in batches:
         merged.update(_run_group_subbatch(batch))
+
+    # Simultaneous candidates in different groups/batches must not introduce
+    # a new collision that neither group's original neighbor context contained.
+    flattened = [(group, c) for group in flagged_groups for c in (group.get("cues") or [])]
+    rejected_ids: set[int] = set()
+    for (left_group, left), (right_group, right) in zip(flattened, flattened[1:]):
+        if left_group is right_group:
+            continue
+        if int(right["id"]) != int(left["id"]) + 1:
+            continue
+        en_pair = [str(c.get("en_clean") or c.get("text_en") or "") for c in (left, right)]
+        zh_pair = [merged.get(int(c["id"]), str(c.get("zh_current") or c.get("zh_initial") or "")) for c in (left, right)]
+        if not check_adjacent_cue_coherence(en_pair, zh_pair)[0]:
+            rejected_ids.update(int(c["id"]) for g in (left_group, right_group) for c in g.get("cues") or [])
+    merged = {cid: text for cid, text in merged.items() if cid not in rejected_ids}
 
     if not merged and last_leaf_err is not None:
         raise last_leaf_err
@@ -2824,6 +3065,7 @@ def rewrite_cue_for_timing(
 原英文：{text_en}
 当前偏短译文：{zh_initial}"""
 
+    prompt += f"\n{_ADJACENT_CUE_RULE}\n{_GENERIC_CONCEPT_RULE}"
     cfg = fallback_config if fallback_config is not None else LLMConfig(model=HOMURA_MODEL)
     raw = _call_llm_api(
         prompt,

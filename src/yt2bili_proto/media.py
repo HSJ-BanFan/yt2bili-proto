@@ -16,6 +16,7 @@ from typing import Any
 
 import numpy as np
 
+from .publish import export_publish_package
 from .utils import (
     ensure_dir,
     ffprobe_media,
@@ -1343,6 +1344,7 @@ def stitch_chunks(
     v_dur = media_info.get("video_duration_ms")
     a_dur = media_info.get("audio_duration_ms")
     av_delta_ms = abs(int(v_dur) - int(a_dur)) if (v_dur is not None and a_dur is not None) else None
+    publish_package = export_publish_package(job_dir, [p.parent.name for p in ready])
 
     write_json(
         job_dir / "stitch_report.json",
@@ -1359,6 +1361,9 @@ def stitch_chunks(
             "bgm_modes_seen": sorted(bgm_modes_seen),
             "bgm_mode_consistent": bgm_mode_consistent,
             "bgm_consistency_warning": bgm_consistency_warning,
+            "publish_package": str(job_dir / "publish_package.json"),
+            "publish_consistent": publish_package["consistent"],
+            "publish_validation_complete": publish_package["validation_complete"],
         },
     )
     return out_path
