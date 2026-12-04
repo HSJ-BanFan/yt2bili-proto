@@ -20,3 +20,8 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/yt2bili_proto"]
+
+[dependency-groups]
+dev = [
+    "pillow>=10",
+]

@@ -2,6 +2,7 @@
 
 from .manifest import JobManifest, StageSpec, StageState, input_fingerprint
 from .timeline import map_source_ms_to_stitched_ms, synthesize_timeline_map_from_job
+from .publish_flow import build_agent_context_pack, publish_prepare, publish_validate, publish
 from .registries import (
     PluginRegistry,
     TTSProvider,
@@ -21,6 +22,10 @@ __all__ = [
     "input_fingerprint",
     "map_source_ms_to_stitched_ms",
     "synthesize_timeline_map_from_job",
+    "build_agent_context_pack",
+    "publish_prepare",
+    "publish_validate",
+    "publish",
 ]
 __all__ += [
     "PluginRegistry",
