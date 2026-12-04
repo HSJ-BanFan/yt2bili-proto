@@ -162,6 +162,16 @@ def _resolve_target_pack_and_path(
     return GlossaryPack(name=ref), proj_candidate
 
 
+def _is_untouched_pack_entry(ent: dict[str, Any]) -> bool:
+    """Return True when a Job entry is an untouched seed from a mounted Glossary Pack."""
+    if bool(ent.get("human_locked") or ent.get("manual_override")):
+        return False
+    origin = str(ent.get("origin") or "").strip().lower()
+    if origin in ("manual", "human"):
+        return False
+    return bool(ent.get("pack_locked")) or origin.startswith("pack:")
+
+
 def plan_glossary_promotion(
     glossary_or_path: dict[str, Any] | str | Path,
     target_pack: str | Path,
@@ -215,6 +225,22 @@ def plan_glossary_promotion(
         src_norm = _norm_term_key(src)
         alias_norms = {_norm_term_key(a) for a in (ent.get("aliases") or []) if str(a).strip()}
         if filter_keys is not None and src_norm not in filter_keys and not (alias_norms & filter_keys):
+            continue
+
+        if filter_keys is None and _is_untouched_pack_entry(ent):
+            if src_norm in target_by_norm:
+                existing = target_by_norm[src_norm]
+                tgt_chk = _clean_glossary_value(str(ent["target"]))
+                note_chk = _clamp_term_note(str(ent.get("note") or ""))
+                pol_chk = str(ent.get("policy") or _infer_term_policy(src, tgt_chk, note_chk))
+                if pol_chk == "keep_with_note" and not note_chk:
+                    pol_chk = "keep"
+                if (
+                    _norm_term_key(tgt_chk) == _norm_term_key(existing.target)
+                    and pol_chk == existing.policy
+                    and ((not note_chk) or note_chk == existing.note)
+                ):
+                    unchanged.append(src)
             continue
 
         if str(ent.get("status") or "confirmed") != "confirmed":

@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from yt2bili_proto.cover.spec import TEMPLATES as COVER_TEMPLATES
+from yt2bili_proto.pipeline.publish_flow import _TEMPLATE_ALIASES as COVER_TEMPLATE_ALIASES
 from yt2bili_proto.profiles import (
     AudioProfileConfig, ChannelConfig, ChannelsConfig, CoverProfileConfig,
     ProfileConfigError, PublishDefaultsConfig, StyleProfile, SubtitleProfileConfig,
@@ -44,6 +46,7 @@ def test_builtin_toml_matches_embedded_wheel_default(name, tmp_path):
     assert file_profile.source_path == str((ROOT / "profiles" / f"{name}.toml").resolve())
     assert embedded.name == name
     assert embedded.audio.to_audio_mix_config().preset == embedded.audio.preset
+    assert embedded.cover.template in (COVER_TEMPLATES | set(COVER_TEMPLATE_ALIASES))
     assert set(asdict(embedded)).isdisjoint({"cookie_file", "channel", "copyright", "visibility_gate"})
 
 
@@ -60,6 +63,7 @@ def test_genre_requirements():
     assert gaming.glossary_packs == ("base", "gamedev_godot", "gaming_acg")
     assert (gaming.tts.voice, gaming.tts.rate) == ("lively", "+4%")
     assert gaming.subtitle.enable_term_notes and gaming.subtitle.note_anchor == "top_left"
+    assert gaming.cover.template == "keyframe_gradient_banner"
     assert gaming.publish_defaults.default_tid == 17
     science = profiles["science_explainer"]
     assert science.glossary_packs == ("base",)

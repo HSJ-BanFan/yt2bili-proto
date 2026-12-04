@@ -49,7 +49,7 @@ few_shot_examples = [{ en = "We wired a custom shader onto the TileMapLayer.", z
 
 [cover]
 backend = "html_playwright"
-template = "gaming_showcase"
+template = "keyframe_gradient_banner"
 badge_text = "中配精译"
 safe_center_4_3 = true
 keyframe_strategy = "peak_action"

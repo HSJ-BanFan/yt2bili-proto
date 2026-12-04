@@ -527,7 +527,7 @@ _BUILTIN_PROFILE_DATA: dict[str, dict[str, Any]] = {
                  "disfluency_policy": "dissolve",
                  "rules": ["引擎节点、代码类名与硬核机制名保持准确。", "游戏行话按中文玩家自然习惯表达，不生硬直译。", "保留帧率、数值与版本信息，不凭空夸大效果。"],
                  "few_shot_examples": [{"en": "We wired a custom shader onto the TileMapLayer.", "zh": "我们给 TileMapLayer 挂上了一套自定义着色器。"}]},
-        "cover": {"backend": "html_playwright", "template": "gaming_showcase", "badge_text": "中配精译",
+        "cover": {"backend": "html_playwright", "template": "keyframe_gradient_banner", "badge_text": "中配精译",
                   "safe_center_4_3": True, "keyframe_strategy": "peak_action"},
         "publish_defaults": {"default_tid": 17, "default_human_type2": 1011,
                              "title_angles": ["核心玩法机制", "开发巧思", "实机亮点"],

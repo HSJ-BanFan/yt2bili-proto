@@ -16,6 +16,7 @@ from yt2bili_proto.glossary import (
     base_keep_acronyms,
     base_keep_terms,
     compose_glossary_packs,
+    compute_glossary_fingerprint,
     ensure_glossary_schema,
     list_available_glossary_packs,
     load_glossary_pack,
@@ -371,6 +372,129 @@ def test_glossary_promotion_dry_run_conflicts_and_atomic_apply(tmp_path: Path) -
     conflict_plan = plan_glossary_promotion(job_glossary, "indie_dev", terms=["hitbox"], project_root=proj)
     apply_glossary_promotion(conflict_plan, allow_conflicts=True)
     assert {e.source: e.target for e in load_glossary_pack(target_pack).entries}["hitbox"] == "判定框"
+
+
+def test_multipack_promotion_skips_untouched_sibling_pack_entries_unless_explicitly_named(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "proj"
+    (proj / "glossaries").mkdir(parents=True)
+
+    # Seed a gaming_commentary Job (base + gamedev_godot + gaming_acg), then add 2 Job-specific terms
+    job_gd = seed_glossary_from_packs(
+        {},
+        packs=("base", "gamedev_godot", "gaming_acg"),
+        project_root=proj,
+        user_config_dir=tmp_path / "user",
+        hermetic=True,
+    )
+    job_gd["glossary"]["coyote time"] = "土狼时间"
+    job_gd["term_entries"]["coyote time"] = {
+        "source": "coyote time",
+        "target": "土狼时间",
+        "policy": "translate",
+        "strictness": "hard",
+        "status": "confirmed",
+        "first_chunk": "pass0",
+        "origin": "llm",
+    }
+    job_gd["glossary"]["hitstop"] = "顿帧"
+    job_gd["term_entries"]["hitstop"] = {
+        "source": "hitstop",
+        "target": "顿帧",
+        "policy": "translate",
+        "strictness": "soft",
+        "status": "confirmed",
+        "origin": "manual",
+    }
+    ensure_glossary_schema(job_gd)
+
+    # 1. Promoting to "local" with terms=None ONLY promotes the 2 Job-discovered/manual terms,
+    #    never dumping the 39+ gamedev_godot / gaming_acg / base pack entries!
+    local_plan = plan_glossary_promotion(job_gd, "local", project_root=proj)
+    assert {item.source for item in local_plan.additions} == {"coyote time", "hitstop"}
+    assert not local_plan.conflicts
+
+    # 2. Promoting to a copy of gaming_acg with terms=None also excludes gamedev_godot entries!
+    acg_copy = proj / "glossaries" / "gaming_acg.toml"
+    acg_copy.write_bytes((ROOT / "glossaries" / "gaming_acg.toml").read_bytes())
+    acg_plan = plan_glossary_promotion(job_gd, "gaming_acg", project_root=proj)
+    assert {item.source for item in acg_plan.additions} == {"coyote time", "hitstop"}
+    assert "TileMapLayer" not in {item.source for item in acg_plan.additions}
+    assert "roguelike" in acg_plan.unchanged
+    assert not acg_plan.conflicts
+
+    # 3. Explicitly requesting a pack-seeded term via --terms=["TileMapLayer"] still honors it!
+    explicit_plan = plan_glossary_promotion(
+        job_gd,
+        "local",
+        terms=["TileMapLayer", "hitstop"],
+        project_root=proj,
+    )
+    assert {item.source for item in explicit_plan.additions} == {"TileMapLayer", "hitstop"}
+
+
+def test_frozen_pass0_glossary_persists_newly_seeded_packs_to_disk(tmp_path: Path) -> None:
+    gpath = tmp_path / "glossary.json"
+    chunk = {"chunk_id": "chunk_000", "chunk_index": 0, "title": "Intro"}
+    initial = ensure_glossary_schema(
+        {
+            "schema_version": 2,
+            "revision": 1,
+            "scope": "global_pass0",
+            "frozen": True,
+            "frozen_range": {"from_chunk": 0, "to_chunk": 0, "chunk_ids": ["chunk_000"]},
+            "glossary": {"coyote time": "土狼时间"},
+            "term_entries": {
+                "coyote time": {
+                    "source": "coyote time",
+                    "target": "土狼时间",
+                    "policy": "translate",
+                    "status": "confirmed",
+                    "origin": "llm",
+                }
+            },
+        }
+    )
+    gpath.write_text(json.dumps(initial, ensure_ascii=False), encoding="utf-8")
+
+    # Calling build_global_pass0_glossary on an already-frozen file with newly supplied glossary_packs
+    # must merge the packs AND persist the updated glossary.json to disk without invoking the LLM.
+    transport = RecordingTransport(lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("LLM must not be called")))
+    loaded = build_global_pass0_glossary(
+        [(chunk, [{"id": 1, "text_en": "Configure TileMapLayer."}])],
+        meta={"title": "Demo"},
+        glossary_path=gpath,
+        glossary_packs=("base", "gamedev_godot"),
+        project_root=tmp_path / "empty_proj",
+        user_config_dir=tmp_path / "empty_user",
+        hermetic=True,
+        llm_config=CFG,
+        llm_client=transport,
+    )
+    assert transport.calls == []
+    persisted = json.loads(gpath.read_text(encoding="utf-8"))
+    assert persisted["glossary"]["TileMapLayer"] == "TileMapLayer"
+    assert persisted["glossary"]["shader"] == "着色器"
+    assert persisted["glossary"]["coyote time"] == "土狼时间"
+    assert persisted["revision"] == 2
+    assert persisted["glossary_packs"] == ["base", "gamedev_godot"]
+    assert compute_glossary_fingerprint(persisted) == compute_glossary_fingerprint(loaded)
+
+    # Second call with identical packs is idempotent (does not bump revision again)
+    loaded_again = build_global_pass0_glossary(
+        [(chunk, [{"id": 1, "text_en": "Configure TileMapLayer."}])],
+        meta={"title": "Demo"},
+        glossary_path=gpath,
+        glossary_packs=("base", "gamedev_godot"),
+        project_root=tmp_path / "empty_proj",
+        user_config_dir=tmp_path / "empty_user",
+        hermetic=True,
+        llm_config=CFG,
+        llm_client=transport,
+    )
+    assert loaded_again["revision"] == 2
+    assert json.loads(gpath.read_text(encoding="utf-8"))["revision"] == 2
 
 
 @pytest.mark.parametrize(

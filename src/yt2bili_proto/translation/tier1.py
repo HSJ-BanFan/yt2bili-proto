@@ -203,6 +203,7 @@ def build_global_pass0_glossary(
         loaded = ensure_glossary_schema(read_json(glossary_path))
         if is_glossary_frozen_for_range(loaded, target_chunk_objs or None):
             if glossary_packs is not None or extra_glossary_packs is not None:
+                before = json.dumps(loaded, sort_keys=True, ensure_ascii=False)
                 seed_glossary_from_packs(
                     loaded,
                     glossary_packs or (),
@@ -211,6 +212,10 @@ def build_global_pass0_glossary(
                     user_config_dir=user_config_dir,
                     hermetic=hermetic,
                 )
+                if json.dumps(loaded, sort_keys=True, ensure_ascii=False) != before:
+                    loaded["revision"] = int(loaded.get("revision") or 1) + 1
+                    ensure_glossary_schema(loaded)
+                    write_json(glossary_path, loaded)
             return loaded
         glossary_data = loaded
     else:
@@ -510,6 +515,7 @@ def extract_or_load_glossary(
     if glossary_path.exists() and not force:
         loaded = ensure_glossary_schema(read_json(glossary_path))
         if glossary_packs is not None or extra_glossary_packs is not None:
+            before = json.dumps(loaded, sort_keys=True, ensure_ascii=False)
             seed_glossary_from_packs(
                 loaded,
                 glossary_packs or (),
@@ -518,7 +524,10 @@ def extract_or_load_glossary(
                 user_config_dir=user_config_dir,
                 hermetic=hermetic,
             )
-            write_json(glossary_path, loaded)
+            if json.dumps(loaded, sort_keys=True, ensure_ascii=False) != before:
+                loaded["revision"] = int(loaded.get("revision") or 1) + 1
+                ensure_glossary_schema(loaded)
+                write_json(glossary_path, loaded)
         return loaded
 
     cfg = llm_config or resolve_llm_config()
