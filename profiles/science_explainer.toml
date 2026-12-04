@@ -1,6 +1,7 @@
 name = "science_explainer"
 version = "1.0"
 description = "以清晰因果关系和准确概念为主的科普讲解。"
+glossary_packs = ["base"]
 
 [tts]
 provider = "edge"

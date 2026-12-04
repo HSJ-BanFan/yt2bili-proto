@@ -1,7 +1,8 @@
 # Account-independent production style; Channel policy belongs in local config.
 name = "tech_walkthrough"
 version = "1.0"
-description = "Matt Pocock 风格的技术演示与软件工程讲解。"
+description = "清晰自然的技术演示、代码实战与软件工程讲解。"
+glossary_packs = ["base", "ai_coding"]
 
 [tts]
 provider = "edge"

@@ -21,3 +21,4 @@ jobs/
 .scratch/
 yt2bili.toml
 yt2bili.local.toml
+glossaries/local.toml

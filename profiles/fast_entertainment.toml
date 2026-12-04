@@ -1,6 +1,7 @@
 name = "fast_entertainment"
 version = "1.0"
 description = "节奏明快、短句有力的娱乐视频。"
+glossary_packs = ["base"]
 
 [tts]
 provider = "edge"

@@ -1,6 +1,7 @@
 name = "podcast_interview"
 version = "1.0"
 description = "保留对谈节奏与说话者差异的播客访谈。"
+glossary_packs = ["base"]
 
 [tts]
 provider = "edge"

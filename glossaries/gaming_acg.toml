@@ -1,0 +1,58 @@
+# Built-in Gaming & ACG Community Glossary Pack.
+name = "gaming_acg"
+version = "1.0"
+description = "网游机制、新游实机与二次元社区高频术语"
+
+keep = [
+  "PVE",
+  "PVP",
+  "RPG",
+  "JRPG",
+  "ARPG",
+  "MMO",
+  "MMORPG",
+  "MOBA",
+  "DPS",
+  "AOE",
+  "DOT",
+  "CD",
+  "HP",
+  "MP",
+  "XP",
+  "UI",
+  "HUD",
+  "DLC",
+  "MOD",
+  "BOSS",
+  "CG",
+  "CV",
+  "BGM",
+  "OST",
+  "OP",
+  "ED",
+  "PV",
+  "GG",
+]
+
+[keep_with_note]
+"roguelike" = { note = "随机地图与永久死亡玩法品类", aliases = ["rogue-like"] }
+"roguelite" = { note = "带局外成长继承的轻度肉鸽玩法", aliases = ["rogue-lite"] }
+"metroidvania" = { note = "银河恶魔城式箱庭探索玩法" }
+"soulslike" = { note = "类魂高难度动作角色扮演玩法", aliases = ["souls-like"] }
+
+[translate]
+"cooldown" = { target = "冷却", strictness = "soft", aliases = ["cooldowns"] }
+"skill tree" = { target = "技能树", strictness = "hard", aliases = ["skill trees"] }
+"boss fight" = { target = "Boss战", strictness = "hard", aliases = ["boss fights", "boss battle"] }
+"open world" = { target = "开放世界", strictness = "hard" }
+"early access" = { target = "抢先体验", strictness = "hard" }
+"battle pass" = { target = "通行证", strictness = "hard" }
+"gacha" = { target = "抽卡", strictness = "hard" }
+"loot" = { target = "战利品", strictness = "soft" }
+"aggro" = { target = "仇恨", strictness = "soft" }
+"stamina" = { target = "耐力", strictness = "soft" }
+"cutscene" = { target = "过场动画", strictness = "hard", aliases = ["cutscenes"] }
+"speedrun" = { target = "速通", strictness = "hard", aliases = ["speedruns", "speedrunning"] }
+"new game plus" = { target = "二周目", strictness = "hard", aliases = ["NG+"] }
+"nerf" = { target = "削弱", strictness = "soft", aliases = ["nerfed"] }
+"buff" = { target = "加强", strictness = "soft", aliases = ["buffed"] }

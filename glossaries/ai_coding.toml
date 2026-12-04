@@ -1,0 +1,38 @@
+# Built-in AI & Software Engineering Glossary Pack.
+name = "ai_coding"
+version = "1.0"
+description = "AI、Agent、大模型应用与现代软件工程核心词本"
+
+keep = [
+  "RAG",
+  "LoRA",
+  "VRAM",
+  "CUDA",
+  "ONNX",
+  "Token",
+  "Agent",
+  "Prompt",
+]
+
+[keep_with_note]
+"AGENTS.md" = { note = "仓库级 AI 协作规范文件" }
+"CLAUDE.md" = { note = "项目级 AI 上下文说明文件" }
+"SKILL.md" = { note = "可复用 AI 技能指令文件" }
+"worktree" = { note = "Git 多分支独立工作目录", aliases = ["git worktree", "worktrees"] }
+"MCP server" = { note = "模型上下文协议工具服务", aliases = ["MCP servers"] }
+
+[translate]
+"context window" = { target = "上下文窗口", strictness = "hard", aliases = ["context windows"] }
+"system prompt" = { target = "系统提示词", strictness = "hard", aliases = ["system prompts"] }
+"sub-agent" = { target = "子助手", strictness = "hard", aliases = ["subagent", "sub agent", "sub-agents", "subagents"] }
+"data model" = { target = "数据模型", strictness = "hard", aliases = ["data models"] }
+"clean context" = { target = "干净的上下文", strictness = "hard" }
+"fine-tuning" = { target = "微调", strictness = "hard", aliases = ["fine tuning"] }
+"codebase" = { target = "代码库", strictness = "soft", aliases = ["codebases"] }
+"refactor" = { target = "重构", strictness = "soft", aliases = ["refactoring"] }
+"hallucination" = { target = "幻觉", strictness = "soft", aliases = ["hallucinations"] }
+"guardrail" = { target = "护栏", strictness = "soft", aliases = ["guardrails"] }
+"workflow" = { target = "工作流", strictness = "soft", aliases = ["workflows"] }
+"checkpoint" = { target = "检查点", strictness = "soft", aliases = ["checkpoints"] }
+"latency" = { target = "延迟", strictness = "soft" }
+"throughput" = { target = "吞吐量", strictness = "soft" }
