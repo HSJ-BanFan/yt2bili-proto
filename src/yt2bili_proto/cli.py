@@ -51,9 +51,12 @@ from .translator import (
     LLMCallTracker,
     LLMConfig,
     VOICE_SPEECH_RATE_SPS,
+    build_global_pass0_glossary,
+    compute_glossary_fingerprint,
     enrich_chunk_glossary_before_translate,
     ensure_glossary_schema,
     extract_or_load_glossary,
+    is_glossary_frozen_for_range,
     load_story_context,
     reflect_polish_cues,
     resolve_llm_config,
@@ -207,15 +210,10 @@ def _is_chunk_completed(
     both_subs: bool,
     expected_chunk: dict[str, Any] | None = None,
     expected_bgm_mode: str | None = None,
+    expected_glossary_fingerprint: str | None = None,
+    no_sub: bool = False,
 ) -> bool:
-    """Check whether a chunk has valid rendered MP4(s), matching boundaries, and a clean sync_report."""
-    sub_mp4 = chunk_dir / "output_dub_sub.mp4"
-    if not (sub_mp4.exists() and sub_mp4.stat().st_size > 50_000):
-        return False
-    if both_subs:
-        bi_mp4 = chunk_dir / "output_dub_bilingual.mp4"
-        if not (bi_mp4.exists() and bi_mp4.stat().st_size > 50_000):
-            return False
+    """Check whether a chunk has valid rendered MP4(s), matching boundaries, glossary fingerprint, and a clean sync_report."""
     report_path = chunk_dir / "sync_report.json"
     if not report_path.exists():
         return False
@@ -223,12 +221,23 @@ def _is_chunk_completed(
         rep = read_json(report_path)
         if not isinstance(rep, dict):
             return False
+        from .subtitle_variants import chunk_output_for_variant
+
+        variants = (["none"] if no_sub else ["zh_single", "bilingual"] if both_subs
+                    else ["bilingual" if bilingual else "zh_single"])
+        for variant in variants:
+            output = chunk_output_for_variant(chunk_dir, variant, rep)
+            if output is None or output.stat().st_size <= 50_000:
+                return False
         if expected_chunk is not None:
             rep_ch = rep.get("chunk") or {}
             if (
                 int(rep_ch.get("source_start_ms", -1)) != int(expected_chunk["source_start_ms"])
                 or int(rep_ch.get("source_end_ms", -1)) != int(expected_chunk["source_end_ms"])
             ):
+                return False
+        if expected_glossary_fingerprint:
+            if str(rep.get("glossary_fingerprint") or "") != str(expected_glossary_fingerprint):
                 return False
         sm = rep.get("sync_metrics")
         if not isinstance(sm, dict):
@@ -237,8 +246,6 @@ def _is_chunk_completed(
             return False
         cfg = rep.get("config") or {}
         if expected_bgm_mode is not None and cfg.get("bgm_mode") != expected_bgm_mode:
-            return False
-        if not both_subs and bilingual and not bool(cfg.get("bilingual", False)):
             return False
         return True
     except Exception:
@@ -315,6 +322,7 @@ def cmd_plan(args: argparse.Namespace) -> dict[str, Any]:
             "safe": sum(1 for b in boundary_report if b.get("status") != "needs_review"),
             "needs_review": sum(1 for b in boundary_report if b.get("status") == "needs_review"),
             "visual_cut_aligned": sum(1 for b in boundary_report if b.get("visual_cut_aligned")),
+            "stage2_expanded": sum(1 for b in boundary_report if b.get("search_stage") == 2),
         }
         if boundary_report
         else None,
@@ -364,6 +372,8 @@ def _dub_mix_and_render(
     audio_config: AudioMixConfig | None = None,
     audio_consistency: str = "global",
     effective_bgm_mode_override: str | None = None,
+    tier1_term_repairs: list[dict[str, Any]] | None = None,
+    no_sub: bool = False,
 ) -> dict[str, Any]:
     actual_dur_ms = int(src_info["duration_ms"])
     resolved_voice = resolve_voice(voice)
@@ -613,31 +623,50 @@ def _dub_mix_and_render(
             annotated_map = {}
     prior_annotated_terms = {k for k, idx in annotated_map.items() if idx < cur_chunk_idx}
 
-    def _persist_annotated_terms(notes_file: Path) -> list[dict[str, Any]]:
+    def _persist_annotated_terms(notes_file: Path | None) -> list[dict[str, Any]]:
+        nonlocal annotated_map
         notes_list: list[dict[str, Any]] = []
-        if notes_file.exists():
+        if notes_file is not None and notes_file.exists():
             try:
                 loaded = read_json(notes_file)
                 if isinstance(loaded, list):
                     notes_list = loaded
             except Exception:
                 notes_list = []
+        cleaned_map = {k: idx for k, idx in annotated_map.items() if idx != cur_chunk_idx}
+        updated = len(cleaned_map) != len(annotated_map)
         if enable_term_notes and notes_list:
             from .translator import _norm_term_key
 
-            updated = False
             for ann in notes_list:
                 nk = _norm_term_key(str(ann.get("source") or ann.get("term") or ""))
-                if nk and (nk not in annotated_map or cur_chunk_idx < annotated_map[nk]):
-                    annotated_map[nk] = cur_chunk_idx
+                if nk and (nk not in cleaned_map or cur_chunk_idx < cleaned_map[nk]):
+                    cleaned_map[nk] = cur_chunk_idx
                     updated = True
-            if updated:
-                write_json(annotated_terms_path, annotated_map)
+        annotated_map = cleaned_map
+        if updated:
+            write_json(annotated_terms_path, annotated_map)
         return notes_list
 
     term_notes: list[dict[str, Any]] = []
 
-    if both_subs:
+    if no_sub:
+        _log("Rendering clean dubbed chunk MP4 ...")
+        srt_path = ass_path = None
+        _persist_annotated_terms(None)
+        clean_mp4, sub_mp4 = render_chunk_outputs(
+            source_video=source_video, mix_wav=mix_wav, ass_path=None,
+            chunk_dir=chunk_dir, video_encoder=video_encoder,
+        )
+        report, review_path = verify_and_build_review_html(
+            meta=meta, chunk=chunk, glossary_data=glossary_data, synced_cues=synced_cues,
+            source_video=source_video, clean_mp4=clean_mp4, sub_mp4=sub_mp4,
+            chunk_dir=chunk_dir, bgm_mode=effective_bgm_mode, voice=resolved_voice,
+            asr_model=asr_model, subtitle_cards=[], term_annotations=[], bgm_profile=bgm_profile,
+            llm_usage=llm_usage, video_encoder=encoder_label, audio_config=audio_metadata,
+            tier1_term_repairs=tier1_term_repairs, subtitle_variant="none",
+        )
+    elif both_subs:
         _log("Generating strict 1-line ZH and strict 2-line bilingual subtitles & rendering both MP4s ...")
         srt_path, ass_path, cards_zh = generate_subtitles(
             synced_cues,
@@ -704,6 +733,7 @@ def _dub_mix_and_render(
             llm_usage=llm_usage,
             video_encoder=encoder_label,
             audio_config=audio_metadata,
+            tier1_term_repairs=tier1_term_repairs,
         )
     else:
         mode_lbl = "strict 2-line bilingual" if bilingual else "strict 1-line ZH"
@@ -715,19 +745,19 @@ def _dub_mix_and_render(
             video_height=src_info["height"],
             bilingual=bilingual,
             sub_box=sub_box,
-            output_stem="subtitles",
+            output_stem="subtitles_bilingual" if bilingual else "subtitles",
             glossary_data=glossary_data,
             enable_term_notes=enable_term_notes,
             already_annotated_terms=prior_annotated_terms,
             chunk_duration_ms=actual_dur_ms,
         )
-        term_notes = _persist_annotated_terms(chunk_dir / "subtitles_notes.json")
+        term_notes = _persist_annotated_terms(chunk_dir / ("subtitles_bilingual_notes.json" if bilingual else "subtitles_notes.json"))
         clean_mp4, sub_mp4 = render_chunk_outputs(
             source_video=source_video,
             mix_wav=mix_wav,
             ass_path=ass_path,
             chunk_dir=chunk_dir,
-            sub_filename="output_dub_sub.mp4",
+            sub_filename="output_dub_bilingual.mp4" if bilingual else "output_dub_sub.mp4",
             skip_clean=False,
             video_encoder=video_encoder,
         )
@@ -751,14 +781,16 @@ def _dub_mix_and_render(
             llm_usage=llm_usage,
             video_encoder=encoder_label,
             audio_config=audio_metadata,
+            tier1_term_repairs=tier1_term_repairs,
         )
 
     outputs: dict[str, Any] = {
         "source_mp4": str(source_video),
         "clean_mp4": str(clean_mp4),
         "sub_mp4": str(sub_mp4),
-        "srt": str(srt_path),
-        "ass": str(ass_path),
+        "srt": str(srt_path) if srt_path is not None else None,
+        "ass": str(ass_path) if ass_path is not None else None,
+        "subtitle_variant": "none" if no_sub else "bilingual" if bilingual and not both_subs else "zh_single",
         "cues_editable": str(editable_path),
         "bgm_profile": str(chunk_dir / "bgm_profile.json") if bgm_profile is not None else None,
         "sync_report": str(chunk_dir / "sync_report.json"),
@@ -911,11 +943,13 @@ def _prepare_chunk_stage(
             existing_glossary = read_json(glossary_path)
         except Exception:
             existing_glossary = None
+    asr_words_path = chunk_dir / "asr_words.json"
+    had_cached_asr = asr_words_path.exists()
     init_prompt = build_asr_initial_prompt(meta, chunk, existing_glossary)
     _log(f"[{cid}] 3/8 Running ASR (engine={asr_engine}, whisper_model={asr_model}, device={asr_device}) ...")
     asr_data = transcribe_chunk_auto(
         wav_16k,
-        chunk_dir / "asr_words.json",
+        asr_words_path,
         engine=asr_engine,
         model_size=asr_model,
         language=meta.get("language") or "en",
@@ -929,22 +963,46 @@ def _prepare_chunk_stage(
     )
 
     # 4. Global DP semantic-prosodic cues + 10ms acoustic RMS edge tightening + BGM energy profiling
-    cues = build_canonical_cues(
-        asr_data,
-        chunk_duration_ms=actual_dur_ms,
-        scene_cuts_ms=scenes,
-        wav_16k=wav_16k,
-    )
-    write_json(chunk_dir / "cues.json", cues)
-    _log(f"[{cid}] 4/8 Built {len(cues)} DP-segmented semantic cues (acoustic edge tightened + word timestamps)")
+    cues_path = chunk_dir / "cues.json"
+    bgm_path = chunk_dir / "bgm_profile.json"
+    reused_cues = False
+    cues: list[dict[str, Any]] = []
+    bgm_profile: dict[str, Any] = {}
+    if had_cached_asr and cues_path.exists() and bgm_path.exists():
+        try:
+            cand_cues = read_json(cues_path)
+            cand_bgm = read_json(bgm_path)
+            if (
+                isinstance(cand_cues, list)
+                and cand_cues
+                and isinstance(cand_cues[0], dict)
+                and "sentence_id" in cand_cues[0]
+                and isinstance(cand_bgm, dict)
+            ):
+                cues = cand_cues
+                bgm_profile = cand_bgm
+                reused_cues = True
+                _log(f"[{cid}] 4/8 Reusing cached cues.json ({len(cues)} cues) & bgm_profile.json")
+        except Exception:
+            reused_cues = False
 
-    speech_spans = [(int(c["start_ms"]), int(c["end_ms"])) for c in cues]
-    bgm_profile = detect_bgm_profile(wav_16k, speech_spans)
-    write_json(chunk_dir / "bgm_profile.json", bgm_profile)
-    _log(
-        f"[{cid}]     BGM profile: bg={bgm_profile['bg_rms_db']} dBFS, speech={bgm_profile['speech_rms_db']} dBFS, "
-        f"ratio={bgm_profile['bg_to_speech_db']} dB -> recommended={bgm_profile['recommended_mode']}"
-    )
+    if not reused_cues:
+        cues = build_canonical_cues(
+            asr_data,
+            chunk_duration_ms=actual_dur_ms,
+            scene_cuts_ms=scenes,
+            wav_16k=wav_16k,
+        )
+        write_json(cues_path, cues)
+        _log(f"[{cid}] 4/8 Built {len(cues)} DP-segmented semantic cues (acoustic edge tightened + word timestamps)")
+
+        speech_spans = [(int(c["start_ms"]), int(c["end_ms"])) for c in cues]
+        bgm_profile = detect_bgm_profile(wav_16k, speech_spans)
+        write_json(bgm_path, bgm_profile)
+        _log(
+            f"[{cid}]     BGM profile: bg={bgm_profile['bg_rms_db']} dBFS, speech={bgm_profile['speech_rms_db']} dBFS, "
+            f"ratio={bgm_profile['bg_to_speech_db']} dB -> recommended={bgm_profile['recommended_mode']}"
+        )
 
     return {
         "chunk_dir": chunk_dir,
@@ -987,6 +1045,8 @@ def _execute_chunk_stage(
     audio_config: AudioMixConfig | None = None,
     audio_consistency: str = "global",
     effective_bgm_mode_override: str | None = None,
+    tier1_term_repairs: list[dict[str, Any]] | None = None,
+    no_sub: bool = False,
 ) -> dict[str, Any]:
     """Steps 5-8 (glossary + living terms + 2-layer story memory -> sync dub -> mix -> render & review)."""
     cid = chunk["chunk_id"]
@@ -1020,21 +1080,27 @@ def _execute_chunk_stage(
     )
     ensure_glossary_schema(glossary_data)
 
-    # Pre-Block-1 domain term discovery & 3-way classification (keep_with_note / keep / translate)
-    pre_added = enrich_chunk_glossary_before_translate(
-        cues,
-        meta=meta,
-        chunk=chunk,
-        glossary_data=glossary_data,
-        glossary_path=glossary_path,
-        llm_config=cfg,
-        tracker=tracker,
-    )
-    if pre_added:
-        summary_terms = ", ".join(
-            f"{e['source']}->{e['target']}[{e['policy']}]" for e in pre_added[:8]
+    # Pre-Block-1 domain term discovery & 4-way classification (skipped when Pass-0 global glossary is frozen)
+    if bool(glossary_data.get("frozen")) and not force_glossary:
+        _log(
+            f"[{cid}]     Using frozen glossary ({len(glossary_data.get('glossary') or {})} terms, "
+            f"scope={glossary_data.get('scope')}); skipping pre-block enrichment"
         )
-        _log(f"[{cid}]     Pre-block glossary locked {len(pre_added)} new term(s): {summary_terms}")
+    else:
+        pre_added = enrich_chunk_glossary_before_translate(
+            cues,
+            meta=meta,
+            chunk=chunk,
+            glossary_data=glossary_data,
+            glossary_path=glossary_path,
+            llm_config=cfg,
+            tracker=tracker,
+        )
+        if pre_added:
+            summary_terms = ", ".join(
+                f"{e['source']}->{e['target']}[{e['policy']}]" for e in pre_added[:8]
+            )
+            _log(f"[{cid}]     Pre-block glossary locked {len(pre_added)} new term(s): {summary_terms}")
 
     story_state_path = job_dir / "story_state.json"
     cur_idx = int(chunk.get("chunk_index", 0))
@@ -1051,12 +1117,13 @@ def _execute_chunk_stage(
                 break
 
     voice_sps = VOICE_SPEECH_RATE_SPS.get(resolve_voice(voice), 4.55)
+    translated_cues_path = chunk_dir / "translated_cues.json"
     translated_cues = translate_cues_in_blocks(
         cues,
         meta=meta,
         chunk=chunk,
         glossary_data=glossary_data,
-        out_path=chunk_dir / "translated_cues.json",
+        out_path=translated_cues_path,
         glossary_path=glossary_path,
         prev_context_cues=prev_ctx,
         video_premise=video_premise,
@@ -1066,6 +1133,17 @@ def _execute_chunk_stage(
         llm_config=cfg,
         tracker=tracker,
     )
+    tier1_term_repairs: list[dict[str, Any]] = []
+    if translated_cues_path.exists():
+        try:
+            tc_raw = read_json(translated_cues_path)
+            if isinstance(tc_raw, dict) and isinstance(tc_raw.get("tier1_term_repairs"), list):
+                tier1_term_repairs = list(tc_raw["tier1_term_repairs"])
+        except Exception:
+            tier1_term_repairs = []
+    if tier1_term_repairs:
+        accepted_rep = sum(1 for r in tier1_term_repairs if r.get("accepted", True))
+        _log(f"[{cid}]     Tier-1 deterministic terminology auto-repair: {accepted_rep}/{len(tier1_term_repairs)} group(s) repaired")
     if two_pass_reflect:
         polished_cues = reflect_polish_cues(
             translated_cues,
@@ -1122,6 +1200,8 @@ def _execute_chunk_stage(
         audio_config=audio_config,
         audio_consistency=audio_consistency,
         effective_bgm_mode_override=effective_bgm_mode_override,
+        tier1_term_repairs=tier1_term_repairs,
+        no_sub=no_sub,
     )
     asr_summary: dict[str, Any] = {
         "provider": asr_data.get("provider"),
@@ -1168,6 +1248,7 @@ def _run_single_chunk(
     audio_config: AudioMixConfig | None = None,
     audio_consistency: str = "global",
     effective_bgm_mode_override: str | None = None,
+    no_sub: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     _log(f"=== Running {chunk['chunk_id']} ({chunk['title']}) ===")
@@ -1205,6 +1286,7 @@ def _run_single_chunk(
         bgm_mode=bgm_mode,
         bilingual=bilingual,
         both_subs=both_subs,
+        no_sub=no_sub,
         sub_box=sub_box,
         force_glossary=force_glossary,
         llm_config=llm_config,
@@ -1245,6 +1327,7 @@ def cmd_run_chunk(args: argparse.Namespace, *, audio_config: AudioMixConfig | No
         audio_consistency=getattr(args, "audio_consistency", "global"),
         bilingual=args.bilingual,
         both_subs=args.both_subs,
+        no_sub=getattr(args, "no_sub", False),
         sub_box=args.sub_box,
         max_height=args.max_height,
         detect_scene_cuts=not args.no_scene_detect,
@@ -1284,14 +1367,44 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
         if effective_bgm_mode_override == "duck-original" and audio_cfg.orig_weight <= 0:
             effective_bgm_mode_override = "none"
 
+    # Two-Phase Pass-0 Global Glossary Blueprint (default-on for multi-chunk runs unless --no-global-glossary-pass)
+    use_global_pass0 = (not getattr(args, "no_global_glossary_pass", False)) and len(target_chunks) > 1
+    glossary_path = job_dir / "glossary.json"
+    existing_gd: dict[str, Any] | None = None
+    if glossary_path.exists():
+        try:
+            existing_gd = ensure_glossary_schema(read_json(glossary_path))
+        except Exception:
+            existing_gd = None
+
+    prev_glossary_fp = compute_glossary_fingerprint(existing_gd) if existing_gd is not None else None
+    prev_frozen_range = existing_gd.get("frozen_range") if existing_gd is not None else None
+    existing_frozen_covers = (
+        existing_gd is not None
+        and is_glossary_frozen_for_range(existing_gd, target_chunks)
+        and not args.force_glossary
+    )
+
+    if use_global_pass0 and existing_frozen_covers:
+        prelim_fp: str | None = prev_glossary_fp
+    elif not use_global_pass0 and not args.force_glossary and existing_gd is not None and bool(existing_gd.get("frozen")):
+        prelim_fp = prev_glossary_fp
+    elif args.force_glossary or use_global_pass0:
+        prelim_fp = "__pending_glossary_rebuild__"
+    else:
+        prelim_fp = None
+
     skip_flags: list[bool] = [
         (not args.force_rerun)
+        and (prelim_fp != "__pending_glossary_rebuild__")
         and _is_chunk_completed(
             job_dir / "chunks" / ch["chunk_id"],
             bilingual=args.bilingual,
             both_subs=args.both_subs,
+            no_sub=getattr(args, "no_sub", False),
             expected_chunk=ch,
             expected_bgm_mode=effective_bgm_mode_override,
+            expected_glossary_fingerprint=prelim_fp,
         )
         for ch in target_chunks
     ]
@@ -1333,12 +1446,128 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
                     job_dir / "chunks" / ch["chunk_id"],
                     bilingual=args.bilingual,
                     both_subs=args.both_subs,
+                    no_sub=getattr(args, "no_sub", False),
                     expected_chunk=ch,
                     expected_bgm_mode=effective_bgm_mode_override,
+                    expected_glossary_fingerprint=prelim_fp,
                 )
                 for ch, sk in zip(target_chunks, skip_flags)
             ]
             any_pending = any(not sk for sk in skip_flags)
+
+    prepped_by_pos: dict[int, dict[str, Any]] = {}
+    pass0_summary: dict[str, Any] | None = None
+    pass0_active = False
+    active_glossary_fp: str | None = prelim_fp if prelim_fp != "__pending_glossary_rebuild__" else None
+
+    if use_global_pass0:
+        if existing_frozen_covers and existing_gd is not None:
+            pass0_active = True
+            active_glossary_fp = prev_glossary_fp
+            _log(
+                f"[Pass-0] Reusing frozen global glossary ({len(existing_gd.get('glossary') or {})} terms, "
+                f"scope={existing_gd.get('scope')}, fp={active_glossary_fp})"
+            )
+            pass0_summary = {
+                "ran": False,
+                "reused_frozen": True,
+                "scope": existing_gd.get("scope"),
+                "frozen": bool(existing_gd.get("frozen")),
+                "term_count": len(existing_gd.get("glossary") or {}),
+                "frozen_range": existing_gd.get("frozen_range"),
+                "glossary_fingerprint": active_glossary_fp,
+            }
+        elif any_pending or args.force_glossary:
+            _log(
+                f"[Pass-0 Phase 1/2] Preparing media & local ASR across {len(target_chunks)} target chunk(s) "
+                f"(chunks {start}..{end}) ..."
+            )
+            for pos, ch in enumerate(target_chunks):
+                prepped_by_pos[pos] = _prepare_chunk_stage(
+                    job_dir,
+                    ch,
+                    meta=meta,
+                    asr_engine=args.asr_engine,
+                    asr_model=args.asr_model,
+                    asr_device=args.asr_device,
+                    max_height=args.max_height,
+                    detect_scene_cuts=not args.no_scene_detect,
+                    force_glossary=bool(args.force_glossary),
+                    full_source_path=full_source_path,
+                )
+
+            _log("[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ...")
+            pass0_tracker = LLMCallTracker()
+            pass0_gd = build_global_pass0_glossary(
+                [(ch, prepped_by_pos[pos]["cues"]) for pos, ch in enumerate(target_chunks)],
+                meta=meta,
+                glossary_path=glossary_path,
+                force=bool(args.force_glossary),
+                llm_config=llm_cfg,
+                tracker=pass0_tracker,
+                from_chunk=start,
+                to_chunk=end,
+            )
+            pass0_active = True
+            active_glossary_fp = compute_glossary_fingerprint(pass0_gd)
+            pass0_usage = pass0_tracker.summary()
+            _log(
+                f"[Pass-0] Froze glossary.json ({len(pass0_gd.get('glossary') or {})} terms, "
+                f"scope={pass0_gd.get('scope')}, fp={active_glossary_fp}, calls={pass0_usage['total_calls']})"
+            )
+            pass0_summary = {
+                "ran": True,
+                "reused_frozen": False,
+                "scope": pass0_gd.get("scope"),
+                "frozen": bool(pass0_gd.get("frozen")),
+                "term_count": len(pass0_gd.get("glossary") or {}),
+                "frozen_range": pass0_gd.get("frozen_range"),
+                "glossary_fingerprint": active_glossary_fp,
+                "llm_usage": pass0_usage,
+            }
+
+            # Refresh skip_flags AFTER active global glossary fingerprint is finalized
+            skip_flags = [
+                (not args.force_rerun)
+                and _is_chunk_completed(
+                    job_dir / "chunks" / ch["chunk_id"],
+                    bilingual=args.bilingual,
+                    both_subs=args.both_subs,
+                    no_sub=getattr(args, "no_sub", False),
+                    expected_chunk=ch,
+                    expected_glossary_fingerprint=active_glossary_fp,
+                    expected_bgm_mode=effective_bgm_mode_override,
+                )
+                for ch in target_chunks
+            ]
+
+            # Clean stale annotated_terms.json ownership when Pass-0 rebuilt/changed glossary
+            glossary_changed = (prev_glossary_fp != active_glossary_fp) or (
+                prev_frozen_range != pass0_gd.get("frozen_range")
+            )
+            annotated_terms_path = job_dir / "annotated_terms.json"
+            if glossary_changed and annotated_terms_path.exists():
+                try:
+                    raw_am = read_json(annotated_terms_path)
+                    if isinstance(raw_am, dict):
+                        rerun_indices = {
+                            int(ch.get("chunk_index", start + p_idx))
+                            for p_idx, ch in enumerate(target_chunks)
+                            if not skip_flags[p_idx]
+                        }
+                        cleaned_am = {
+                            str(k): int(v)
+                            for k, v in raw_am.items()
+                            if int(v) not in rerun_indices
+                        }
+                        if cleaned_am != raw_am:
+                            write_json(annotated_terms_path, cleaned_am)
+                            _log(
+                                f"[Pass-0] Cleaned stale annotated_terms.json entries for rerun chunks {sorted(rerun_indices)} "
+                                f"({len(raw_am)} -> {len(cleaned_am)})"
+                            )
+                except Exception:
+                    pass
 
     t_chunks = time.perf_counter()
     results: list[dict[str, Any]] = []
@@ -1354,7 +1583,10 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
         if not skip_flags[i]:
             nxt = i
 
-    executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if (use_prefetch and any_pending) else None
+    need_bg_prefetch = use_prefetch and any(
+        (not skip_flags[i]) and (i not in prepped_by_pos) for i in range(len(target_chunks))
+    )
+    executor: ThreadPoolExecutor | None = ThreadPoolExecutor(max_workers=1) if need_bg_prefetch else None
     prefetched_futures: dict[int, Future[dict[str, Any]]] = {}
 
     try:
@@ -1396,10 +1628,14 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
 
             t_ch = time.perf_counter()
             is_first_exec = executed_count == 0
-            chunk_force_glossary = bool(args.force_glossary and is_first_exec)
+            chunk_force_glossary = bool(args.force_glossary and is_first_exec and not pass0_active)
 
             _log(f"=== Running {cid} ({ch['title']}) ===")
-            if pos in prefetched_futures:
+            if pos in prepped_by_pos:
+                was_prefetched = False
+                prefetch_wait_s = 0.0
+                prep = prepped_by_pos.pop(pos)
+            elif pos in prefetched_futures:
                 was_prefetched = True
                 fut = prefetched_futures.pop(pos)
                 t_wait = time.perf_counter()
@@ -1442,7 +1678,12 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
             # submit chunk k+1's local slice + CPU ASR prefetch to the single background thread.
             next_pos = next_pending_after[pos]
             next_fut: Future[dict[str, Any]] | None = None
-            if executor is not None and next_pos is not None and next_pos not in prefetched_futures:
+            if (
+                executor is not None
+                and next_pos is not None
+                and next_pos not in prepped_by_pos
+                and next_pos not in prefetched_futures
+            ):
                 next_ch = target_chunks[next_pos]
                 _log(
                     f"[prefetch] Scheduling background prepare (slice + ASR) for {next_ch['chunk_id']} "
@@ -1486,6 +1727,7 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
                 effective_bgm_mode_override=effective_bgm_mode_override,
                 bilingual=args.bilingual,
                 both_subs=args.both_subs,
+                no_sub=getattr(args, "no_sub", False),
                 sub_box=args.sub_box,
                 force_glossary=chunk_force_glossary,
                 llm_config=llm_cfg,
@@ -1511,7 +1753,7 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
 
     chunks_elapsed_s = round(time.perf_counter() - t_chunks, 3)
     total_elapsed_s = round(time.perf_counter() - t_total, 3)
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "command": "run-all",
         "completed": len(results),
@@ -1523,6 +1765,9 @@ def cmd_run_all(args: argparse.Namespace, *, audio_config: AudioMixConfig | None
         "total_elapsed_s": total_elapsed_s,
         "results": results,
     }
+    if pass0_summary is not None:
+        out_payload["glossary_pass0"] = pass0_summary
+    return out_payload
 
 
 def cmd_re_render(args: argparse.Namespace, *, audio_config: AudioMixConfig | None = None) -> dict[str, Any]:
@@ -1577,6 +1822,15 @@ def cmd_re_render(args: argparse.Namespace, *, audio_config: AudioMixConfig | No
         msz = str(asr_raw.get("model_size") or "cached")
         asr_model = f"{prov}:{msz}" if prov else msz
 
+    tier1_term_repairs_rr: list[dict[str, Any]] = []
+    if translated_path.exists():
+        try:
+            tc_raw = read_json(translated_path)
+            if isinstance(tc_raw, dict) and isinstance(tc_raw.get("tier1_term_repairs"), list):
+                tier1_term_repairs_rr = list(tc_raw["tier1_term_repairs"])
+        except Exception:
+            tier1_term_repairs_rr = []
+
     _log(f"=== Re-rendering {chunk['chunk_id']} ({chunk['title']}) from cues_editable.json ===")
     audio_consistency = getattr(args, "audio_consistency", "global")
     effective_bgm_mode = resolve_job_bgm_mode(
@@ -1604,6 +1858,7 @@ def cmd_re_render(args: argparse.Namespace, *, audio_config: AudioMixConfig | No
         tts_rate=args.tts_rate,
         bilingual=args.bilingual,
         both_subs=args.both_subs,
+        no_sub=getattr(args, "no_sub", False),
         sub_box=args.sub_box,
         asr_model=asr_model,
         use_editable=True,
@@ -1614,6 +1869,7 @@ def cmd_re_render(args: argparse.Namespace, *, audio_config: AudioMixConfig | No
         tts_concurrency=args.tts_concurrency,
         enable_term_notes=not getattr(args, "no_term_notes", False),
         audio_config=audio_cfg,
+        tier1_term_repairs=tier1_term_repairs_rr,
     )
     res["command"] = "re-render"
     return res
@@ -1631,6 +1887,7 @@ def cmd_stitch(args: argparse.Namespace) -> dict[str, Any]:
         "stitch_report": str(report_path),
         "audio_stitch_mode": report.get("audio_stitch_mode"),
         "bilingual": report.get("bilingual"),
+        "subtitle_variant": report.get("subtitle_variant"),
         "av_delta_ms": report.get("av_delta_ms"),
         "stitched_chunks": report.get("stitched_chunks"),
         "missing_chunks": report.get("missing_chunks"),
@@ -1689,12 +1946,14 @@ def _add_dub_render_flags(p: argparse.ArgumentParser) -> None:
         default=3,
         help="Max concurrent async TTS synthesis requests (default: 3)",
     )
-    p.add_argument("--bilingual", action="store_true", help="Render strict 2-line ZH+EN bilingual hardsubs")
-    p.add_argument(
+    subtitle_group = p.add_argument_group("subtitle outputs")
+    subtitle_group.add_argument("--bilingual", action="store_true", help="Render strict 2-line ZH+EN bilingual hardsubs")
+    subtitle_group.add_argument(
         "--both-subs",
         action="store_true",
         help="Render BOTH strict 1-line output_dub_sub.mp4 and strict 2-line output_dub_bilingual.mp4",
     )
+    subtitle_group.add_argument("--no-sub", action="store_true", help="Render only output_dub_clean.mp4 without subtitles")
     p.add_argument("--sub-box", action="store_true", help="Use semi-opaque dark box behind subtitles")
     p.add_argument(
         "--no-term-notes",
@@ -1710,7 +1969,7 @@ def _add_dub_render_flags(p: argparse.ArgumentParser) -> None:
 
 
 def _add_llm_flags(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--config", default=None, help="TOML path (otherwise YT2BILI_CONFIG or ./yt2bili.toml)")
+    p.add_argument("--config", default=None, help="Hermetic TOML path (otherwise YT2BILI_CONFIG or ./yt2bili.toml + ./yt2bili.local.toml)")
     for prefix in ("llm", "tier2", "fallback"):
         group = p.add_argument_group(f"{prefix} LLM overrides")
         for name in ("base-url", "model", "api-key-env", "user-agent"):
@@ -1812,6 +2071,11 @@ def main() -> None:
         "--no-prefetch",
         action="store_true",
         help="Disable background IO/CPU staggered prefetch of next chunk's slice + ASR",
+    )
+    p_ra.add_argument(
+        "--no-global-glossary-pass",
+        action="store_true",
+        help="Disable Pass-0 full-range ASR pre-scan and global frozen glossary blueprint",
     )
     _add_render_flags(p_ra)
 

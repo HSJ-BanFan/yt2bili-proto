@@ -35,7 +35,8 @@ _PROTOCOL_SUPPORTED_LEVELS: dict[str, tuple[str, ...]] = {
     "unknown": (),
 }
 _ROLE_STAGES: dict[str, tuple[str, ...]] = {
-    "tier1": ("glossary", "enrich_glossary", "translate_block", "translate_fallback_single", "reflect_polish"),
+    "tier1": ("glossary", "glossary_pass0_global", "enrich_glossary", "translate_block",
+              "translate_fallback_single", "reflect_polish", "tier1_term_repair"),
     "tier2": ("batch_surgical_rewrite", "batch_group_rewrite"),
     "fallback": ("timing_fallback",),
 }
@@ -198,9 +199,13 @@ class LLMConfig:
         return f"LLMConfig({sanitize_llm_config_for_report(self)!r})"
 
 
-# These values preserve the pre-TOML pipeline, including its adaptive budgets.
+# Preserve stage behavior, including v0.5.1 Tier-2 reasoning headroom and adaptive budgets.
 STAGE_DEFAULTS = {
     "glossary": StageLLMParams(max_tokens=1400, temperature=0.1, retries=3),
+    "glossary_pass0_global": StageLLMParams(max_tokens=2600, temperature=0.1, retries=2),
+    "tier1_term_repair": StageLLMParams(
+        max_tokens=480, max_tokens_per_cue=180, temperature=0.1, retries=1,
+    ),
     "enrich_glossary": StageLLMParams(max_tokens=1600, temperature=0.1, retries=2),
     "translate_block": StageLLMParams(
         max_tokens=1600, max_tokens_per_cue=170, max_tokens_offset=360,
@@ -209,11 +214,11 @@ STAGE_DEFAULTS = {
     "translate_fallback_single": StageLLMParams(max_tokens=256, temperature=0.1, retries=3),
     "reflect_polish": StageLLMParams(max_tokens=1800, temperature=0.15, retries=2, max_batch_size=8),
     "batch_surgical_rewrite": StageLLMParams(
-        max_tokens=2048, max_tokens_per_cue=280, max_tokens_cap=None,
+        max_tokens=8192, max_tokens_per_cue=600, max_tokens_cap=16384,
         temperature=0.15, retries=2, max_batch_size=10,
     ),
     "batch_group_rewrite": StageLLMParams(
-        max_tokens=2048, max_tokens_per_cue=280, max_tokens_cap=None,
+        max_tokens=8192, max_tokens_per_cue=600, max_tokens_cap=16384,
         temperature=0.15, retries=2, max_cues_per_batch=12,
     ),
     "timing_fallback": StageLLMParams(max_tokens=220, temperature=0.15, retries=3),
@@ -294,19 +299,50 @@ def _table(value: Any, allowed: set[str], location: str) -> dict[str, Any]:
 
 
 def load_app_config(config_path: str | Path | None = None) -> AppConfig:
-    """Discover explicit path, YT2BILI_CONFIG, or ./yt2bili.toml, then validate."""
+    """Load a hermetic explicit file, or overlay local discovery on project TOML."""
     env_path = os.environ.get("YT2BILI_CONFIG", "").strip()
     required = config_path is not None or bool(env_path)
-    path = Path(config_path) if config_path is not None else Path(env_path or "yt2bili.toml")
-    try:
-        with path.open("rb") as stream:
-            raw = tomllib.load(stream)
-    except FileNotFoundError:
-        if required:
-            raise FileNotFoundError(f"LLM configuration file not found: {path}") from None
-        return AppConfig()
-    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
-        raise ConfigError(f"Invalid TOML in {path}: {exc}") from exc
+    paths = ([Path(config_path if config_path is not None else env_path)] if required
+             else [Path("yt2bili.toml"), Path("yt2bili.local.toml")])
+    merged: dict[str, Any] = {}
+    audio_values = asdict(AudioMixConfig())
+    audio_fields: set[str] = set()
+    has_audio = False
+    app = AppConfig()
+    for path in paths:
+        try:
+            with path.open("rb") as stream:
+                raw = tomllib.load(stream)
+        except FileNotFoundError:
+            if required:
+                raise FileNotFoundError(f"LLM configuration file not found: {path}") from None
+            continue
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+            raise ConfigError(f"Invalid TOML in {path}: {exc}") from exc
+        # Validate each source before overlaying: a local override cannot hide an
+        # invalid lower-layer value or a forbidden credential field.
+        _app_config_from_raw(raw, path)
+        merged = _merge_config_tables(merged, raw)
+        app = _app_config_from_raw(merged, path)
+        if "audio" in raw:
+            has_audio = True
+            audio_fields.update(raw["audio"])
+            _apply_audio_layer(audio_values, raw["audio"])
+    if has_audio:
+        app = replace(app, audio=AudioMixConfig(**audio_values), _audio_fields=frozenset(audio_fields))
+    return app
+
+
+def _merge_config_tables(lower: dict[str, Any], upper: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(lower)
+    for key, value in upper.items():
+        previous = merged.get(key)
+        merged[key] = (_merge_config_tables(previous, value)
+                       if isinstance(previous, dict) and isinstance(value, dict) else value)
+    return merged
+
+
+def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
     try:
         def reject_plaintext(value: Any) -> None:
             if isinstance(value, dict):

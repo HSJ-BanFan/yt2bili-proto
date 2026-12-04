@@ -9,7 +9,7 @@ Generalizable YouTube-to-Chinese batch video dubbing, bidirectional A/V synchron
 - **Hybrid soft-dip VAD + targeted seam re-ASR + hard protected syntactic spans (`asr.py`)**: Thread-safe singleton caches (`Parakeet-TDT-0.6B-v3 int8` + Silero VAD at ~10x real-time / 0 VRAM for EN/25 EU languages; `faster-whisper` for CJK/other via `--asr-engine auto|parakeet|whisper`) replace mechanical 20s chopping with soft-dip trough cutting, same-audio overlap deduplication, precision-first forced-edge `.` downgrade, targeted `±2.5s` local re-ASR on broken lexical seams only, hard protected syntactic spans (phrasal verbs, `about 560 lines`, `det+noun`, `aux+verb`), and deterministic `sentence_id` grouping (`group_size <= 4`, `<= 18s`, `boundary_movable_after`).
 - **Sentence-group joint LLM pipeline + living glossary + two-layer O(1) memory (`translator.py`)**:
   - **Sentence-group joint Tier-1 (+0 extra calls)**: Translates sibling cues sharing `sentence_id` together into one cohesive Chinese sentence without cutting inside groups across blocks, naturally dissolving spoken disfluencies without unwarranted `……` glue or duplicate boundary verbs.
-  - **Living glossary & two-layer `story_state.json`**: Append-only living atomic glossary (`<= 6` new terms/chunk) + immutable video-wide `premise` with rolling `recent_summary` and per-chunk `chunk_snapshots`.
+  - **Global Pass-0 Glossary and story memory**: Multi-Chunk `run-all` freezes a Job-wide Glossary before translation and projects terms into each Chunk. `story_state.json` keeps an immutable `premise` and per-Chunk snapshots. Its top-level progress and `recent_summary` always describe the highest Chunk snapshot, including after an earlier Chunk rerun.
   - **Whole-group Tier-2 escalation + deterministic coherence guard (`check_group_coherence`)**: Sub-batches strictly on whole-group boundaries (`<= 12` cues/call) with neighbor group context, rejecting cross-cue `……`, boundary modal/verb duplication, and dropped numbers/acronyms.
 - **Zero-LLM `±350ms` boundary sliding + concurrent bidirectional sync + honest `needs_review` (`dubber.py`)**: Bounded async Edge-TTS (`--tts-concurrency 3`) + exact 1D DP internal boundary sliding within `sentence_id` groups (respecting `locked` cues, scene cuts, and outer bounds) + parallel `0.88x–1.18x` rubberband fitting. Impossible slots are surfaced honestly via `needs_review` + `infeasible_reason` rather than over-speeding or silently clipping tails.
 - **Adaptive H.264 encoder + strict single-line / POS-safe bilingual hardsubs + group-aware `review.html` (`render.py`)**: Cached encoder probing (`--video-encoder auto|nvenc|qsv|mf|x264|x264-medium`), lazy `jieba.posseg` POS-aware single-line cards (`WrapStyle=2`, `<= 18.5` CJK width, auto-stripping accidental non-final continuation `……`), `G{id}` group pills, `滑界 ±Nms` indicators, and an explicit red `needs_review` alert card in `review.html`.
@@ -56,8 +56,9 @@ Key flags:
 - `--tts-concurrency`: max concurrent async TTS synthesis requests (default `3`)
 - `--bgm-mode`: `auto|none|duck-original|separate-cpu` (default `auto`)
 - `--video-encoder`: `auto|nvenc|qsv|mf|x264|x264-medium` (default `auto`)
-- `--bilingual`: render single `output_dub_sub.mp4` in strict 2-line ZH+EN mode
+- `--bilingual`: render `output_dub_bilingual.mp4` in strict 2-line ZH+EN mode
 - `--both-subs`: render BOTH strict 1-line `output_dub_sub.mp4` and strict 2-line `output_dub_bilingual.mp4` with toggle in `review.html`
+- `--no-sub`: render only `output_dub_clean.mp4` without subtitles
 - `--sub-box`: semi-opaque dark box behind subtitles
 - `--max-height`: max download resolution height (default `1080`)
 - `--no-scene-detect`, `--force-glossary`
@@ -92,7 +93,7 @@ Edit `jobs/<job>/chunks/chunk_000/cues_editable.json` (tweak `"zh"` / `"en_clean
 uv run yt2bili-proto re-render --job mattpocock_demo --chunk 0 --both-subs
 ```
 
-Supports `--voice`, `--tts-provider`, `--tts-rate`, `--tts-concurrency`, `--bgm-mode`, `--video-encoder`, `--bilingual`, `--both-subs`, and `--sub-box` while preserving existing `llm_usage` metrics.
+Supports `--voice`, `--tts-provider`, `--tts-rate`, `--tts-concurrency`, `--bgm-mode`, `--video-encoder`, `--bilingual`, `--both-subs`, `--no-sub`, and `--sub-box` while preserving existing `llm_usage` metrics.
 
 ### 5. `stitch` — Zero-drift lossless concatenation back into full video
 
@@ -103,6 +104,16 @@ uv run yt2bili-proto stitch --job mattpocock_v3_long --bilingual
 # Or stitch clean (no-hardsub) archive:
 uv run yt2bili-proto stitch --job mattpocock_v3_long --clean
 ```
+
+Subtitle Variant filenames are consistent across Chunk and stitched outputs:
+
+| Subtitle Variant | Chunk output | Stitched output |
+| --- | --- | --- |
+| `zh_single` | `output_dub_sub.mp4` | `stitched_dub_sub.mp4` |
+| `bilingual` | `output_dub_bilingual.mp4` | `stitched_dub_bilingual.mp4` |
+| `none` | `output_dub_clean.mp4` | `stitched_dub_clean.mp4` |
+
+`sync_report.json` and `stitch_report.json` record `subtitle_variant`. With `--both-subs`, the sync report describes the primary `zh_single` output and lists both outputs in `subtitle_variants`. Legacy Jobs with bilingual `output_dub_sub.mp4` remain readable when their sync report has `bilingual: true`.
 
 ## Configurable Audio Mixing
 
@@ -131,9 +142,11 @@ Flags also include `--dub-weight`, `--bgm-weight`, `--duck-threshold`, `--duck-r
 
 By default, glossary extraction and duration-budgeted bulk translation use Bilibili's free `Index-Translate-35B-A3B` endpoint, while syllable-bounded timing rewrites fall back to `Index-Homura-9B`.
 
-Copy [yt2bili.example.toml](yt2bili.example.toml) to `yt2bili.toml` and set your endpoints and model names. The local config files are ignored by Git. With no file, the existing endpoints, token budgets, retry counts, and optional Tier-2 behavior remain unchanged.
+Copy [yt2bili.example.toml](yt2bili.example.toml) to `yt2bili.toml` and set your endpoints and model names. The local config files are ignored by Git. Without config files, built-in stage defaults apply. Tier-2 defaults use 8192 tokens, scale by 600 tokens per Cue, and cap at 16384 tokens.
 
-`run-chunk`, `run-all`, and `re-render` load `--config PATH`, then `YT2BILI_CONFIG`, then `./yt2bili.toml` in the current directory. A missing explicit or environment-selected path is an error. Unknown sections, unknown fields, invalid types, and out-of-range parameters are rejected.
+`run-chunk`, `run-all`, and `re-render` load only the file selected by `--config PATH` or `YT2BILI_CONFIG`. These explicit selections are hermetic and never add an automatic local overlay. A missing selected file is an error.
+
+Without an explicit selection, discovery loads `./yt2bili.toml` and overlays `./yt2bili.local.toml` when present. Nested tables preserve lower-layer keys that the local file does not replace. Each file receives strict validation before overlay. An `[audio]` preset in the local file resets lower-layer gains and ducking settings, then applies local field overrides. BGM routing retains its own priority.
 
 Explicit CLI flags override `YT2BILI_*` environment variables, which override TOML, which overrides built-in defaults. Omitted flags have no effect. Stage settings override role settings within TOML. CLI and environment role parameters also override file stage settings.
 
@@ -145,7 +158,7 @@ Use `[llm.tier1]`, `[llm.tier2]`, and `[llm.fallback]` for endpoints and role pa
 
 Set credentials through `api_key_env = "OPENAI_API_KEY"` and export that variable in your shell. Plaintext `api_key` is forbidden in TOML. `extra_body` rejects credential and request control keys. Reports contain safe model and endpoint metadata, with credentials and URL query strings removed.
 
-The example lists all eight stage tables and their fields. Token budgets scale with cue count before applying the cap. Use `--llm-temperature`, `--tier2-max-tokens`, `--tier2-thinking-level`, `--tier2-thinking-protocol`, or the corresponding `YT2BILI_*` environment variables for temporary overrides. Numeric fields, capability flags, thinking controls, and batch limits support the `llm`, `tier2`, and `fallback` prefixes (`extra_body` is configured in TOML only). Boolean environment values accept `true`, `false`, `1`, or `0`. Note that changing LLM settings invalidates translation/polish caches automatically, while `run-all` still skips already-completed chunks on resume unless `--force-rerun` is passed.
+The example lists all ten stage tables and their fields, including `glossary_pass0_global` and `tier1_term_repair`. Both stages support stage parameters and `thinking_level`. Token budgets scale with Cue count before applying the cap. Use `--llm-temperature`, `--tier2-max-tokens`, `--tier2-thinking-level`, `--tier2-thinking-protocol`, or the corresponding `YT2BILI_*` environment variables for temporary overrides. Numeric fields, capability flags, thinking controls, and batch limits support the `llm`, `tier2`, and `fallback` prefixes. Configure `extra_body` in TOML. Boolean environment values accept `true`, `false`, `1`, or `0`. Changing LLM settings invalidates translation and polish caches. `run-all` resumes completed Chunks only when their Subtitle Variant, boundaries, Glossary fingerprint, and audio lock match.
 
 ### Thinking Level Configuration & Truncation Handling
 
