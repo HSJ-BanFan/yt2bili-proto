@@ -1,0 +1,48 @@
+name = "podcast_interview"
+version = "1.0"
+description = "保留对谈节奏与说话者差异的播客访谈。"
+
+[tts]
+provider = "edge"
+voice = "tech"
+voice_sps = 4.2
+# Reserved mapping for Phase 3 diarization; no speaker inference runs here.
+speaker_voices = { host = "tech", guest = "female" }
+
+[sync]
+min_fill_ratio = 0.75
+comfort_tempo = 1.04
+min_tempo = 0.9
+max_tempo = 1.12
+pause_preserve_ms = 700
+
+[audio]
+preset = "subtle"
+bgm_mode = "duck-original"
+
+[subtitle]
+mode = "bilingual"
+zh_fontsize = 54
+sub_box = true
+outline = 10
+shadow = 0
+margin_v = 88
+enable_term_notes = false
+note_anchor = "off"
+
+[tone]
+domain_hint = "播客、访谈与人物对谈"
+persona = "尊重说话者语气的中文访谈译者"
+glossary_mode = "bilingual_strict"
+acronym_keep = ["AI", "CEO"]
+disfluency_policy = "preserve_rhythm"
+rules = ["保持说话者观点与态度的差异。", "保留有意义的迟疑，不重复无意义的口头填充。"]
+few_shot_examples = [{ en = "I think... it changed how I work.", zh = "我觉得……它改变了我的工作方式。" }]
+
+[cover]
+template = "quote_portrait_split"
+keyframe_strategy = "speaker_portraits"
+
+[publish_defaults]
+title_angles = ["核心观点", "人物故事"]
+dynamic_hook_style = "quote"

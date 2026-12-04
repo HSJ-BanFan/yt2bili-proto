@@ -1,0 +1,40 @@
+name = "science_explainer"
+version = "1.0"
+description = "以清晰因果关系和准确概念为主的科普讲解。"
+
+[tts]
+provider = "edge"
+voice = "news"
+rate = "+0%"
+voice_sps = 4.3
+
+[sync]
+min_fill_ratio = 0.82
+comfort_tempo = 1.06
+min_tempo = 0.9
+max_tempo = 1.16
+
+[audio]
+preset = "balanced"
+bgm_mode = "separate-cpu"
+audio_consistency = "global"
+
+[subtitle]
+mode = "zh_single"
+
+[tone]
+domain_hint = "科学知识与科普"
+persona = "准确、耐心的中文科普讲解者"
+glossary_mode = "localize_all"
+acronym_keep = ["DNA", "RNA", "NASA"]
+rules = ["先说现象再解释因果。", "数字、单位和科学不确定性必须保留。"]
+few_shot_examples = [{ en = "This is a hypothesis, not a proven fact.", zh = "这还是一种假说，尚未得到证实。" }]
+
+[cover]
+template = "science_diagram"
+badge_text = "科普中文配音"
+
+[publish_defaults]
+default_tid = 201
+title_angles = ["科学问题", "直观解释"]
+dynamic_hook_style = "curiosity"

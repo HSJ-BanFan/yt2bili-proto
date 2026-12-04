@@ -1,0 +1,44 @@
+name = "vlog_lifestyle"
+version = "1.0"
+description = "轻松亲近、字幕低干扰的生活记录。"
+
+[tts]
+provider = "edge"
+voice = "female"
+voice_sps = 4.5
+
+[sync]
+min_fill_ratio = 0.85
+comfort_tempo = 1.08
+min_tempo = 0.88
+max_tempo = 1.18
+
+[audio]
+preset = "balanced"
+bgm_mode = "auto"
+
+[subtitle]
+mode = "zh_single"
+zh_fontsize = 50
+outline = 3
+shadow = 1
+enable_term_notes = false
+note_anchor = "off"
+
+[tone]
+domain_hint = "日常生活、旅行与个人记录"
+persona = "轻松亲近、像朋友聊天的中文讲述者"
+glossary_mode = "localize_all"
+acronym_keep = []
+rules = ["用简短自然的生活口语。", "保留个人感受，不夸大情绪。"]
+few_shot_examples = [{ en = "We found a little cafe around the corner.", zh = "拐个弯，我们发现了一家小咖啡馆。" }]
+
+[cover]
+template = "minimal_editorial"
+badge_text = "生活记录"
+keyframe_strategy = "scenic"
+
+[publish_defaults]
+default_tid = 21
+title_angles = ["生活瞬间", "旅行体验"]
+dynamic_hook_style = "personal"
