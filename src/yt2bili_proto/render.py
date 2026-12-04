@@ -94,6 +94,8 @@ def mix_audio(
     stem_wav: Path | None = None,
     bgm_profile: dict[str, Any] | None = None,
     audio_config: AudioMixConfig | None = None,
+    source_start_ms: int | None = None,
+    source_duration_ms: int | None = None,
 ) -> Path:
     """Mix dubbed voice track with optional BGM/original ducking and broadcast loudnorm."""
     ensure_dir(out_wav.parent)
@@ -131,10 +133,31 @@ def mix_audio(
                 "bgm_mode='separate-cpu' requires a pre-separated instrumental stem (bgm_stem.wav) "
                 "produced by an isolated CPU MDX separator; refusing to silently fake separation."
             )
+    input0_args = ["-i", str(stem_wav if effective_mode == "separate-cpu" else source_video)]
+    if (
+        effective_mode == "duck-original"
+        and source_start_ms is not None
+        and source_duration_ms is not None
+    ):
+        dur_s = max(1, int(source_duration_ms)) / 1000.0
+        input0_args = [
+            "-ss",
+            f"{max(0, int(source_start_ms)) / 1000.0:.3f}",
+            "-t",
+            f"{dur_s:.3f}",
+            "-vn",
+            "-i",
+            str(source_video),
+        ]
+        filtergraph = filtergraph.replace(
+            "[0:a]aresample=48000,",
+            f"[0:a]aresample=48000,atrim=0:{dur_s:.6f},asetpts=PTS-STARTPTS,",
+            1,
+        )
     run_cmd(
         [
             "ffmpeg", "-y", "-hide_banner",
-            "-i", str(stem_wav if effective_mode == "separate-cpu" else source_video),
+            *input0_args,
             "-i", str(dub_master_wav),
             "-filter_complex", filtergraph, "-map", "[out]",
             "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", str(out_wav),
@@ -1712,21 +1735,42 @@ def render_chunk_outputs(
     sub_filename: str = "output_dub_sub.mp4",
     skip_clean: bool = False,
     video_encoder: str = "auto",
+    source_start_ms: int | None = None,
+    source_duration_ms: int | None = None,
+    max_height: int | None = None,
 ) -> tuple[Path, Path]:
-    """Produce optional clean dubbed archive (video copy) and single-pass ASS hardsub final MP4."""
+    """Produce optional clean dubbed archive and single-stage ASS hardsub final MP4."""
     if ass_path is None and skip_clean:
         raise ValueError("A clean-only render cannot skip the clean output")
     ensure_dir(chunk_dir)
     clean_mp4 = chunk_dir / "output_dub_clean.mp4"
     sub_mp4 = chunk_dir / sub_filename
+    direct_slice = source_start_ms is not None and source_duration_ms is not None
+    seek_args: list[str] = (
+        [
+            "-ss",
+            f"{max(0, int(source_start_ms)) / 1000.0:.3f}",
+            "-t",
+            f"{max(1, int(source_duration_ms)) / 1000.0:.3f}",
+        ]
+        if direct_slice
+        else []
+    )
+    scale_filter = (
+        f"scale='if(gt(ih,{int(max_height)}),-2,iw)':'if(gt(ih,{int(max_height)}),{int(max_height)},ih)'"
+        if (direct_slice and max_height is not None and int(max_height) > 0)
+        else ""
+    )
 
-    # 1. Clean dubbed video (zero video re-encoding)
-    if not skip_clean:
-        run_cmd(
-            [
+    def _run_encoded_video_cmd(out_mp4: Path, vf_chain: str) -> None:
+        enc = resolve_video_encoder(video_encoder)
+
+        def _cmd(encoder_spec: dict[str, Any]) -> list[str]:
+            return [
                 "ffmpeg",
                 "-y",
                 "-hide_banner",
+                *seek_args,
                 "-i",
                 str(source_video),
                 "-i",
@@ -1735,59 +1779,66 @@ def render_chunk_outputs(
                 "0:v:0",
                 "-map",
                 "1:a:0",
-                "-c:v",
-                "copy",
+                "-vf",
+                vf_chain,
+                *encoder_spec["args"],
+                "-video_track_timescale",
+                "90000",
                 "-c:a",
                 "aac",
                 "-b:a",
                 "192k",
                 "-movflags",
                 "+faststart",
-                str(clean_mp4),
+                str(out_mp4),
             ]
-        )
+
+        try:
+            run_cmd(_cmd(enc), timeout=900)
+        except RuntimeError:
+            if enc["name"] != "x264" and (video_encoder or "auto").strip().lower() == "auto":
+                run_cmd(_cmd(resolve_video_encoder("x264")), timeout=900)
+            else:
+                raise
+
+    # 1. Clean dubbed video (zero re-encoding when pre-sliced; single-stage encode on direct source)
+    if not skip_clean:
+        if direct_slice:
+            clean_vf = ",".join(p for p in (scale_filter, "setpts=PTS-STARTPTS") if p)
+            _run_encoded_video_cmd(clean_mp4, clean_vf)
+        else:
+            run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-i",
+                    str(source_video),
+                    "-i",
+                    str(mix_wav),
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-movflags",
+                    "+faststart",
+                    str(clean_mp4),
+                ]
+            )
 
     if ass_path is None:
         return clean_mp4, clean_mp4
 
     # 2. Single-pass hardsubbed MP4 with uniform 90kHz timescale for zero-drift stitch
     escaped_ass = escape_ffmpeg_filter_path(ass_path)
-    enc = resolve_video_encoder(video_encoder)
-
-    def _build_hardsub_cmd(encoder_spec: dict[str, Any]) -> list[str]:
-        return [
-            "ffmpeg",
-            "-y",
-            "-hide_banner",
-            "-i",
-            str(source_video),
-            "-i",
-            str(mix_wav),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-vf",
-            f"ass='{escaped_ass}'",
-            *encoder_spec["args"],
-            "-video_track_timescale",
-            "90000",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "+faststart",
-            str(sub_mp4),
-        ]
-
-    try:
-        run_cmd(_build_hardsub_cmd(enc), timeout=900)
-    except RuntimeError:
-        if enc["name"] != "x264" and (video_encoder or "auto").strip().lower() == "auto":
-            run_cmd(_build_hardsub_cmd(resolve_video_encoder("x264")), timeout=900)
-        else:
-            raise
+    vf_parts = [p for p in (scale_filter, f"ass='{escaped_ass}'", "setpts=PTS-STARTPTS" if direct_slice else "") if p]
+    _run_encoded_video_cmd(sub_mp4, ",".join(vf_parts))
     return clean_mp4, sub_mp4
 
 
@@ -1899,6 +1950,7 @@ def verify_and_build_review_html(
     audio_config: dict[str, Any] | None = None,
     tier1_term_repairs: list[dict[str, Any]] | None = None,
     subtitle_variant: str | None = None,
+    source_info_override: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path]:
     """Compute quantitative A/V sync report and generate upgraded self-contained browser review.html."""
     from .subtitle_variants import CHUNK_FILENAMES
@@ -1907,7 +1959,16 @@ def verify_and_build_review_html(
     if variant not in CHUNK_FILENAMES:
         raise ValueError(f"Invalid subtitle_variant: {variant!r}")
     ensure_dir(chunk_dir)
-    src_info = ffprobe_media(source_video)
+    src_info = dict(source_info_override) if source_info_override is not None else ffprobe_media(source_video)
+    if (
+        source_info_override is None
+        and source_video.name != "source.mp4"
+        and chunk.get("source_start_ms") is not None
+        and chunk.get("source_end_ms") is not None
+    ):
+        planned_chunk_ms = max(1, int(chunk["source_end_ms"]) - int(chunk["source_start_ms"]))
+        if int(src_info.get("duration_ms") or 0) > planned_chunk_ms + 250:
+            src_info["duration_ms"] = planned_chunk_ms
     clean_info = ffprobe_media(clean_mp4) if clean_mp4.exists() else src_info
     sub_info = ffprobe_media(sub_mp4)
     has_bilingual_mp4 = bool(bilingual_mp4 and bilingual_mp4.exists())
@@ -2328,6 +2389,25 @@ def verify_and_build_review_html(
 
     sub_src_name = sub_mp4.name
     bilingual_src_name = bilingual_mp4.name if has_bilingual_mp4 and bilingual_mp4 is not None else ""
+    if (chunk_dir / "source.mp4").exists():
+        orig_video_src = "source.mp4"
+        orig_offset_s = 0.0
+        orig_head_label = "原片切片 (source.mp4)"
+    else:
+        c_start_ms = max(0, int(chunk.get("source_start_ms") or 0))
+        c_end_ms = max(
+            c_start_ms + 100,
+            int(chunk.get("source_end_ms") or (c_start_ms + int(src_info.get("duration_ms") or 1000))),
+        )
+        orig_offset_s = c_start_ms / 1000.0
+        job_full_src = chunk_dir.parent.parent / "full_source.mp4"
+        try:
+            same_job_full = job_full_src.exists() and source_video.resolve() == job_full_src.resolve()
+        except OSError:
+            same_job_full = False
+        rel_src = "../../full_source.mp4" if same_job_full else source_video.resolve().as_uri()
+        orig_video_src = f"{rel_src}#t={orig_offset_s:.3f},{c_end_ms / 1000.0:.3f}"
+        orig_head_label = f"原片直读 ({source_video.name} @ {ms_to_hms(c_start_ms)})"
     toggle_html = ""
     if has_bilingual_mp4:
         toggle_html = (
@@ -2409,8 +2489,8 @@ def verify_and_build_review_html(
 
   <div class="players">
     <div class="player-box">
-      <div class="player-head"><h3>原片切片 (source.mp4)</h3></div>
-      <video id="vOrig" controls src="source.mp4"></video>
+      <div class="player-head"><h3>{html.escape(orig_head_label)}</h3></div>
+      <video id="vOrig" controls src="{html.escape(orig_video_src)}"></video>
     </div>
     <div class="player-box">
       <div class="player-head">
@@ -2457,8 +2537,9 @@ def verify_and_build_review_html(
 <script>
 const vOrig = document.getElementById('vOrig');
 const vDub = document.getElementById('vDub');
+const origOffset = {orig_offset_s:.3f};
 function syncPlay() {{
-  vOrig.currentTime = vDub.currentTime;
+  vOrig.currentTime = origOffset + vDub.currentTime;
   vOrig.muted = true;
   vDub.muted = false;
   vOrig.play();
@@ -2474,7 +2555,7 @@ function swapMute() {{
 }}
 function seekBoth(ms) {{
   const t = Math.max(0, ms / 1000.0);
-  vOrig.currentTime = t;
+  vOrig.currentTime = origOffset + t;
   vDub.currentTime = t;
   vOrig.muted = true;
   vDub.muted = false;

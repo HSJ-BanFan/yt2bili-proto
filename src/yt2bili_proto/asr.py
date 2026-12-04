@@ -1931,6 +1931,21 @@ def _normalize_whisper_lang(language: str | None) -> str | None:
     return base if len(base) in (2, 3) and base.isalpha() else None
 
 
+def _build_ort_session_options() -> Any:
+    """Build bounded ONNX Runtime SessionOptions (default 3 intra-op threads per benchmark knee)."""
+    import onnxruntime as ort
+
+    raw_threads = os.environ.get("YT2BILI_ASR_THREADS", "").strip()
+    try:
+        intra_threads = max(1, int(raw_threads)) if raw_threads else 3
+    except ValueError:
+        intra_threads = 3
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = intra_threads
+    opts.inter_op_num_threads = 1
+    return opts
+
+
 def _get_silero_vad(name: str = "silero") -> Any:
     """Load and cache Silero VAD once per process (thread-safe)."""
     with _ASR_CACHE_LOCK:
@@ -1939,7 +1954,7 @@ def _get_silero_vad(name: str = "silero") -> Any:
             return vad
         import onnx_asr
 
-        vad = onnx_asr.load_vad(name)
+        vad = onnx_asr.load_vad(name, sess_options=_build_ort_session_options())
         _SILERO_VAD_CACHE[name] = vad
         return vad
 
@@ -1957,7 +1972,11 @@ def _get_parakeet_model(
         import onnx_asr
         from onnx_asr.preprocessors.numpy_preprocessor import NemoPreprocessorNumpy
 
-        m = onnx_asr.load_model(model_name, quantization=quantization)
+        m = onnx_asr.load_model(
+            model_name,
+            quantization=quantization,
+            sess_options=_build_ort_session_options(),
+        )
         # Guard against empty cached config.json defaulting features_size to 80 when encoder requires 128
         enc_mel = m.asr._encoder.get_inputs()[0].shape[1]
         if isinstance(enc_mel, int) and enc_mel != m.asr.config.get("features_size", 80):
