@@ -2919,6 +2919,8 @@ def translate_cues_in_blocks(
 
         # Tier-1 post-block deterministic terminology audit + targeted single-group auto-repair
         for group in _group_contiguous_cues(block):
+            if any(c.get("locked") or c.get("manual_override") for c in group):
+                continue
             g_en = [block_out[int(c["id"])][0] for c in group]
             g_zh = [block_out[int(c["id"])][1] for c in group]
             term_ok, term_issues = check_group_terminology(g_en, g_zh, glossary_data)

@@ -284,6 +284,52 @@ class TestStitchOptionalFailure(PublishArtifactTestCase):
         self.assertFalse(report["publish_consistent"])
         self.assertFalse(report["publish_validation_complete"])
 
+    def test_malformed_subtitle_variant_fields_do_not_crash_or_certify_bilingual(self):
+        from yt2bili_proto.subtitle_variants import chunk_output_for_variant, subtitle_variant_from_report
+
+        (self.chunk / "output_dub_sub.mp4").write_bytes(b"video fixture")
+        for payload in (
+            {"subtitle_variant": "bogus", "bilingual": True},
+            {"subtitle_variant": ["bad"], "bilingual": True},
+            {"subtitle_variants": [{}], "bilingual": False},
+        ):
+            with self.subTest(payload=payload):
+                write_json(self.chunk / "sync_report.json", payload)
+                self.assertEqual(chunk_output_for_variant(self.chunk, "zh_single"), self.chunk / "output_dub_sub.mp4")
+                self.assertIsNone(chunk_output_for_variant(self.chunk, "bilingual"))
+        with self.assertRaises(ValueError):
+            subtitle_variant_from_report({"subtitle_variant": ["bad"]})
+        with self.assertRaises(ValueError):
+            chunk_output_for_variant(self.chunk, "zh_single", report={"subtitle_variant": "bogus"})
+
+    def test_protected_cues_skip_tier1_terminology_auto_repair(self):
+        cues = [
+            {
+                "id": 0,
+                "sentence_id": 0,
+                "start_ms": 0,
+                "end_ms": 2000,
+                "text_en": "Keep the concept intact.",
+                "zh_initial": "保留 concept 原文。",
+                "locked": True,
+            },
+        ]
+        response = '{"cues":[{"id":0,"en_clean":"Keep the concept intact.","zh":"保留 concept 原文。"}]}'
+        with patch.object(translator, "_call_llm_api", return_value=response) as mocked_llm, \
+             patch.object(translator, "_repair_tier1_group_terminology") as mocked_repair:
+            out = translator.translate_cues_in_blocks(
+                cues,
+                meta={"title": "Demo"},
+                chunk={"chunk_id": "chunk_000", "title": "Demo"},
+                glossary_data={"glossary": {"concept": "概念"}, "term_entries": {}},
+                out_path=self.root / "translated.json",
+                llm_config=translator.LLMConfig(base_url="https://api.example.com/v1", api_key="k", model="m"),
+            )
+        mocked_repair.assert_not_called()
+        self.assertEqual(mocked_llm.call_count, 1)
+        self.assertEqual(out[0]["zh_initial"], "保留 concept 原文。")
+        self.assertNotIn("tier1_term_repaired", out[0])
+
 
 if __name__ == "__main__":
     unittest.main()

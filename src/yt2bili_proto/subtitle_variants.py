@@ -17,25 +17,26 @@ STITCH_FILENAMES = {
 }
 
 
-def subtitle_variant_from_report(report: dict[str, Any]) -> str:
+def subtitle_variant_from_report(report: Any) -> str:
     if not isinstance(report, dict):
         return "zh_single"
     raw_config = report.get("config")
     config = raw_config if isinstance(raw_config, dict) else {}
     explicit = report.get("subtitle_variant", config.get("subtitle_variant"))
     if explicit is not None:
-        if explicit not in CHUNK_FILENAMES:
+        if not isinstance(explicit, str) or explicit not in CHUNK_FILENAMES:
             raise ValueError(f"Invalid subtitle_variant: {explicit!r}")
         return explicit
     return "bilingual" if report.get("bilingual", config.get("bilingual", False)) else "zh_single"
 
 
 def chunk_output_for_variant(
-    chunk_dir: Path, variant: str, report: dict[str, Any] | None = None,
+    chunk_dir: Path, variant: str, report: Any = None,
 ) -> Path | None:
     """Find a canonical output, or the legacy bilingual file when its report proves it."""
     canonical = chunk_dir / CHUNK_FILENAMES[variant]
-    if report is None:
+    loaded_from_disk = report is None
+    if loaded_from_disk:
         report_path = chunk_dir / "sync_report.json"
         if report_path.exists():
             try:
@@ -47,11 +48,19 @@ def chunk_output_for_variant(
             report = {}
     elif not isinstance(report, dict):
         report = {}
-    primary = subtitle_variant_from_report(report)
+    try:
+        primary = subtitle_variant_from_report(report)
+    except ValueError:
+        if not loaded_from_disk:
+            raise
+        report = {}
+        primary = "zh_single"
     raw_config = report.get("config")
     config = raw_config if isinstance(raw_config, dict) else {}
     raw_variants = report.get("subtitle_variants")
-    available = set(raw_variants) if isinstance(raw_variants, list) and raw_variants else {primary}
+    available = {v for v in raw_variants if isinstance(v, str)} if isinstance(raw_variants, list) else set()
+    if not available:
+        available = {primary}
     if config.get("has_bilingual_mp4"):
         available.add("bilingual")
     # Every render can also retain an unsubtitled archive.
