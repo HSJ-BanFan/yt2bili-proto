@@ -178,15 +178,119 @@ def _compact(value: Any, *, depth: int = 2, count: int = 8, text: int = 160) -> 
     return value
 
 
+def _load_job_expression_table(job_dir: Path) -> dict[str, Any] | None:
+    """Load confirmed terminology expressions from glossary.json or publish_package.json."""
+    from ..publish import (
+        _artifact_shape_errors,
+        build_publish_expression_table,
+        resolve_expression_strictness,
+    )
+
+    glossary_path = _job_file(job_dir, "glossary.json")
+    if glossary_path.is_file():
+        try:
+            raw = read_json(glossary_path)
+        except (ValueError, OSError, TypeError):
+            raw = None
+        if isinstance(raw, dict):
+            normalized = raw
+            if (
+                "glossary" not in raw
+                and "term_entries" not in raw
+                and isinstance(raw.get("terms"), dict)
+                and all(isinstance(k, str) and isinstance(v, str) for k, v in raw["terms"].items())
+            ):
+                normalized = {**{k: v for k, v in raw.items() if k != "terms"}, "glossary": dict(raw["terms"])}
+            if not _artifact_shape_errors(normalized, "glossary"):
+                table = build_publish_expression_table(normalized)
+                if table.get("expressions") or table.get("ambiguous_aliases"):
+                    return table
+    package_path = _job_file(job_dir, "publish_package.json")
+    if package_path.is_file():
+        try:
+            pkg = read_json(package_path)
+        except (ValueError, OSError, TypeError):
+            pkg = None
+        if isinstance(pkg, dict) and isinstance(pkg.get("expression_table"), dict):
+            et = pkg["expression_table"]
+            raw_exprs = et.get("expressions")
+            if isinstance(raw_exprs, list):
+                exprs = []
+                for item in raw_exprs:
+                    if isinstance(item, dict) and isinstance(item.get("source"), str) and isinstance(item.get("target"), str):
+                        pol = str(item.get("policy") or "translate")
+                        exprs.append({
+                            **item,
+                            "policy": pol,
+                            "strictness": resolve_expression_strictness(item["source"], pol, item.get("strictness")),
+                            "aliases": list(item.get("aliases") or []),
+                            "zh_aliases": list(item.get("zh_aliases") or []),
+                        })
+                ambiguous = et.get("ambiguous_aliases") if isinstance(et.get("ambiguous_aliases"), dict) else {}
+                if exprs or ambiguous:
+                    return {
+                        "schema_version": 1,
+                        "glossary_revision": int(et.get("glossary_revision") or 1),
+                        "expressions": exprs,
+                        "ambiguous_aliases": ambiguous,
+                    }
+    return None
+
+
+def _pre_align_text(text: str, table: dict[str, Any] | None) -> str:
+    if not table or not table.get("expressions"):
+        return text
+    from ..publish import align_publish_text
+
+    return align_publish_text(text, table, normalize=True)["text"]
+
+
+def _build_glossary_highlights(job_dir: Path, table: dict[str, Any] | None = None) -> Any:
+    effective_table = table if table is not None else _load_job_expression_table(job_dir)
+    if effective_table and effective_table.get("expressions"):
+        from ..publish import resolve_expression_strictness
+
+        def _sort_key(entry: dict[str, Any]) -> tuple[int, int, str, str]:
+            is_soft = 0 if entry.get("strictness") == "hard" else 1
+            pol = entry.get("policy", "translate")
+            if pol == "keep_with_note":
+                pol_rank = 0
+            elif pol == "translate" or entry.get("zh_aliases"):
+                pol_rank = 1
+            else:
+                pol_rank = 2
+            src = str(entry.get("source") or "")
+            return (is_soft, pol_rank, src.casefold(), src)
+
+        items: list[dict[str, Any]] = []
+        for entry in sorted(effective_table["expressions"], key=_sort_key)[:20]:
+            item: dict[str, Any] = {
+                "term": entry["source"],
+                "target": entry["target"],
+                "translation": entry["target"],
+                "policy": entry["policy"],
+                "strictness": resolve_expression_strictness(
+                    entry["source"], entry["policy"], entry.get("strictness")
+                ),
+            }
+            if entry.get("note"):
+                item["note"] = str(entry["note"])
+            items.append(item)
+        return items
+    glossary = _read(job_dir, "glossary.json", optional=True)
+    raw = glossary.get("terms", glossary.get("glossary", glossary))
+    if isinstance(raw, list):
+        return raw[:20]
+    return []
+
+
 def build_agent_context_pack(job_dir: Path, runtime: RuntimeConfig, *, timeline: dict,
-                             candidates: list[dict]) -> dict:
+                             candidates: list[dict],
+                             expression_table: dict[str, Any] | None = None) -> dict:
     """Bound UTF-8 bytes as a conservative token budget, independent of tokenizer."""
     meta = _read(job_dir, "meta.json", optional=True)
     story = _read(job_dir, "story_state.json", optional=True)
-    glossary = _read(job_dir, "glossary.json", optional=True)
-    highlights = glossary.get("terms", glossary.get("glossary", glossary))
-    if isinstance(highlights, dict):
-        highlights = [{"term": key, "translation": value} for key, value in list(highlights.items())[:20]]
+    highlights = _build_glossary_highlights(job_dir, expression_table)
     pack = sanitize_report({
         "schema_version": 1, "job": job_dir.name,
         "style_profile": {"name": runtime.style_profile.name, "version": runtime.style_profile.version},
@@ -262,7 +366,12 @@ def publish_prepare(job_dir: Path, runtime: RuntimeConfig, *, emit_context_pack:
     if not timeline and video:
         kwargs = {"ffprobe_fn": ffprobe_fn} if ffprobe_fn else {}
         timeline = synthesize_timeline_map_from_job(job_dir, **kwargs)
+    expression_table = _load_job_expression_table(job_dir)
     full = _chapters(timeline) if timeline else []
+    if expression_table and full:
+        for chapter in full:
+            aligned_content = _pre_align_text(chapter["content"], expression_table)[:240].strip()
+            chapter["content"] = aligned_content or chapter["content"]
     candidates = []
     if video and not skip_keyframes:
         sampler = keyframe_sampler if keyframe_sampler is not None else KeyframeSampler()
@@ -284,30 +393,36 @@ def publish_prepare(job_dir: Path, runtime: RuntimeConfig, *, emit_context_pack:
     meta = _read(job_dir, "meta.json", optional=True)
     style, channel = runtime.style_profile, runtime.channel
     defaults = style.publish_defaults
-    title = str(meta.get("title", job_dir.name))
+    raw_title = str(meta.get("title", job_dir.name))
+    title = _pre_align_text(raw_title, expression_table)
+    plan_title = _pre_align_text(defaults.title_prefix + raw_title, expression_table)[:80]
     source = meta.get("webpage_url", meta.get("url", meta.get("source", "")))
     tid = channel.allowed_tids[0] if channel and channel.allowed_tids else defaults.default_tid
     human_type2 = next(iter(channel.human_type2_map.values()), defaults.default_human_type2) if channel else defaults.default_human_type2
     desc = f"【转载声明】本视频转载自 {source}，中文翻译与配音。\n完整时间目录见置顶评论 Seek Directory。"
     if channel and channel.attribution_footer:
         desc += "\n" + channel.attribution_footer
+    desc = _pre_align_text(desc, expression_table)
+    seek_directory = _pre_align_text(
+        "时间目录\n" + "\n".join(f"{_timestamp(c['from'])} {c['content']}" for c in full),
+        expression_table,
+    )
     backend = "html_playwright" if style.cover.backend == "vlm_rank" else style.cover.backend
     # external_gen needs a human-selected image before its spec can pass the gate.
     spec = {"schema_version": 1, "backend": backend,
             "template": _TEMPLATE_ALIASES.get(style.cover.template, style.cover.template),
             "source_frame": candidates[0]["path"] if candidates else None,
-            "headline": title[:80], "badge_text": style.cover.badge_text,
+            "headline": title[:80], "badge_text": _pre_align_text(style.cover.badge_text, expression_table)[:80],
             "safe_center_4_3": style.cover.safe_center_4_3, "output_path": "cover.jpg"}
     documents = {
-        "publish_plan.json": {"schema_version": 1, "title": (defaults.title_prefix + title)[:80],
+        "publish_plan.json": {"schema_version": 1, "title": plan_title,
                               "desc": desc[:2000], "source": source, "copyright": channel.copyright if channel else 2,
                               "tid": tid, "tid_v2": None, "human_type2": human_type2, "tags": ["中文配音"],
                               "dynamic": "", "is_only_self": 1, "video_path": _relative(job_dir, video) if video else "",
                               "cover": "cover.jpg"},
         "chapters_plan.json": {"schema_version": 1, "full_chapters": full,
                                "native_chapters": _native_chapters(full, _duration(timeline)) if full else []},
-        "comment_plan.json": {"schema_version": 1, "seek_directory": "时间目录\n" + "\n".join(
-            f"{_timestamp(c['from'])} {c['content']}" for c in full), "pin": True},
+        "comment_plan.json": {"schema_version": 1, "seek_directory": seek_directory, "pin": True},
         "cover_spec.json": spec,
     }
     written, preserved = [], []
@@ -318,7 +433,9 @@ def publish_prepare(job_dir: Path, runtime: RuntimeConfig, *, emit_context_pack:
         else:
             atomic_save_json(path, sanitize_report(document))
             written.append(name)
-    pack = build_agent_context_pack(job_dir, runtime, timeline=timeline, candidates=candidates)
+    pack = build_agent_context_pack(
+        job_dir, runtime, timeline=timeline, candidates=candidates, expression_table=expression_table,
+    )
     if emit_context_pack:
         _save_context_pack(job_dir, pack)
     _record(job_dir, runtime, "publish_prepare", "succeeded", {"written": written, "preserved": preserved})
@@ -374,6 +491,99 @@ def _cover_result(job_dir: Path) -> CoverBuildResult | None:
 
 def _cover_candidates(manifest: dict) -> list[dict]:
     return manifest.get("candidates", manifest.get("result", {}).get("metadata", {}).get("candidates", []))
+
+
+def _validate_job_terminology(job_dir: Path, documents: dict[str, Any], gate: ValidationResult) -> bool:
+    """Validate tiered terminology alignment across all four editable publishing contracts."""
+    table = _load_job_expression_table(job_dir)
+    if table is None or (not table.get("expressions") and not table.get("ambiguous_aliases")):
+        return True
+    from ..publish import align_publish_text, resolve_expression_strictness
+
+    terminology_ok = True
+    seen: set[tuple[str, str, str]] = set()
+
+    def _audit_field(field_path: str, text: str) -> None:
+        nonlocal terminology_ok
+        alignment = align_publish_text(text, table, normalize=False)
+        for issue in alignment["issues"]:
+            itype = issue["type"]
+            if itype == "ambiguous_expression":
+                targets = ", ".join(f"'{t}'" for t in issue["targets"])
+                msg = (
+                    f"Field {field_path} uses ambiguous alias '{issue['surface']}'; "
+                    f"disambiguate with canonical target ({targets})."
+                )
+                key = ("ambiguous_expression", field_path, msg)
+                if key not in seen:
+                    seen.add(key)
+                    gate.add("ambiguous_expression", field_path, msg, warning=False)
+                    terminology_ok = False
+            elif itype == "expression_drift":
+                strictness = resolve_expression_strictness(
+                    issue["source"], "translate", issue.get("strictness")
+                )
+                if strictness == "hard":
+                    msg = (
+                        f"Field {field_path} uses drifted term '{issue['surface']}' "
+                        f"for '{issue['source']}'; expected canonical target '{issue['target']}'."
+                    )
+                    key = ("expression_drift_hard", field_path, msg)
+                    if key not in seen:
+                        seen.add(key)
+                        gate.add("expression_drift", field_path, msg, warning=False)
+                        terminology_ok = False
+                else:
+                    msg = (
+                        f"Field {field_path} uses '{issue['surface']}' for soft term "
+                        f"'{issue['source']}'; preferred canonical target is '{issue['target']}'."
+                    )
+                    key = ("expression_drift_soft", field_path, msg)
+                    if key not in seen:
+                        seen.add(key)
+                        gate.add("expression_drift", field_path, msg, warning=True)
+            elif itype == "generic_english":
+                concept = str(issue["issue"]).split(":", 1)[-1]
+                msg = f"Field {field_path} leaves generic English concept '{concept}' untranslated in prose."
+                key = ("generic_english", field_path, msg)
+                if key not in seen:
+                    seen.add(key)
+                    gate.add("generic_english", field_path, msg, warning=True)
+
+    plan_doc = documents.get("publish_plan.json")
+    if isinstance(plan_doc, dict):
+        for field_name in ("title", "desc", "dynamic"):
+            value = plan_doc.get(field_name)
+            if isinstance(value, str) and value:
+                _audit_field(f"publish_plan.{field_name}", value)
+
+    cover_doc = documents.get("cover_spec.json")
+    if isinstance(cover_doc, dict):
+        cover_fields = (*TEXT_FIELDS, *(("subtitle",) if "subtitle" in cover_doc and "subtitle" not in TEXT_FIELDS else ()))
+        for field_name in cover_fields:
+            value = cover_doc.get(field_name)
+            if isinstance(value, str) and value:
+                _audit_field(f"cover_spec.{field_name}", value)
+
+    chapters_doc = documents.get("chapters_plan.json")
+    if isinstance(chapters_doc, dict):
+        for list_key in ("native_chapters", "full_chapters"):
+            items = chapters_doc.get(list_key)
+            if isinstance(items, list):
+                for idx, chapter in enumerate(items):
+                    if isinstance(chapter, dict):
+                        prop = "content" if "content" in chapter else ("title" if "title" in chapter else "content")
+                        value = chapter.get(prop)
+                        if isinstance(value, str) and value:
+                            _audit_field(f"chapters_plan.{list_key}[{idx}].{prop}", value)
+
+    comment_doc = documents.get("comment_plan.json")
+    if isinstance(comment_doc, dict):
+        value = comment_doc.get("seek_directory")
+        if isinstance(value, str) and value:
+            _audit_field("comment_plan.seek_directory", value)
+
+    return terminology_ok
 
 
 def _check_cover(job_dir: Path, spec: CoverSpec, result=None):
@@ -496,6 +706,7 @@ def publish_validate(job_dir: Path, runtime: RuntimeConfig) -> dict:
     except (ValueError, OSError, TypeError):
         gate.add("video_asset_invalid", "video_path", "Upload requires existing media files inside the Job workspace.")
         checks["video_assets"] = False
+    checks["terminology_consistency"] = _validate_job_terminology(job_dir, documents, gate)
     return _validation_report(job_dir, gate, checks)
 
 

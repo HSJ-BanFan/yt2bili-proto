@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+import re
 from typing import Any
+import unicodedata
 
 from .translator import (
     _compile_phrase_matcher,
@@ -21,27 +25,250 @@ _CONCEPT_ZH_VARIANTS = {
     "smart zone": ("智能区", "聪明区"),
     "dumb zone": ("变笨区", "傻瓜区"),
 }
+_URL_SPAN_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+")
+_ASCII_WORD_RE = re.compile(r"[A-Za-z0-9_]+")
+_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
+
+
+@lru_cache(maxsize=8192)
+def _cached_phrase_matcher(form: str) -> re.Pattern[str]:
+    return _compile_phrase_matcher(form)
+
+
+def _english_word_variants(word: str) -> tuple[str, ...]:
+    low = word.lower()
+    if len(low) <= 2:
+        return (low,)
+    if re.fullmatch(r"[A-Z]{2,5}", word):
+        return (low, f"{low}s")
+    if low.endswith("ies") and len(low) > 4:
+        return (f"{low[:-3]}y", low)
+    if low.endswith("y") and len(low) > 3 and low[-2] not in "aeiou":
+        return (low, f"{low[:-1]}ies")
+    if low.endswith(("s", "x", "z", "ch", "sh")):
+        if low.endswith("s") and not low.endswith(("ss", "us", "is")) and len(low) > 4:
+            return (low[:-1], low)
+        return (low, f"{low}es")
+    return (low, f"{low}s")
+
+
+def _extract_form_anchors(form: str) -> tuple[list[tuple[str, tuple[str, ...]]], tuple[str, ...]]:
+    """Return candidate index keys and exact ASCII words required for ``form`` to match."""
+    norm = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(form or "")).strip())
+    if not norm:
+        return [], ()
+    tokens = norm.split(" ")
+    exact_words: list[str] = []
+    candidates: list[tuple[str, tuple[str, ...]]] = []
+    for idx, tok in enumerate(tokens):
+        is_last = idx == len(tokens) - 1
+        if tok.isascii() and re.fullmatch(r"[A-Za-z0-9_]+", tok):
+            if not is_last or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*", tok):
+                w = tok.lower()
+                exact_words.append(w)
+                candidates.append(("word", (w,)))
+            else:
+                candidates.append(("word", _english_word_variants(tok)))
+    for cjk_match in _CJK_RUN_RE.finditer(norm):
+        run = cjk_match.group(0)
+        if len(run) >= 2:
+            candidates.append(("cjk2", (run[:2],)))
+    return candidates, tuple(dict.fromkeys(exact_words))
+
+
+@dataclass(frozen=True)
+class _IndexedExpressionTable:
+    protected_by_word: dict[str, list[tuple[str, tuple[str, ...]]]]
+    protected_by_cjk2: dict[str, list[tuple[str, tuple[str, ...]]]]
+    protected_fallback: tuple[str, ...]
+    match_by_word: dict[str, list[tuple[str, str, str, str, tuple[str, ...]]]]
+    match_by_cjk2: dict[str, list[tuple[str, str, str, str, tuple[str, ...]]]]
+    match_fallback: tuple[tuple[str, str, str, str], ...]
+    keep_glossary: dict[str, Any]
+
+
+@lru_cache(maxsize=64)
+def _build_indexed_table(
+    signature: tuple[tuple[str, str, str, str, str, tuple[str, ...], tuple[str, ...]], ...],
+) -> _IndexedExpressionTable:
+    key_freq: dict[tuple[str, str], int] = {}
+    raw_protected: list[tuple[str, list[tuple[str, tuple[str, ...]]], tuple[str, ...]]] = []
+    raw_matches: list[tuple[str, str, str, str, list[tuple[str, tuple[str, ...]]], tuple[str, ...]]] = []
+    keep_entries: dict[str, dict[str, Any]] = {}
+
+    for source, target, policy, strictness, kind, aliases, zh_aliases in signature:
+        if policy in ("keep", "keep_with_note") or kind == "identifier":
+            keep_entries[source] = {
+                "source": source,
+                "target": target,
+                "policy": policy,
+                "strictness": strictness,
+                "kind": kind,
+                "status": "confirmed",
+                "aliases": list(aliases),
+                "zh_aliases": list(zh_aliases),
+            }
+            seen_p: set[str] = set()
+            for form in (source, target, *aliases):
+                if form and form not in seen_p:
+                    seen_p.add(form)
+                    cands, req_words = _extract_form_anchors(form)
+                    raw_protected.append((form, cands, req_words))
+                    for kind_tag, keys in cands:
+                        for k in keys:
+                            key_freq[(kind_tag, k)] = key_freq.get((kind_tag, k), 0) + 1
+
+        if policy == "translate" and kind != "identifier":
+            forms = (target, source, *aliases, *zh_aliases)
+        elif policy in ("keep", "keep_with_note"):
+            forms = zh_aliases
+        else:
+            forms = ()
+        seen_m: set[str] = set()
+        for form in forms:
+            if form and form not in seen_m:
+                seen_m.add(form)
+                cands, req_words = _extract_form_anchors(form)
+                raw_matches.append((source, target, form, strictness, cands, req_words))
+                for kind_tag, keys in cands:
+                    for k in keys:
+                        key_freq[(kind_tag, k)] = key_freq.get((kind_tag, k), 0) + 1
+
+    def _pick_best(cands: list[tuple[str, tuple[str, ...]]]) -> tuple[str, tuple[str, ...]] | None:
+        if not cands:
+            return None
+        return min(
+            cands,
+            key=lambda item: sum(key_freq.get((item[0], k), 0) for k in item[1]),
+        )
+
+    protected_by_word: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+    protected_by_cjk2: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
+    protected_fallback: list[str] = []
+    for form, cands, req_words in raw_protected:
+        chosen = _pick_best(cands)
+        if chosen is None:
+            protected_fallback.append(form)
+        elif chosen[0] == "word":
+            bucket = protected_by_word
+            for k in chosen[1]:
+                bucket.setdefault(k, []).append((form, req_words))
+        else:
+            for k in chosen[1]:
+                protected_by_cjk2.setdefault(k, []).append((form, req_words))
+
+    match_by_word: dict[str, list[tuple[str, str, str, str, tuple[str, ...]]]] = {}
+    match_by_cjk2: dict[str, list[tuple[str, str, str, str, tuple[str, ...]]]] = {}
+    match_fallback: list[tuple[str, str, str, str]] = []
+    for source, target, form, strictness, cands, req_words in raw_matches:
+        chosen = _pick_best(cands)
+        if chosen is None:
+            match_fallback.append((source, target, form, strictness))
+        elif chosen[0] == "word":
+            for k in chosen[1]:
+                match_by_word.setdefault(k, []).append((source, target, form, strictness, req_words))
+        else:
+            for k in chosen[1]:
+                match_by_cjk2.setdefault(k, []).append((source, target, form, strictness, req_words))
+
+    return _IndexedExpressionTable(
+        protected_by_word=protected_by_word,
+        protected_by_cjk2=protected_by_cjk2,
+        protected_fallback=tuple(protected_fallback),
+        match_by_word=match_by_word,
+        match_by_cjk2=match_by_cjk2,
+        match_fallback=tuple(match_fallback),
+        keep_glossary={"term_entries": keep_entries},
+    )
+
+
+def _index_for_entries(entries: list[dict[str, Any]]) -> _IndexedExpressionTable:
+    signature = tuple(
+        (
+            str(entry.get("source") or ""),
+            str(entry.get("target") or ""),
+            str(entry.get("policy") or "translate"),
+            resolve_expression_strictness(
+                str(entry.get("source") or ""),
+                str(entry.get("policy") or "translate"),
+                entry.get("strictness"),
+            ),
+            str(entry.get("kind") or ""),
+            tuple(entry.get("aliases") or ()),
+            tuple(entry.get("zh_aliases") or ()),
+        )
+        for entry in entries
+    )
+    return _build_indexed_table(signature)
+
+
+def _url_spans(text: str) -> list[tuple[int, int]]:
+    spans: list[tuple[int, int]] = []
+    for match in _URL_SPAN_RE.finditer(text):
+        a, b = match.span()
+        while b > a and text[b - 1] in ".,;:!?)'\"":
+            b -= 1
+        if b > a:
+            spans.append((a, b))
+    return spans
+
+
+def resolve_expression_strictness(source: str, policy: str, explicit: Any = None) -> str:
+    """Resolve term gate strictness ('hard' or 'soft') matching glossary.json term_entries."""
+    pol = str(policy or "translate").strip().lower()
+    if pol in ("keep", "keep_with_note"):
+        return "hard"
+    if isinstance(explicit, str):
+        exp_norm = explicit.strip().lower()
+        if exp_norm in ("hard", "soft"):
+            return exp_norm
+    words = [w for w in str(source or "").strip().split() if w]
+    return "hard" if len(words) >= 2 else "soft"
 
 
 def build_publish_expression_table(glossary_data: dict[str, Any] | None) -> dict[str, Any]:
     """Project confirmed entries without changing legacy glossary files or their policies."""
     data = deepcopy(glossary_data or {})
+    if (
+        isinstance(data, dict)
+        and "glossary" not in data
+        and "term_entries" not in data
+        and isinstance(data.get("terms"), dict)
+        and all(isinstance(k, str) and isinstance(v, str) for k, v in data["terms"].items())
+    ):
+        data = {**{k: v for k, v in data.items() if k != "terms"}, "glossary": dict(data["terms"])}
     expressions: list[dict[str, Any]] = []
     for entry in sorted(_iter_glossary_entries(data), key=lambda e: (_norm_term_key(e["source"]), e["source"])):
         source, target = entry["source"], entry["target"]
+        policy = entry["policy"]
+        strictness = resolve_expression_strictness(source, policy, entry.get("strictness"))
         zh_aliases = list(entry.get("zh_aliases") or [])
-        if entry["policy"] == "translate":
+        if policy == "translate":
             zh_aliases.extend(_CONCEPT_ZH_VARIANTS.get(_norm_term_key(source), ()))
             for conflict in data.get("term_conflicts") or []:
                 if isinstance(conflict, dict) and _norm_term_key(str(conflict.get("source") or "")) == _norm_term_key(source):
                     alias = str(conflict.get("conflicting_target") or "").strip()
                     if alias:
                         zh_aliases.append(alias)
+        elif policy in ("keep", "keep_with_note"):
+            kept_en_keys = {
+                _norm_term_key(source),
+                _norm_term_key(target),
+                *(_norm_term_key(a) for a in (entry.get("aliases") or [])),
+            }
+            for conflict in data.get("term_conflicts") or []:
+                if isinstance(conflict, dict) and _norm_term_key(str(conflict.get("source") or "")) == _norm_term_key(source):
+                    alias = str(conflict.get("conflicting_target") or "").strip()
+                    if alias and _norm_term_key(alias) not in kept_en_keys:
+                        zh_aliases.append(alias)
+            zh_aliases = [a for a in zh_aliases if _norm_term_key(a) not in kept_en_keys]
         expressions.append({
             "source": source,
             "target": target,
-            "policy": entry["policy"],
+            "policy": policy,
+            "strictness": strictness,
             "kind": entry.get("kind", ""),
+            "note": str(entry.get("note") or ""),
             "aliases": sorted(set(entry.get("aliases") or [])),
             "zh_aliases": sorted({a for a in zh_aliases if a.strip() and a != target}),
         })
@@ -63,26 +290,77 @@ def align_publish_text(
 ) -> dict[str, Any]:
     """Detect aliases in prose and optionally replace them once, longest match first."""
     text = str(text or "")
-    protected = literal_text_spans(text)
+    url_spans = _url_spans(text)
+    protected = [*literal_text_spans(text), *url_spans]
     entries = table.get("expressions") or []
-    for entry in entries:
-        if entry["policy"] in ("keep", "keep_with_note") or entry.get("kind") == "identifier":
-            for form in [entry["source"], entry["target"], *entry["aliases"]]:
-                protected.extend(m.span() for m in _compile_phrase_matcher(form).finditer(text))
-    matches: list[tuple[int, int, str, str, str]] = []
-    for entry in entries:
-        if entry["policy"] != "translate" or entry.get("kind") == "identifier":
-            continue
-        for form in [entry["target"], entry["source"], *entry["aliases"], *entry["zh_aliases"]]:
-            for match in _compile_phrase_matcher(form).finditer(text):
+    indexed = _index_for_entries(entries)
+    exotic_casefold = "\u017f" in text or "\u212a" in text
+
+    if entries and not exotic_casefold:
+        ascii_words = {w.lower() for w in _ASCII_WORD_RE.findall(text)}
+        need_cjk2 = bool(indexed.protected_by_cjk2 or indexed.match_by_cjk2)
+        cjk_bigrams: set[str] = set()
+        if need_cjk2:
+            for cjk_match in _CJK_RUN_RE.finditer(text):
+                run = cjk_match.group(0)
+                for idx in range(len(run) - 1):
+                    cjk_bigrams.add(run[idx : idx + 2])
+
+        protected_forms: set[str] = set(indexed.protected_fallback)
+        for w in ascii_words:
+            for form, req_words in indexed.protected_by_word.get(w, ()):
+                if all(rw in ascii_words for rw in req_words):
+                    protected_forms.add(form)
+        for bg in cjk_bigrams:
+            for form, req_words in indexed.protected_by_cjk2.get(bg, ()):
+                if all(rw in ascii_words for rw in req_words):
+                    protected_forms.add(form)
+        for form in protected_forms:
+            protected.extend(m.span() for m in _cached_phrase_matcher(form).finditer(text))
+
+        candidate_matches: dict[tuple[str, str, str, str], None] = {
+            item: None for item in indexed.match_fallback
+        }
+        for w in ascii_words:
+            for source, target, form, strictness, req_words in indexed.match_by_word.get(w, ()):
+                if all(rw in ascii_words for rw in req_words):
+                    candidate_matches[(source, target, form, strictness)] = None
+        for bg in cjk_bigrams:
+            for source, target, form, strictness, req_words in indexed.match_by_cjk2.get(bg, ()):
+                if all(rw in ascii_words for rw in req_words):
+                    candidate_matches[(source, target, form, strictness)] = None
+
+        matches: list[tuple[int, int, str, str, str, str]] = []
+        for source, target, form, strictness in candidate_matches:
+            for match in _cached_phrase_matcher(form).finditer(text):
                 a, b = match.span()
                 if not any(a < end and b > start for start, end in protected):
-                    matches.append((a, b, entry["source"], entry["target"], form))
+                    matches.append((a, b, source, target, form, strictness))
+    else:
+        for entry in entries:
+            if entry["policy"] in ("keep", "keep_with_note") or entry.get("kind") == "identifier":
+                for form in [entry["source"], entry["target"], *(entry.get("aliases") or [])]:
+                    protected.extend(m.span() for m in _cached_phrase_matcher(form).finditer(text))
+        matches = []
+        for entry in entries:
+            policy = entry["policy"]
+            strictness = resolve_expression_strictness(entry["source"], policy, entry.get("strictness"))
+            if policy == "translate" and entry.get("kind") != "identifier":
+                forms = [entry["target"], entry["source"], *(entry.get("aliases") or []), *(entry.get("zh_aliases") or [])]
+            elif policy in ("keep", "keep_with_note"):
+                forms = list(entry.get("zh_aliases") or [])
+            else:
+                continue
+            for form in forms:
+                for match in _cached_phrase_matcher(form).finditer(text):
+                    a, b = match.span()
+                    if not any(a < end and b > start for start, end in protected):
+                        matches.append((a, b, entry["source"], entry["target"], form, strictness))
     matches.sort(key=lambda m: (m[0], -(m[1] - m[0]), m[2], m[4]))
     issues: list[dict[str, Any]] = []
     replacements: list[tuple[int, int, str]] = []
     last_end = -1
-    for a, b, source, target, form in matches:
+    for a, b, source, target, form, strictness in matches:
         if a < last_end:
             continue
         last_end = b
@@ -90,14 +368,47 @@ def align_publish_text(
         if ambiguity:
             issues.append({"type": "ambiguous_expression", "surface": text[a:b], "targets": ambiguity, "start": a})
         elif text[a:b] != target:
-            issues.append({"type": "expression_drift", "source": source, "surface": text[a:b], "target": target, "start": a})
+            issues.append({
+                "type": "expression_drift",
+                "source": source,
+                "surface": text[a:b],
+                "target": target,
+                "strictness": strictness,
+                "start": a,
+            })
             if normalize:
                 replacements.append((a, b, target))
+    def _is_ascii_word_char(ch: str) -> bool:
+        return ch.isascii() and (ch.isalnum() or ch == "_")
+
     result = text
     for a, b, replacement in reversed(replacements):
-        result = result[:a] + replacement + result[b:]
-    glossary = {"term_entries": {e["source"]: e for e in entries}}
-    issues.extend({"type": "generic_english", "issue": i} for i in check_untranslated_generic_concepts(text, glossary))
+        prefix = (
+            " "
+            if replacement and _is_ascii_word_char(replacement[0]) and a > 0 and _is_ascii_word_char(result[a - 1])
+            else ""
+        )
+        suffix = (
+            " "
+            if replacement and _is_ascii_word_char(replacement[-1]) and b < len(result) and _is_ascii_word_char(result[b])
+            else ""
+        )
+        result = result[:a] + prefix + replacement + suffix + result[b:]
+    prose_text = text
+    for a, b in reversed(url_spans):
+        prose_text = prose_text[:a] + (" " * (b - a)) + prose_text[b:]
+    if any(ch.isascii() and ch.isalpha() for ch in prose_text) or any("\uff21" <= ch <= "\uff5a" for ch in prose_text):
+        keep_entries = indexed.keep_glossary["term_entries"]
+        if len(keep_entries) > 8:
+            raw_generic = check_untranslated_generic_concepts(prose_text, None)
+            generic_issues = (
+                check_untranslated_generic_concepts(prose_text, indexed.keep_glossary)
+                if raw_generic
+                else []
+            )
+        else:
+            generic_issues = check_untranslated_generic_concepts(prose_text, indexed.keep_glossary)
+        issues.extend({"type": "generic_english", "issue": i} for i in generic_issues)
     return {"text": result, "issues": issues}
 
 
@@ -172,7 +483,7 @@ def _artifact_shape_errors(payload: Any, kind: str) -> list[str]:
                     if not isinstance(entry, dict):
                         errors.append(f"{location} must be an object")
                         continue
-                    text_fields(entry, ("source", "target", "policy", "kind", "status", "note", "first_chunk"), location)
+                    text_fields(entry, ("source", "target", "policy", "strictness", "kind", "status", "note", "first_chunk"), location)
                     for field in ("aliases", "zh_aliases"):
                         values = entry.get(field)
                         if values is not None and (not isinstance(values, list) or any(not isinstance(value, str) for value in values)):
