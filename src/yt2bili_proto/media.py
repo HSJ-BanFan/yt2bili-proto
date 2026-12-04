@@ -199,6 +199,9 @@ def detect_silences(media_path: Path, noise_db: str = "-32dB", min_dur_s: float 
             "-hide_banner",
             "-i",
             str(media_path),
+            "-vn",
+            "-map",
+            "0:a:0",
             "-af",
             f"silencedetect=noise={noise_db}:d={min_dur_s}",
             "-f",
@@ -223,16 +226,34 @@ def detect_silences(media_path: Path, noise_db: str = "-32dB", min_dur_s: float 
     return silences
 
 
-def detect_scenes(video_path: Path, threshold: float = 0.35) -> list[int]:
+def detect_scenes(
+    video_path: Path,
+    threshold: float = 0.35,
+    *,
+    start_ms: int | None = None,
+    duration_ms: int | None = None,
+) -> list[int]:
     """Detect visual scene cuts (in integer ms) so cues and pauses respect picture edits."""
+    seek_args: list[str] = []
+    vf_prefix = ""
+    if start_ms is not None and duration_ms is not None:
+        seek_args = [
+            "-ss",
+            f"{max(0, int(start_ms)) / 1000.0:.3f}",
+            "-t",
+            f"{max(1, int(duration_ms)) / 1000.0:.3f}",
+        ]
+        vf_prefix = "setpts=PTS-STARTPTS,"
     proc = run_cmd(
         [
             "ffmpeg",
             "-hide_banner",
+            *seek_args,
             "-i",
             str(video_path),
+            "-an",
             "-vf",
-            f"select='gt(scene,{threshold})',showinfo",
+            f"{vf_prefix}select='gt(scene,{threshold})',showinfo",
             "-vsync",
             "vfr",
             "-f",
@@ -942,6 +963,7 @@ def extract_chunk_audio_from_full(full_audio: Path, chunk: dict[str, Any], wav_o
     if start_ms < 0 or dur_ms <= 0:
         raise ValueError(f"Invalid chunk audio range: {start_ms}..{end_ms}")
     ensure_dir(wav_out.parent)
+    dur_s = dur_ms / 1000.0
     run_cmd(
         [
             "ffmpeg",
@@ -949,11 +971,15 @@ def extract_chunk_audio_from_full(full_audio: Path, chunk: dict[str, Any], wav_o
             "-hide_banner",
             "-ss",
             f"{start_ms / 1000.0:.3f}",
+            "-t",
+            f"{dur_s:.3f}",
             "-i",
             str(full_audio),
-            "-t",
-            f"{dur_ms / 1000.0:.3f}",
             "-vn",
+            "-map",
+            "0:a:0",
+            "-af",
+            f"atrim=0:{dur_s:.6f},asetpts=PTS-STARTPTS",
             "-ac",
             "1",
             "-ar",
