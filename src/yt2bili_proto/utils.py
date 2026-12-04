@@ -193,3 +193,15 @@ def escape_ffmpeg_filter_path(path: Path) -> str:
     s = s.replace(":", "\\:")
     s = s.replace("'", "\\'")
     return s
+
+
+def ffmpeg_seek_window_args(start_ms: int | None, duration_ms: int | None) -> list[str]:
+    """Build pre-input FFmpeg seek and duration flags for a Chunk window."""
+    if start_ms is None or duration_ms is None:
+        return []
+    return [
+        "-ss",
+        f"{max(0, int(start_ms)) / 1000.0:.3f}",
+        "-t",
+        f"{max(1, int(duration_ms)) / 1000.0:.3f}",
+    ]

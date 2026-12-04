@@ -143,6 +143,7 @@ class StageLLMParams:
     max_batch_size: int | None = None
     max_cues_per_batch: int | None = None
     thinking_level: str | None = None
+    max_concurrency: int | None = None
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,7 @@ class LLMConfig:
     thinking_level: str | None = None
     thinking_protocol: str = "auto"
     enable_thinking_false_explicit: bool = False
+    max_concurrency: int | None = None
 
     def __repr__(self) -> str:
         return f"LLMConfig({sanitize_llm_config_for_report(self)!r})"
@@ -228,7 +230,7 @@ STAGE_DEFAULTS = {
     ),
     "batch_group_rewrite": StageLLMParams(
         max_tokens=8192, max_tokens_per_cue=600, max_tokens_cap=16384,
-        temperature=0.15, retries=2, max_cues_per_batch=12,
+        temperature=0.15, retries=2, max_cues_per_batch=12, max_concurrency=2,
     ),
     "timing_fallback": StageLLMParams(max_tokens=220, temperature=0.15, retries=3),
 }
@@ -244,7 +246,7 @@ _RESERVED_EXTRA_KEYS = {
     "model", "messages", "api_key", "authorization", "stream", "max_tokens", "temperature",
 }
 _POSITIVE_INTS = {
-    "max_tokens", "max_tokens_per_cue", "max_tokens_cap", "retries", "max_batch_size", "max_cues_per_batch",
+    "max_tokens", "max_tokens_per_cue", "max_tokens_cap", "retries", "max_batch_size", "max_cues_per_batch", "max_concurrency",
 }
 _BOOL_FIELDS = {"enabled", "supports_temperature", "enable_thinking_false"}
 _STRING_FIELDS = {"base_url", "model", "api_key_env", "user_agent"}

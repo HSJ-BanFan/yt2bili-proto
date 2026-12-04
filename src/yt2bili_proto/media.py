@@ -19,6 +19,7 @@ import numpy as np
 from .publish import export_publish_package, read_publish_artifact
 from .utils import (
     ensure_dir,
+    ffmpeg_seek_window_args,
     ffprobe_media,
     ms_to_hms,
     read_json,
@@ -199,6 +200,9 @@ def detect_silences(media_path: Path, noise_db: str = "-32dB", min_dur_s: float 
             "-hide_banner",
             "-i",
             str(media_path),
+            "-vn",
+            "-map",
+            "0:a:0",
             "-af",
             f"silencedetect=noise={noise_db}:d={min_dur_s}",
             "-f",
@@ -223,16 +227,26 @@ def detect_silences(media_path: Path, noise_db: str = "-32dB", min_dur_s: float 
     return silences
 
 
-def detect_scenes(video_path: Path, threshold: float = 0.35) -> list[int]:
+def detect_scenes(
+    video_path: Path,
+    threshold: float = 0.35,
+    *,
+    start_ms: int | None = None,
+    duration_ms: int | None = None,
+) -> list[int]:
     """Detect visual scene cuts (in integer ms) so cues and pauses respect picture edits."""
+    seek_args = ffmpeg_seek_window_args(start_ms, duration_ms)
+    vf_prefix = "setpts=PTS-STARTPTS," if seek_args else ""
     proc = run_cmd(
         [
             "ffmpeg",
             "-hide_banner",
+            *seek_args,
             "-i",
             str(video_path),
+            "-an",
             "-vf",
-            f"select='gt(scene,{threshold})',showinfo",
+            f"{vf_prefix}select='gt(scene,{threshold})',showinfo",
             "-vsync",
             "vfr",
             "-f",
@@ -414,6 +428,21 @@ def plan_chunks(
     return chunks
 
 
+def _fast_media_content_digest(path: Path, sample_bytes: int = 65_536) -> str:
+    """Compute a fast byte-content digest from file size and head/mid/tail blocks."""
+    st = path.stat()
+    size = int(st.st_size)
+    h = hashlib.sha256()
+    h.update(f"size:{size}:".encode("utf-8"))
+    if size > 0:
+        offsets = sorted({0, max(0, (size - sample_bytes) // 2), max(0, size - sample_bytes)})
+        with path.open("rb") as fh:
+            for off in offsets:
+                fh.seek(off)
+                h.update(fh.read(sample_bytes))
+    return h.hexdigest()[:16]
+
+
 def compute_chunk_media_fingerprint(
     meta: dict[str, Any],
     chunk: dict[str, Any],
@@ -436,7 +465,7 @@ def compute_chunk_media_fingerprint(
         src_stat = {
             "name": src_path.name,
             "size": int(st.st_size),
-            "mtime_ns": int(st.st_mtime_ns),
+            "content_digest": _fast_media_content_digest(src_path),
         }
     else:
         src_stat = {"source": str(meta.get("source") or ""), "video_id": str(meta.get("video_id") or "")}
@@ -834,23 +863,27 @@ def prepare_chunk_media(
             pass
         out_video.unlink(missing_ok=True)
 
-    start_s = chunk["source_start_ms"] / 1000.0
-    end_s = chunk["source_end_ms"] / 1000.0
-    dur_s = end_s - start_s
+    start_ms = int(chunk["source_start_ms"])
+    dur_ms = int(chunk["source_end_ms"]) - start_ms
 
     if full_source_path and full_source_path.exists():
         # Frame-accurate clean cut from already-downloaded full source
+        vf_args: list[str] = []
+        if max_height and int(max_height) > 0:
+            mh = int(max_height)
+            vf_args = [
+                "-vf",
+                f"scale='if(gt(ih,{mh}),-2,iw)':'if(gt(ih,{mh}),{mh},ih)',setsar=1",
+            ]
         run_cmd(
             [
                 "ffmpeg",
                 "-y",
                 "-hide_banner",
-                "-ss",
-                f"{start_s:.3f}",
+                *ffmpeg_seek_window_args(start_ms, dur_ms),
                 "-i",
                 str(full_source_path),
-                "-t",
-                f"{dur_s:.3f}",
+                *vf_args,
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -942,18 +975,20 @@ def extract_chunk_audio_from_full(full_audio: Path, chunk: dict[str, Any], wav_o
     if start_ms < 0 or dur_ms <= 0:
         raise ValueError(f"Invalid chunk audio range: {start_ms}..{end_ms}")
     ensure_dir(wav_out.parent)
+    dur_s = dur_ms / 1000.0
     run_cmd(
         [
             "ffmpeg",
             "-y",
             "-hide_banner",
-            "-ss",
-            f"{start_ms / 1000.0:.3f}",
+            *ffmpeg_seek_window_args(start_ms, dur_ms),
             "-i",
             str(full_audio),
-            "-t",
-            f"{dur_ms / 1000.0:.3f}",
             "-vn",
+            "-map",
+            "0:a:0",
+            "-af",
+            f"atrim=0:{dur_s:.6f},asetpts=PTS-STARTPTS",
             "-ac",
             "1",
             "-ar",

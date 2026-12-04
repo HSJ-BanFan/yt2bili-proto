@@ -138,8 +138,15 @@ class JobManifest:
             self.job_dir.glob("chunk_*")
         )
         for directory in directories:
+            has_s2_media = (directory / "source.mp4").is_file() or (
+                directory / "source_meta.json"
+            ).is_file()
+            self.set_state(
+                f"{directory.name}:S2",
+                "succeeded" if has_s2_media else "pending",
+                metadata={"inferred_from_disk": True},
+            )
             for suffix, files in (
-                ("S2", ("source.mp4",)),
                 ("S3", ("audio_16k.wav",)),
                 ("S4", ("asr_words.json",)),
                 ("S5", ("cues.json", "bgm_profile.json")),

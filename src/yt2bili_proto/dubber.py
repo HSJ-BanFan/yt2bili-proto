@@ -1145,7 +1145,29 @@ def sync_cues_and_assemble(
             max_tempo=max_tempo,
         )
 
-    # Phase 2A: Whole-Group Joint Tier-2 Escalation (up to 2 rounds)
+    # Rubberband-safe natural deadband thresholds to prevent unnecessary LLM+TTS churn
+    soft_shorten_tempo = min(max_tempo, comfort_tempo + 0.04)
+    round2_shorten_tempo = min(max_tempo, comfort_tempo + 0.07)
+    expand_slowdown_floor = min(min_fill_ratio, max(0.78, min_fill_ratio * min_tempo + 0.04))
+
+    def _cue_needs_shorten(b_ms: int, allow_w: int, syl_now: int, coh_ok: bool, batch_round: int) -> bool:
+        if b_ms <= allow_w * comfort_tempo:
+            return False
+        min_floor = _min_shorten_syllables(allow_w)
+        if syl_now <= min_floor and (b_ms <= allow_w * max_tempo or batch_round > 0) and coh_ok:
+            return False
+        if coh_ok and b_ms <= allow_w * soft_shorten_tempo and (b_ms - allow_w * comfort_tempo) <= 160:
+            return False
+        return True
+
+    def _cue_needs_expand(st: dict[str, Any], b_ms: int, base_w: int, coh_ok: bool, batch_round: int) -> bool:
+        if b_ms >= base_w * min_fill_ratio or (base_w - b_ms) < 460:
+            return False
+        if coh_ok and b_ms >= base_w * expand_slowdown_floor:
+            return False
+        return _compute_cue_target_syl(st, "expand", batch_round) is not None
+
+    # Phase 2A: Whole-Group Joint Tier-2 Escalation (up to 2 rounds; Round 2 gated to high-risk defects)
     if tier2_config is not None and max_rewrites > 0:
         for batch_round in range(min(2, max_rewrites)):
             flagged_groups: list[dict[str, Any]] = []
@@ -1155,6 +1177,25 @@ def sync_cues_and_assemble(
                 if all(st["manual_override"] for st in g_states):
                     continue
                 coh_ok, coh_issues = _check_group(g_states, use_ref=False)
+                if batch_round > 0 and coh_ok:
+                    has_round2_defect = False
+                    for st in g_states:
+                        if st["manual_override"]:
+                            continue
+                        b_ms = st["best_ms"]
+                        base_w = st["base_window_ms"]
+                        allow_w = st["allowed_ms"]
+                        fit_tier = _sync_fit_rank(b_ms, base_w, allow_w)[0]
+                        if (
+                            b_ms > allow_w * max_tempo
+                            or (b_ms > allow_w * round2_shorten_tempo and (b_ms - allow_w * comfort_tempo) > 220)
+                            or fit_tier <= 2
+                        ):
+                            has_round2_defect = True
+                            break
+                    if not has_round2_defect:
+                        continue
+
                 cue_payloads: list[dict[str, Any]] = []
                 group_needs_action = not coh_ok
 
@@ -1165,16 +1206,12 @@ def sync_cues_and_assemble(
                     syl_now = count_spoken_syllables(st["best_zh"])
                     direction = "ok"
                     if not st["manual_override"]:
-                        if b_ms > allow_w * comfort_tempo:
-                            min_floor = _min_shorten_syllables(allow_w)
-                            if not (syl_now <= min_floor and (b_ms <= allow_w * max_tempo or batch_round > 0) and coh_ok):
-                                direction = "shorten"
-                                group_needs_action = True
-                        elif b_ms < base_w * min_fill_ratio and (base_w - b_ms) >= 420:
-                            exp_syl = _compute_cue_target_syl(st, "expand", batch_round)
-                            if exp_syl is not None:
-                                direction = "expand"
-                                group_needs_action = True
+                        if _cue_needs_shorten(b_ms, allow_w, syl_now, coh_ok, batch_round):
+                            direction = "shorten"
+                            group_needs_action = True
+                        elif _cue_needs_expand(st, b_ms, base_w, coh_ok, batch_round):
+                            direction = "expand"
+                            group_needs_action = True
                         elif not coh_ok:
                             direction = "coherence"
 
@@ -1215,6 +1252,13 @@ def sync_cues_and_assemble(
             if not flagged_groups:
                 break
 
+            has_custom_low_risk_fallback = (
+                fallback_config is not None
+                and (fallback_config.model != HOMURA_MODEL or fallback_config.base_url != INDEX_API_URL)
+            )
+            low_risk_kwargs: dict[str, Any] = (
+                {"low_risk_config": fallback_config} if has_custom_low_risk_fallback else {}
+            )
             try:
                 rewrites = rewrite_groups(
                     flagged_groups,
@@ -1222,6 +1266,7 @@ def sync_cues_and_assemble(
                     glossary_data=eff_glossary_data,
                     tier2_config=tier2_config,
                     tracker=tracker,
+                    **low_risk_kwargs,
                 )
             except (ConfigError, LLMRequestRejectedError):
                 raise
@@ -1245,7 +1290,7 @@ def sync_cues_and_assemble(
             valid_group_cands: list[tuple[dict[str, Any], list[dict[str, Any]], list[str]]] = []
             texts_to_synth: list[tuple[dict, str]] = []
 
-            for g_req, g_states, _ in flagged_group_refs:
+            for g_req, g_states, orig_coh_ok in flagged_group_refs:
                 locked_violated = False
                 cand_zhs: list[str] = []
                 for st in g_states:
@@ -1293,6 +1338,45 @@ def sync_cues_and_assemble(
 
                 if all(cz == st["best_zh"] for cz, st in zip(cand_zhs, g_states)):
                     continue
+
+                # Pre-TTS syllable feasibility gate: reject candidates moving in the wrong syllable direction
+                if orig_coh_ok:
+                    changed_dirs = {
+                        str(c_req["direction"])
+                        for c_req, st, cz in zip(g_req["cues"], g_states, cand_zhs)
+                        if not st["manual_override"] and (cz != st["best_zh"] or c_req["direction"] != "ok")
+                    } - {"ok"}
+                    if changed_dirs in ({"shorten"}, {"expand"}):
+                        sole_dir = next(iter(changed_dirs))
+                        cur_total_syl = sum(
+                            count_spoken_syllables(st["best_zh"])
+                            for st in g_states
+                            if not st["manual_override"]
+                        )
+                        cand_total_syl = sum(
+                            count_spoken_syllables(cz)
+                            for cz, st in zip(cand_zhs, g_states)
+                            if not st["manual_override"]
+                        )
+                        wrong_dir = (
+                            (sole_dir == "shorten" and cand_total_syl > cur_total_syl)
+                            or (sole_dir == "expand" and cand_total_syl < cur_total_syl)
+                        )
+                        if wrong_dir:
+                            for c_req, st, cz in zip(g_req["cues"], g_states, cand_zhs):
+                                if not st["manual_override"] and (cz != st["best_zh"] or c_req["direction"] != "ok"):
+                                    st["rewrite_history"].append(
+                                        {
+                                            "round": batch_round + 1,
+                                            "provider": f"tier2:{tier2_config.model}",
+                                            "direction": c_req["direction"],
+                                            "target_syllables": c_req["target_syl"],
+                                            "candidate_zh": cz,
+                                            "accepted": False,
+                                            "reason": "candidate_syllable_regression",
+                                        }
+                                    )
+                            continue
 
                 coh_ok, coh_issues = _check_group(g_states, cand_zhs, use_ref=True)
                 if not coh_ok:
@@ -1392,9 +1476,16 @@ def sync_cues_and_assemble(
         g_states = groups[g_idx]
         base_w = st["base_window_ms"]
         allow_w = st["allowed_ms"]
-        is_underflow_fallback = st["best_ms"] < base_w * min_fill_ratio and (base_w - st["best_ms"]) >= 450
+        coh_ok_fb, _ = _check_group(g_states, use_ref=False)
+        syl_now_fb = count_spoken_syllables(st["best_zh"])
+        is_underflow_fallback = _cue_needs_expand(
+            st, st["best_ms"], base_w, coh_ok_fb, 1
+        )
+        is_shorten_fallback_no_t2 = _cue_needs_shorten(
+            st["best_ms"], allow_w, syl_now_fb, coh_ok_fb, 0
+        )
         need_fallback = (
-            (tier2_config is None and (st["best_ms"] > allow_w * comfort_tempo or is_underflow_fallback))
+            (tier2_config is None and (is_shorten_fallback_no_t2 or is_underflow_fallback))
             or (tier2_config is not None and (st["best_ms"] > allow_w * max_tempo or is_underflow_fallback))
         )
         if not need_fallback:

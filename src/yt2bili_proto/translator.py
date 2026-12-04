@@ -11,10 +11,12 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from difflib import SequenceMatcher
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from .profiles import ToneCardConfig
@@ -173,9 +175,15 @@ def _is_context_length_error(detail: str) -> bool:
 
 def _llm_cache_settings(cfg: LLMConfig) -> dict[str, str]:
     safe = sanitize_llm_config_for_report(cfg)
+    # Scheduling does not change inference inputs or invalidate accepted text.
+    safe.pop("max_concurrency", None)
+    for params in safe["stages"].values():
+        params.pop("max_concurrency", None)
+    safe["stages"] = {name: params for name, params in safe["stages"].items()
+                      if any(value is not None for value in params.values())}
     configured = (
-        cfg.stage_overrides or cfg.extra_body
-        or any(getattr(cfg, f.name) is not None for f in fields(StageLLMParams))
+        safe["stages"] or cfg.extra_body
+        or any(getattr(cfg, f.name) is not None for f in fields(StageLLMParams) if f.name != "max_concurrency")
         or cfg.base_url != safe["base_url"]
         or cfg.supports_temperature != _model_supports_temperature(cfg.model)
         or cfg.enable_thinking_false != _is_index_endpoint(cfg.base_url)
@@ -2431,20 +2439,33 @@ def _clean_en_text(candidate: str | None, fallback: str) -> str:
 
 
 def estimate_cue_syllable_budget(cue: dict[str, Any], *, voice_sps: float = 4.55) -> tuple[int, int]:
-    """Compute target Chinese spoken syllable range [min_syl, max_syl] for 88%~102% fill on shot 1."""
+    """Compute target Chinese spoken syllable range [min_syl, max_syl] calibrated for prosody & code tokens."""
     base_ms = max(300, int(cue.get("base_window_ms") or 2000))
     allowed_ms = max(base_ms, int(cue.get("allowed_window_ms") or base_ms))
-    base_s = base_ms / 1000.0
-    allowed_s = allowed_ms / 1000.0
-    min_floor = 2 if allowed_ms < 1100 else (3 if allowed_ms < 1500 else 4)
-    min_syl = max(min_floor, int(round(base_s * voice_sps * 0.86)))
-    span = 0 if allowed_ms < 700 else (1 if allowed_ms < 1100 else 2)
-    raw_max = (
-        int(math.floor(allowed_s * voice_sps * 1.00))
-        if allowed_ms < 700
-        else int(round(allowed_s * voice_sps * 1.00))
+    prosody_pad_ms = 110 if allowed_ms >= 1300 else (60 if allowed_ms >= 900 else 0)
+    text_en = str(cue.get("text_en") or cue.get("en_clean") or "")
+    code_tokens = re.findall(
+        r"\b(?:[A-Z]{2,5}|[A-Za-z0-9]+(?:[._/-][A-Za-z0-9]+)+|[a-z]+[A-Z][A-Za-z0-9]*)\b",
+        text_en,
     )
-    max_syl = max(min_syl + span, raw_max)
+    code_pad_ms = min(240, len(code_tokens) * 65)
+    eff_base_s = max(0.26, (base_ms - prosody_pad_ms) / 1000.0)
+    eff_allowed_s = max(0.28, (allowed_ms - prosody_pad_ms - code_pad_ms) / 1000.0)
+    min_floor = 2 if allowed_ms < 1100 else (3 if allowed_ms < 1500 else 4)
+    raw_max = (
+        int(math.floor(eff_allowed_s * voice_sps))
+        if allowed_ms < 900
+        else int(round(eff_allowed_s * voice_sps))
+    )
+    max_syl = max(min_floor, raw_max)
+    raw_min = max(min_floor, int(round(eff_base_s * voice_sps * 0.86)))
+    if max_syl <= raw_min:
+        min_syl = max(
+            min_floor,
+            max_syl - 1 if (max_syl > min_floor and code_pad_ms == 0) else max_syl,
+        )
+    else:
+        min_syl = raw_min
     return min_syl, max_syl
 
 
@@ -2519,8 +2540,10 @@ def _repair_tier1_group_terminology(
     use_duration_budget: bool,
     llm_config: LLMConfig,
     tracker: LLMCallTracker | None,
+    prev_neighbor: tuple[str, str] | None = None,
+    next_neighbor: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run one lightweight targeted single-group repair for Tier-1 hard terminology violations."""
+    """Run one lightweight targeted single-group pre-TTS repair for terminology, coherence, or gross length blowups."""
     gid = _cue_group_id(group[0])
     cue_ids = [int(c["id"]) for c in group]
     g_en = [block_out[cid][0] for cid in cue_ids]
@@ -2535,20 +2558,33 @@ def _repair_tier1_group_terminology(
             item["syl"] = f"{lo_s}-{hi_s}"
         payload_cues.append(item)
 
+    needs_prev_ctx = any(
+        any(tok in iss for tok in ("adjacent", "duplicate", "modifier", "boundary", "dangling"))
+        for iss in term_issues
+    )
+    prev_ctx_line = ""
+    if needs_prev_ctx and prev_neighbor is not None and prev_neighbor[1].strip():
+        prev_ctx_line = (
+            f"\n紧邻前句（仅作语境衔接，严禁与前句重复相同中文表达或残句断层）：\n"
+            f"  EN: {prev_neighbor[0]} -> ZH: {prev_neighbor[1]}\n"
+        )
+
     issue_desc = "；".join(term_issues)
-    prompt = f"""你是中文视频配音术语质检修复专家。下面这组同句 `sentence_id={gid}` 的初译违反了硬性术语规则，请做**最小改动定向修复**，使其 100% 遵守术语表且保持口语自然流畅、音节贴合 `syl` 预算。
+    prompt = f"""你是中文视频配音术语与连贯性质检修复专家。下面这组同句 `sentence_id={gid}` 的初译违反了硬性术语、连贯去重或音节上限规则，请做**最小改动定向修复**，使其 100% 合规且保持口语自然流畅、音节贴合 `syl` 预算。
 
-必须修复的术语违规：
+必须修复的问题：
 {issue_desc}
-
+{prev_ctx_line}
 本句组命中术语表（严格遵守）：
 {scoped_txt}
 
 口吻：{style}
 规则：
+{_ADJACENT_CUE_RULE}
+{_GENERIC_CONCEPT_RULE}
 1. 凡 `[保留英文...]` 的词必须原样保留英文，严禁翻成中文，也严禁在括号里加中文解释（画面译注另行展示）；
 2. 凡指定中文译法的术语必须严格使用该译法；
-3. 保留原有数字、英文缩写与核心语义，不引入同组边界重复词或非末条省略号 `……`；
+3. 保留原有数字、英文缩写与核心语义，不引入同组边界重复词、相邻中文复读或非末条省略号 `……`；
 4. 严格输出 JSON 数组 `[{{"id":1,"zh":"修复后中文"}}]`，覆盖本组全部 `id`，不要代码块或解释。
 
 待修复句组：
@@ -2618,10 +2654,42 @@ def _repair_tier1_group_terminology(
     blocking_coh = [
         iss
         for iss in coh_issues
-        if iss.startswith(("empty_sibling:", "group_dropped_number:", "group_dropped_acronym:", "term_", "continuation_ellipsis:"))
+        if iss.startswith(
+            (
+                "empty_sibling:",
+                "group_dropped_number:",
+                "group_dropped_acronym:",
+                "term_",
+                "continuation_ellipsis:",
+                "boundary_duplicate:",
+            )
+        )
     ]
     if not ok_coh and blocking_coh:
         return record
+
+    adj_en = list(g_en)
+    adj_zh = list(repaired_zhs)
+    adj_prot = [False] * len(g_en)
+    if prev_neighbor is not None:
+        adj_en.insert(0, prev_neighbor[0])
+        adj_zh.insert(0, prev_neighbor[1])
+        adj_prot.insert(0, True)
+    if next_neighbor is not None:
+        adj_en.append(next_neighbor[0])
+        adj_zh.append(next_neighbor[1])
+        adj_prot.append(True)
+    ok_adj, _ = check_adjacent_cue_coherence(
+        adj_en,
+        adj_zh,
+        protected_cues=adj_prot if (prev_neighbor is not None or next_neighbor is not None) else None,
+    )
+    if not ok_adj:
+        return record
+
+    if all(iss.startswith("gross_syllable_overrun:") for iss in term_issues):
+        if sum(count_spoken_syllables(z) for z in repaired_zhs) >= sum(count_spoken_syllables(z) for z in g_zh):
+            return record
 
     for cid, new_zh in zip(cue_ids, repaired_zhs):
         block_out[cid] = (block_out[cid][0], new_zh)
@@ -2937,29 +3005,74 @@ def translate_cues_in_blocks(
                 )
                 block_out[cid] = (c["text_en"], zh)
 
-        # Tier-1 post-block deterministic terminology audit + targeted single-group auto-repair
-        for group in _group_contiguous_cues(block):
+        # Tier-1 post-block deterministic terminology + pre-TTS coherence/duplicate/gross-overrun gate
+        prev_gate_neighbor: tuple[str, str] | None = (
+            (rolling_ctx[-1]["en"], rolling_ctx[-1]["zh"]) if rolling_ctx else None
+        )
+        groups_in_block = _group_contiguous_cues(block)
+        for g_idx_in_block, group in enumerate(groups_in_block):
+            last_gid_cid = int(group[-1]["id"])
             if any(c.get("locked") or c.get("manual_override") for c in group):
+                prev_gate_neighbor = (block_out[last_gid_cid][0], block_out[last_gid_cid][1])
                 continue
-            g_en = [block_out[int(c["id"])][0] for c in group]
-            g_zh = [block_out[int(c["id"])][1] for c in group]
-            term_ok, term_issues = check_group_terminology(g_en, g_zh, glossary_data)
-            if not term_ok:
+            g_ids = [int(c["id"]) for c in group]
+            g_en = [block_out[cid][0] for cid in g_ids]
+            g_zh = [block_out[cid][1] for cid in g_ids]
+            _, term_issues = check_group_terminology(g_en, g_zh, glossary_data)
+            _, coh_issues = check_group_coherence(g_en, g_zh, glossary_data=glossary_data)
+            pre_tts_coh = [
+                iss
+                for iss in coh_issues
+                if iss.startswith(
+                    (
+                        "continuation_ellipsis:",
+                        "boundary_duplicate:",
+                        "group_dropped_number:",
+                        "group_dropped_acronym:",
+                        "empty_sibling:",
+                    )
+                )
+            ]
+            adj_en = [prev_gate_neighbor[0], *g_en] if prev_gate_neighbor is not None else list(g_en)
+            adj_zh = [prev_gate_neighbor[1], *g_zh] if prev_gate_neighbor is not None else list(g_zh)
+            adj_prot = [True, *([False] * len(g_en))] if prev_gate_neighbor is not None else None
+            _, adj_issues = check_adjacent_cue_coherence(adj_en, adj_zh, protected_cues=adj_prot)
+
+            overrun_issues: list[str] = []
+            if use_duration_budget:
+                for cid, zh_txt in zip(g_ids, g_zh):
+                    _, hi_s = budgets[cid]
+                    cur_s = count_spoken_syllables(zh_txt)
+                    if cur_s > max(hi_s + 7, int(math.ceil(hi_s * 1.55))):
+                        overrun_issues.append(f"gross_syllable_overrun:{cid}({cur_s}>{hi_s})")
+
+            gate_issues = list(dict.fromkeys([*term_issues, *pre_tts_coh, *adj_issues, *overrun_issues]))
+            if gate_issues:
+                next_gate_neighbor: tuple[str, str] | None = None
+                if g_idx_in_block + 1 < len(groups_in_block):
+                    nxt_cid = int(groups_in_block[g_idx_in_block + 1][0]["id"])
+                    next_gate_neighbor = (block_out[nxt_cid][0], block_out[nxt_cid][1])
+                repair_extra_kwargs: dict[str, Any] = {}
+                if next_gate_neighbor is not None:
+                    repair_extra_kwargs["next_neighbor"] = next_gate_neighbor
                 rep_rec = _repair_tier1_group_terminology(
                     group,
                     block_out=block_out,
                     budgets=budgets,
                     glossary_data=glossary_data,
-                    term_issues=term_issues,
+                    term_issues=gate_issues,
                     style=style,
                     use_duration_budget=use_duration_budget,
                     llm_config=cfg,
                     tracker=tracker,
+                    prev_neighbor=prev_gate_neighbor,
+                    **repair_extra_kwargs,
                 )
                 tier1_term_repairs.append(rep_rec)
                 if rep_rec.get("accepted"):
                     for rcid in rep_rec["cue_ids"]:
                         repaired_cue_ids.add(int(rcid))
+            prev_gate_neighbor = (block_out[last_gid_cid][0], block_out[last_gid_cid][1])
 
         for c in block:
             cid = int(c["id"])
@@ -3799,11 +3912,19 @@ def _pack_groups_for_tier2(
     return batches
 
 
+_HIGH_RISK_EN_TOKEN_RE = re.compile(
+    r"\b(?:not|no|never|without|cannot|can't|don't|doesn't|didn't|won't|isn't|aren't|wasn't|weren't|"
+    r"it|its|this|that|these|those|they|them|their|he|him|his|she|her|which)\b",
+    re.IGNORECASE,
+)
+
+
 def batch_rewrite_groups_tier2(
     flagged_groups: list[dict[str, Any]],
     *,
     glossary: dict[str, str],
     tier2_config: LLMConfig,
+    low_risk_config: LLMConfig | None = None,
     glossary_data: dict[str, Any] | None = None,
     tracker: LLMCallTracker | None = None,
     max_cues_per_batch: int | None = None,
@@ -3813,12 +3934,61 @@ def batch_rewrite_groups_tier2(
     if not flagged_groups:
         return {}
 
-    eff_glossary_src: dict[str, Any] = glossary_data if glossary_data is not None else glossary
+    params = resolve_stage_params(tier2_config, "batch_group_rewrite")
+    concurrency = params.max_concurrency
+    if type(concurrency) is not int or concurrency < 1:
+        raise ConfigError("batch_group_rewrite.max_concurrency must be a positive integer")
+    flagged_groups = deepcopy(flagged_groups)
+    eff_glossary_src: dict[str, Any] = deepcopy(glossary_data if glossary_data is not None else glossary)
     last_leaf_err: Exception | None = None
+    abort = Event()
 
-    def _run_group_subbatch(sub_groups: list[dict[str, Any]]) -> dict[int, str]:
-        nonlocal last_leaf_err
-        if not sub_groups:
+    def _is_high_risk_group(g: dict[str, Any]) -> bool:
+        if g.get("coherence_issues"):
+            return True
+        g_cues = g.get("cues") or []
+        if len(g_cues) > 1:
+            return True
+        for c in g_cues:
+            if str(c.get("direction") or "") == "coherence":
+                return True
+            zh_cur = str(c.get("zh_current") or "")
+            if "……" in zh_cur or "..." in zh_cur:
+                return True
+            en_txt = str(c.get("en_clean") or "")
+            if extract_numbers_and_codes(en_txt) or _HIGH_RISK_EN_TOKEN_RE.search(en_txt):
+                return True
+            for ent in match_terms_in_text(
+                en_txt, eff_glossary_src, include_proposed=False
+            ):
+                if ent.get("strictness") == "hard":
+                    return True
+        return False
+
+    def _resolve_low_risk_call_config(cue_cnt: int) -> tuple[LLMConfig, dict[str, Any]]:
+        base_cfg = low_risk_config if low_risk_config is not None else tier2_config
+        has_custom_stage_budget = (
+            base_cfg.max_tokens is not None
+            or "batch_group_rewrite" in (base_cfg.stage_overrides or {})
+        )
+        call_kwargs = stage_call_kwargs(base_cfg, "batch_group_rewrite", cue_cnt)
+        if has_custom_stage_budget:
+            return base_cfg, call_kwargs
+        call_kwargs = dict(call_kwargs)
+        call_kwargs["max_tokens"] = min(
+            int(call_kwargs["max_tokens"]),
+            max(1024, 320 * max(1, cue_cnt)),
+        )
+        return base_cfg, call_kwargs
+
+    def _run_group_subbatch(
+        sub_groups: list[dict[str, Any]],
+        call_tracker: LLMCallTracker | None,
+        leaf_errors: list[Exception],
+        *,
+        low_risk: bool = False,
+    ) -> dict[int, str]:
+        if not sub_groups or abort.is_set():
             return {}
 
         all_cues = [c for g in sub_groups for c in (g.get("cues") or [])]
@@ -3920,27 +4090,32 @@ def batch_rewrite_groups_tier2(
 待精修整句组：
 {json.dumps(payload_groups, ensure_ascii=False, indent=2)}"""
 
+        eff_cfg = tier2_config
+        call_kwargs = stage_call_kwargs(tier2_config, "batch_group_rewrite", len(all_cues))
+        if low_risk:
+            eff_cfg, call_kwargs = _resolve_low_risk_call_config(len(all_cues))
         try:
             raw = _call_llm_api(
                 prompt,
                 **({"system_prompt": tone_prompts.build_tier2_rewrite_system_prompt(tone)} if tone else {}),
-                llm_config=tier2_config,
-                **stage_call_kwargs(tier2_config, "batch_group_rewrite", len(all_cues)),
+                llm_config=eff_cfg,
+                **call_kwargs,
                 retry_on_timeout=(len(sub_groups) == 1),
-                tracker=tracker,
+                tracker=call_tracker,
                 tier="tier2",
                 stage="batch_group_rewrite",
                 cue_count=len(all_cues),
             )
         except (ConfigError, LLMRequestRejectedError):
+            abort.set()
             raise
         except Exception as exc:
             if len(sub_groups) > 1:
                 mid = len(sub_groups) // 2
-                left = _run_group_subbatch(sub_groups[:mid])
-                right = _run_group_subbatch(sub_groups[mid:])
+                left = _run_group_subbatch(sub_groups[:mid], call_tracker, leaf_errors, low_risk=low_risk)
+                right = _run_group_subbatch(sub_groups[mid:], call_tracker, leaf_errors, low_risk=low_risk)
                 return {**left, **right}
-            last_leaf_err = exc
+            leaf_errors.append(exc)
             return {}
 
         sub_out: dict[int, str] = {}
@@ -3967,8 +4142,8 @@ def batch_rewrite_groups_tier2(
 
         if not sub_out and len(sub_groups) > 1:
             mid = len(sub_groups) // 2
-            left = _run_group_subbatch(sub_groups[:mid])
-            right = _run_group_subbatch(sub_groups[mid:])
+            left = _run_group_subbatch(sub_groups[:mid], call_tracker, leaf_errors, low_risk=low_risk)
+            right = _run_group_subbatch(sub_groups[mid:], call_tracker, leaf_errors, low_risk=low_risk)
             return {**left, **right}
 
         # Always guarantee locked cues remain verbatim if present in the parsed batch
@@ -3998,11 +4173,52 @@ def batch_rewrite_groups_tier2(
                 accepted.update(zip(ids, zhs))
         return accepted
 
-    cap = max_cues_per_batch if max_cues_per_batch is not None else resolve_stage_params(tier2_config, "batch_group_rewrite").max_cues_per_batch
-    batches = _pack_groups_for_tier2(flagged_groups, cap)
+    def _run_batch(
+        item: tuple[list[dict[str, Any]], bool],
+    ) -> tuple[dict[int, str], list[dict[str, Any]], Exception | None]:
+        batch, low_risk = item
+        call_tracker = LLMCallTracker() if tracker is not None else None
+        leaf_errors: list[Exception] = []
+        try:
+            result = _run_group_subbatch(batch, call_tracker, leaf_errors, low_risk=low_risk)
+            error = leaf_errors[-1] if leaf_errors else None
+        except (ConfigError, LLMRequestRejectedError) as exc:
+            abort.set()
+            result, error = {}, exc
+        return result, call_tracker.calls if call_tracker is not None else [], error
+
+    cap = max_cues_per_batch if max_cues_per_batch is not None else params.max_cues_per_batch
+    low_risk_groups = [g for g in flagged_groups if not _is_high_risk_group(g)]
+    high_risk_groups = [g for g in flagged_groups if _is_high_risk_group(g)]
+    work_items: list[tuple[list[dict[str, Any]], bool]] = []
+    if low_risk_groups:
+        work_items.extend((b, True) for b in _pack_groups_for_tier2(low_risk_groups, cap))
+    if high_risk_groups:
+        work_items.extend((b, False) for b in _pack_groups_for_tier2(high_risk_groups, cap))
+
     merged: dict[int, str] = {}
-    for batch in batches:
-        merged.update(_run_group_subbatch(batch))
+    fatal_error: Exception | None = None
+    executor = (
+        ThreadPoolExecutor(max_workers=min(concurrency, len(work_items)))
+        if concurrency > 1 and len(work_items) > 1
+        else None
+    )
+    batch_results = executor.map(_run_batch, work_items) if executor is not None else map(_run_batch, work_items)
+    try:
+        for result, calls, error in batch_results:
+            if tracker is not None:
+                tracker.calls.extend(calls)
+            if isinstance(error, (ConfigError, LLMRequestRejectedError)):
+                if fatal_error is None:
+                    fatal_error = error
+            if error is not None:
+                last_leaf_err = error
+            merged.update(result)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+    if fatal_error is not None:
+        raise fatal_error
 
     # Simultaneous candidates in different groups/batches must not introduce
     # a new collision that neither group's original neighbor context contained.
@@ -4017,7 +4233,8 @@ def batch_rewrite_groups_tier2(
         zh_pair = [merged.get(int(c["id"]), str(c.get("zh_current") or c.get("zh_initial") or "")) for c in (left, right)]
         if not check_adjacent_cue_coherence(en_pair, zh_pair)[0]:
             rejected_ids.update(int(c["id"]) for g in (left_group, right_group) for c in g.get("cues") or [])
-    merged = {cid: text for cid, text in merged.items() if cid not in rejected_ids}
+    input_ids = [int(c["id"]) for _, c in flattened]
+    merged = {cid: merged[cid] for cid in input_ids if cid in merged and cid not in rejected_ids}
 
     if not merged and last_leaf_err is not None:
         raise last_leaf_err
