@@ -104,6 +104,29 @@ uv run yt2bili-proto stitch --job mattpocock_v3_long --bilingual
 uv run yt2bili-proto stitch --job mattpocock_v3_long --clean
 ```
 
+## Configurable Audio Mixing
+
+`run-chunk`, `run-all`, and `re-render` accept an `[audio]` table in the same TOML configuration as the LLM settings. The default `wilderness` style (alias `discovery`) blends quiet original ambience and vocal cadence under the Chinese dub: original gain 0.14, a gentle −5 dB vocal-presence dip at 1800 Hz, and a soft ducking knee with 750 ms release to smooth short clause pauses. `balanced` keeps more original audio, `subtle` keeps less, and `clean` (alias `dub-only`) sets original and instrumental gains to zero. `custom` starts from the wilderness defaults.
+
+```toml
+[audio]
+preset = "wilderness"
+bgm_mode = "duck-original"
+# orig_weight = 0.10
+# duck_release_ms = 900.0
+```
+
+`bgm_mode = "auto"` uses the existing BGM detector; set `duck-original` to keep the blend on every video. `none` renders only the dub. `separate-cpu` uses `bgm_weight` for a pre-separated instrumental stem and requires that stem to exist. Weights are linear gains before final loudness normalization; the default target is −16 LUFS.
+
+Override any mix field with `YT2BILI_AUDIO_<FIELD>` (for example `YT2BILI_AUDIO_ORIG_WEIGHT=0.1`, `YT2BILI_AUDIO_DUCK_RELEASE_MS=900`, or `YT2BILI_AUDIO_BGM_MODE=duck-original`). CLI flags override environment variables, which override TOML. A preset selected at a higher layer resets lower-layer style values, while explicit fields at its own or a higher layer override the preset. An omitted `--bgm-mode` respects the file/environment setting; an explicit `--bgm-mode auto` selects detection.
+
+```bash
+uv run yt2bili-proto re-render --job myjob --chunk 0 \
+  --audio-preset subtle --bgm-mode duck-original --orig-weight 0.1 --duck-release-ms 900
+```
+
+Flags also include `--dub-weight`, `--bgm-weight`, `--duck-threshold`, `--duck-ratio`, `--duck-attack-ms`, `--duck-knee`, `--orig-vocal-cut-db`, and `--target-lufs`. See [yt2bili.example.toml](yt2bili.example.toml) for bounds and tuning notes. Resolved mix settings appear in `sync_report.json` and the `review.html` metadata header. Use `re-render` or `run-all --force-rerun` to apply a changed mix to completed chunks.
+
 ## Pluggable & Tiered LLM Configuration
 
 By default, glossary extraction and duration-budgeted bulk translation use Bilibili's free `Index-Translate-35B-A3B` endpoint, while syllable-bounded timing rewrites fall back to `Index-Homura-9B`.
