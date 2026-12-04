@@ -582,13 +582,13 @@ retries = 1
 
 
 class TestStageDefaultsAndReporting(ConfigTestCase):
-    def test_historical_stage_defaults_and_adaptive_budgets(self) -> None:
+    def test_stage_defaults_preserve_translation_and_v051_tier2_headroom(self) -> None:
         cfg = LLMConfig()
         expected = {
             "glossary": (1400, 0.1, 3), "enrich_glossary": (1600, 0.1, 2),
             "translate_fallback_single": (256, 0.1, 3), "timing_fallback": (220, 0.15, 3),
-            "reflect_polish": (1800, 0.15, 2), "batch_surgical_rewrite": (2048, 0.15, 2),
-            "batch_group_rewrite": (2048, 0.15, 2),
+            "reflect_polish": (1800, 0.15, 2), "batch_surgical_rewrite": (8192, 0.15, 2),
+            "batch_group_rewrite": (8192, 0.15, 2),
         }
         for stage, values in expected.items():
             with self.subTest(stage=stage):
@@ -598,7 +598,9 @@ class TestStageDefaultsAndReporting(ConfigTestCase):
         self.assertEqual(stage_call_kwargs(cfg, "translate_block", 100)["max_tokens"], 6144)
         self.assertEqual(stage_call_kwargs(cfg, "translate_block", 1)["retries"], 3)
         self.assertEqual(stage_call_kwargs(cfg, "reflect_polish", 1)["retries"], 3)
-        self.assertEqual(stage_call_kwargs(cfg, "batch_group_rewrite", 12)["max_tokens"], 3360)
+        self.assertEqual(stage_call_kwargs(cfg, "batch_group_rewrite", 12)["max_tokens"], 8192)
+        self.assertEqual(stage_call_kwargs(cfg, "batch_group_rewrite", 20)["max_tokens"], 12000)
+        self.assertEqual(stage_call_kwargs(cfg, "batch_group_rewrite", 100)["max_tokens"], 16384)
         self.assertEqual(resolve_stage_params(cfg, "translate_block").max_batch_size, 6)
         self.assertEqual(resolve_stage_params(replace(cfg, base_url="https://api.example.com/v1"), "translate_block").max_batch_size, 24)
 

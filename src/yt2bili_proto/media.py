@@ -455,6 +455,64 @@ def compute_chunk_media_fingerprint(
     return {**payload, "fingerprint": digest}
 
 
+def _refine_visual_cut_native_ms(
+    video_path: Path,
+    *,
+    coarse_ms: int,
+    radius_ms: int = 180,
+    mad_threshold: float = 5.0,
+) -> int:
+    """Refine a coarse 10fps visual cut to the exact native-framerate new-scene frame 0 timestamp (ceil ms)."""
+    w, h = 160, 90
+    frame_bytes = w * h
+    fine_start_ms = max(0, int(coarse_ms) - max(60, int(radius_ms)))
+    fine_end_ms = int(coarse_ms) + max(60, int(radius_ms))
+    fine_start_s = fine_start_ms / 1000.0
+    fine_end_s = fine_end_ms / 1000.0
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-ss",
+        f"{fine_start_s:.3f}",
+        "-copyts",
+        "-i",
+        str(video_path),
+        "-to",
+        f"{fine_end_s:.3f}",
+        "-vf",
+        f"showinfo,scale={w}:{h},format=gray",
+        "-f",
+        "rawvideo",
+        "-",
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=20)
+        if proc.returncode != 0 or not proc.stdout:
+            return coarse_ms
+        stderr_txt = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else str(proc.stderr)
+        pts_list = [
+            float(m.group(1))
+            for m in re.finditer(r"n:\s*\d+\s+pts:\s*-?\d+\s+pts_time:([0-9.]+)", stderr_txt)
+        ]
+        n_raw = len(proc.stdout) // frame_bytes
+        nf = min(len(pts_list), n_raw)
+        if nf < 2:
+            return coarse_ms
+        arr = np.frombuffer(proc.stdout[: nf * frame_bytes], dtype=np.uint8).reshape((nf, h, w)).astype(np.float32)
+        mads = np.mean(np.abs(np.diff(arr, axis=0)), axis=(1, 2))
+        peak_idx = int(np.argmax(mads))
+        if float(mads[peak_idx]) < mad_threshold:
+            return coarse_ms
+        target_pts_s = pts_list[peak_idx + 1]
+        if abs(pts_list[0] - fine_start_s) <= 1.0:
+            refined_ms = int(math.ceil(target_pts_s * 1000.0))
+        else:
+            refined_ms = int(math.ceil(fine_start_ms + (target_pts_s - pts_list[0]) * 1000.0))
+        return max(fine_start_ms, min(fine_end_ms, refined_ms))
+    except Exception:
+        return coarse_ms
+
+
 def _detect_window_visual_cuts_ms(
     video_path: Path,
     *,
@@ -463,7 +521,7 @@ def _detect_window_visual_cuts_ms(
     fps: float = 10.0,
     mad_threshold: float = 7.5,
 ) -> list[int]:
-    """Fast lightweight visual hard-cut detector on a short window via 10fps 160x90 grayscale frame MAD."""
+    """Two-stage visual hard-cut detector: fast 10fps scan + native-FPS sub-frame PTS refinement."""
     if not video_path.exists() or window_dur_ms <= 200:
         return []
     w, h = 160, 90
@@ -497,18 +555,35 @@ def _detect_window_visual_cuts_ms(
             return []
         arr = np.frombuffer(raw[: n_frames * frame_bytes], dtype=np.uint8).reshape((n_frames, h, w)).astype(np.float32)
         mads = np.mean(np.abs(np.diff(arr, axis=0)), axis=(1, 2))
-        cuts: list[int] = []
+        coarse_cuts: list[int] = []
         step_ms = int(round(1000.0 / fps))
         for i, val in enumerate(mads):
             if float(val) >= mad_threshold:
-                # Local peak suppression within 250ms
                 t_ms = window_start_ms + (i + 1) * step_ms
-                if cuts and (t_ms - cuts[-1]) < 250:
+                if coarse_cuts and (t_ms - coarse_cuts[-1]) < 250:
                     continue
-                cuts.append(int(t_ms))
-        return cuts
+                coarse_cuts.append(int(t_ms))
+        if not coarse_cuts:
+            return []
+
+        fine_radius = max(150, int(round(step_ms * 1.8)))
+        refined_cuts: list[int] = []
+        for c_ms in coarse_cuts:
+            exact_ms = _refine_visual_cut_native_ms(
+                video_path,
+                coarse_ms=c_ms,
+                radius_ms=fine_radius,
+                mad_threshold=max(4.5, mad_threshold * 0.65),
+            )
+            if refined_cuts and (exact_ms - refined_cuts[-1]) < 250:
+                continue
+            refined_cuts.append(int(exact_ms))
+        return refined_cuts
     except Exception:
         return []
+
+
+_SAFE_BOUNDARY_STATUSES = ("safe_sentence_end", "safe_pause", "safe_clause_pause")
 
 
 def refine_chunk_boundaries_with_asr(
@@ -523,6 +598,8 @@ def refine_chunk_boundaries_with_asr(
     device: str = "auto",
     window_radius_ms: int = 4500,
     max_shift_ms: int = 3800,
+    stage2_window_radius_ms: int = 9000,
+    stage2_max_shift_ms: int = 8000,
     min_chunk_ms: int = 20_000,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Refine every internal chunk boundary on continuous audio BEFORE physical slicing.
@@ -530,6 +607,8 @@ def refine_chunk_boundaries_with_asr(
     Moves shared boundary ``chunks[j].source_end_ms == chunks[j+1].source_start_ms`` together
     so full-video coverage remains strictly gapless with zero overlap, while avoiding mid-word
     or mid-phrase splits and aligning with audio energy troughs (and visual hard cuts if available).
+    When Stage-1 returns ``needs_review``, automatically widens to Stage-2 (default ±8.0s shift /
+    ±9.0s probe) while still strictly respecting ``[lo_ms, hi_ms]`` and ``min_chunk_ms``.
     """
     from .asr import probe_boundary_window, select_best_boundary_cut
 
@@ -569,95 +648,114 @@ def refine_chunk_boundaries_with_asr(
                     "delta_ms": 0,
                     "status": "needs_review",
                     "reason": "window_too_tight",
+                    "search_stage": 1,
+                    "search_radius_ms": 0,
                     "boundary_policy_version": BOUNDARY_POLICY_VERSION,
                 }
             )
             continue
 
-        win_start = max(0, hint_ms - window_radius_ms)
-        win_end = min(total_dur_ms, hint_ms + window_radius_ms)
-        win_dur = max(500, win_end - win_start)
+        def _probe_stage(radius_ms: int, shift_ms: int) -> tuple[dict[str, Any], dict[str, Any]]:
+            win_start = max(0, hint_ms - radius_ms)
+            win_end = min(total_dur_ms, hint_ms + radius_ms)
+            win_dur = max(500, win_end - win_start)
 
-        probe_key = f"b{j:03d}_{win_start}_{win_end}"
-        probe_wav = probe_dir / f"{probe_key}.wav"
-        probe_json = probe_dir / f"{probe_key}.json"
+            probe_key = f"b{j:03d}_{win_start}_{win_end}"
+            probe_wav = probe_dir / f"{probe_key}.wav"
+            probe_json = probe_dir / f"{probe_key}.json"
 
-        probe_data: dict[str, Any] | None = None
-        if probe_json.exists():
-            try:
-                cached = read_json(probe_json)
-                if (
-                    int(cached.get("win_start_ms", -1)) == win_start
-                    and int(cached.get("win_end_ms", -1)) == win_end
-                    and isinstance(cached.get("words"), list)
-                    and isinstance(cached.get("rms_db_10ms"), list)
-                ):
-                    probe_data = cached
-            except Exception:
-                probe_data = None
+            p_data: dict[str, Any] | None = None
+            if probe_json.exists():
+                try:
+                    cached = read_json(probe_json)
+                    if (
+                        int(cached.get("win_start_ms", -1)) == win_start
+                        and int(cached.get("win_end_ms", -1)) == win_end
+                        and isinstance(cached.get("words"), list)
+                        and isinstance(cached.get("rms_db_10ms"), list)
+                    ):
+                        p_data = cached
+                except Exception:
+                    p_data = None
 
-        if probe_data is None:
-            if not probe_wav.exists() or probe_wav.stat().st_size < 1000:
-                run_cmd(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-hide_banner",
-                        "-ss",
-                        f"{win_start / 1000.0:.3f}",
-                        "-i",
-                        str(full_audio_path),
-                        "-t",
-                        f"{win_dur / 1000.0:.3f}",
-                        "-vn",
-                        "-ac",
-                        "1",
-                        "-ar",
-                        "16000",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(probe_wav),
-                    ],
-                    timeout=120,
+            if p_data is None:
+                if not probe_wav.exists() or probe_wav.stat().st_size < 1000:
+                    run_cmd(
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-hide_banner",
+                            "-ss",
+                            f"{win_start / 1000.0:.3f}",
+                            "-i",
+                            str(full_audio_path),
+                            "-t",
+                            f"{win_dur / 1000.0:.3f}",
+                            "-vn",
+                            "-ac",
+                            "1",
+                            "-ar",
+                            "16000",
+                            "-c:a",
+                            "pcm_s16le",
+                            str(probe_wav),
+                        ],
+                        timeout=120,
+                    )
+                p_data = probe_boundary_window(
+                    probe_wav,
+                    engine=engine,
+                    language=language,
+                    model_size=model_size,
+                    device=device,
                 )
-            probe_data = probe_boundary_window(
-                probe_wav,
-                engine=engine,
-                language=language,
-                model_size=model_size,
-                device=device,
-            )
-            probe_data["win_start_ms"] = win_start
-            probe_data["win_end_ms"] = win_end
-            write_json(probe_json, probe_data)
+                p_data["win_start_ms"] = win_start
+                p_data["win_end_ms"] = win_end
+                write_json(probe_json, p_data)
 
-        visual_cuts_ms: list[int] = []
-        if full_source_path and full_source_path.exists():
-            visual_cuts_ms = _detect_window_visual_cuts_ms(
-                full_source_path,
+            visual_cuts_ms: list[int] = []
+            if full_source_path and full_source_path.exists():
+                visual_cuts_ms = _detect_window_visual_cuts_ms(
+                    full_source_path,
+                    window_start_ms=win_start,
+                    window_dur_ms=win_dur,
+                )
+
+            dec = select_best_boundary_cut(
+                p_data.get("words") or [],
+                rms_db_10ms=p_data.get("rms_db_10ms") or [],
                 window_start_ms=win_start,
-                window_dur_ms=win_dur,
+                hint_ms=hint_ms,
+                lo_ms=lo_ms,
+                hi_ms=hi_ms,
+                max_shift_ms=shift_ms,
+                visual_cuts_ms=visual_cuts_ms,
+                protected_cuts=set(int(x) for x in (p_data.get("protected_cuts") or [])),
             )
+            return p_data, dec
 
-        decision = select_best_boundary_cut(
-            probe_data.get("words") or [],
-            rms_db_10ms=probe_data.get("rms_db_10ms") or [],
-            window_start_ms=win_start,
-            hint_ms=hint_ms,
-            lo_ms=lo_ms,
-            hi_ms=hi_ms,
-            max_shift_ms=max_shift_ms,
-            visual_cuts_ms=visual_cuts_ms,
-            protected_cuts=set(int(x) for x in (probe_data.get("protected_cuts") or [])),
-        )
+        probe_data, decision = _probe_stage(window_radius_ms, max_shift_ms)
+        search_stage = 1
+        search_radius_ms = int(max_shift_ms)
 
-        selected_ms = int(decision["selected_ms"])
+        if decision["status"] == "needs_review":
+            s2_radius = max(int(window_radius_ms), int(stage2_window_radius_ms))
+            s2_shift = max(int(max_shift_ms), int(stage2_max_shift_ms))
+            if s2_radius > window_radius_ms or s2_shift > max_shift_ms:
+                probe_data_2, decision_2 = _probe_stage(s2_radius, s2_shift)
+                if decision_2["status"] in _SAFE_BOUNDARY_STATUSES:
+                    probe_data = probe_data_2
+                    decision = decision_2
+                    search_stage = 2
+                    search_radius_ms = s2_shift
+
+        selected_ms = max(lo_ms, min(hi_ms, int(decision["selected_ms"])))
         left_ch["source_end_ms"] = selected_ms
         left_ch["duration_ms"] = selected_ms - int(left_ch["source_start_ms"])
         right_ch["source_start_ms"] = selected_ms
         right_ch["duration_ms"] = int(right_ch["source_end_ms"]) - selected_ms
 
-        is_safe = decision["status"] in ("safe_sentence_end", "safe_pause", "safe_clause_pause")
+        is_safe = decision["status"] in _SAFE_BOUNDARY_STATUSES
         left_ch["boundary_end_status"] = decision["status"]
         right_ch["boundary_start_status"] = decision["status"]
         left_ch["snapped_to_silence"] = bool(left_ch.get("snapped_to_silence") or is_safe)
@@ -672,9 +770,11 @@ def refine_chunk_boundaries_with_asr(
                 "right_chunk_id": right_ch["chunk_id"],
                 "chapter_hint_ms": hint_ms,
                 "selected_ms": selected_ms,
-                "delta_ms": int(decision["delta_ms"]),
+                "delta_ms": int(selected_ms - hint_ms),
                 "status": decision["status"],
                 "reason": decision["reason"],
+                "search_stage": search_stage,
+                "search_radius_ms": search_radius_ms,
                 "left_words": decision.get("left_words", ""),
                 "right_words": decision.get("right_words", ""),
                 "gap_ms": decision.get("gap_ms"),
@@ -1232,25 +1332,20 @@ def stitch_chunks(
     sample-accurately into ``stitched_mix.wav`` and encoded once cleanly to AAC.
     Falls back to ``-c copy`` only when any chunk lacks ``mix_final.wav``.
     """
+    from .subtitle_variants import CHUNK_FILENAMES, STITCH_FILENAMES, chunk_output_for_variant
+
     chunks = read_json(job_dir / "chunks.json")
-    if bilingual:
-        target_filename = "output_dub_bilingual.mp4"
-        concat_filename = "concat_bilingual.txt"
-        default_out_name = "stitched_dub_bilingual.mp4"
-    elif hardsub:
-        target_filename = "output_dub_sub.mp4"
-        concat_filename = "concat_sub.txt"
-        default_out_name = "stitched_dub_sub.mp4"
-    else:
-        target_filename = "output_dub_clean.mp4"
-        concat_filename = "concat_clean.txt"
-        default_out_name = "stitched_dub_clean.mp4"
+    variant = "none" if not hardsub else ("bilingual" if bilingual else "zh_single")
+    target_filename = CHUNK_FILENAMES[variant]
+    concat_filename = {"zh_single": "concat_sub.txt", "bilingual": "concat_bilingual.txt",
+                       "none": "concat_clean.txt"}[variant]
+    default_out_name = STITCH_FILENAMES[variant]
 
     ready: list[Path] = []
     missing: list[str] = []
     for ch in chunks:
-        p = job_dir / "chunks" / ch["chunk_id"] / target_filename
-        if p.exists():
+        p = chunk_output_for_variant(job_dir / "chunks" / ch["chunk_id"], variant)
+        if p is not None:
             ready.append(p)
         else:
             missing.append(ch["chunk_id"])
@@ -1366,8 +1461,9 @@ def stitch_chunks(
         job_dir / "stitch_report.json",
         {
             "output": str(out_path),
+            "subtitle_variant": variant,
             "hardsub": hardsub,
-            "bilingual": bilingual,
+            "bilingual": variant == "bilingual",
             "audio_stitch_mode": audio_stitch_mode,
             "stitched_mix_wav": str(stitched_wav) if audio_stitch_mode == "pcm_zero_drift" else None,
             "av_delta_ms": av_delta_ms,

@@ -24,6 +24,7 @@ from .translator import (
     LLMCallTracker,
     LLMConfig,
     LLMRequestRejectedError,
+    audit_group_terminology,
     batch_rewrite_cues_tier2,
     batch_rewrite_groups_tier2,
     check_adjacent_cue_coherence,
@@ -963,14 +964,17 @@ def sync_cues_and_assemble(
                     target_syl = syl_now
             return target_syl
         if direction == "expand":
-            target_ms = base_w * 0.94
-            rate_sps = max(3.2, min(5.2, raw_rate))
+            rate_cap = 5.6 if batch_round == 0 else 6.6
+            target_ms = base_w * (0.90 if batch_round == 0 else 0.95)
+            rate_sps = max(3.5, min(rate_cap, raw_rate))
             target_syl = max(syl_now + 2, int(round(rate_sps * (target_ms / 1000.0))))
             if st["init_ms"] > allow_w * comfort_tempo:
                 cap_syl = max(syl_now + 2, init_syl - 1)
                 target_syl = min(cap_syl, target_syl)
             else:
-                max_exp = max(init_syl + 2, int(math.floor(init_syl * 1.65)))
+                win_upper = max(init_syl + 2, int(round(6.6 * (base_w * 0.98 / 1000.0))) + 2)
+                ratio_cap = max(init_syl + 3, int(math.ceil(init_syl * 2.6)))
+                max_exp = min(win_upper, max(int(math.floor(init_syl * 1.65)), ratio_cap))
                 target_syl = min(max_exp, target_syl)
             return target_syl if target_syl > syl_now else None
         # "ok" or "coherence": keep natural target syllable count matching window
@@ -1237,9 +1241,10 @@ def sync_cues_and_assemble(
         g_states = groups[g_idx]
         base_w = st["base_window_ms"]
         allow_w = st["allowed_ms"]
+        is_underflow_fallback = st["best_ms"] < base_w * min_fill_ratio and (base_w - st["best_ms"]) >= 450
         need_fallback = (
-            (tier2_config is None and (st["best_ms"] > allow_w * comfort_tempo or (st["best_ms"] < base_w * min_fill_ratio and (base_w - st["best_ms"]) >= 450)))
-            or (tier2_config is not None and st["best_ms"] > allow_w * max_tempo)
+            (tier2_config is None and (st["best_ms"] > allow_w * comfort_tempo or is_underflow_fallback))
+            or (tier2_config is not None and (st["best_ms"] > allow_w * max_tempo or is_underflow_fallback))
         )
         if not need_fallback:
             continue
@@ -1359,15 +1364,18 @@ def sync_cues_and_assemble(
                     break
         elif st["best_ms"] < base_w * min_fill_ratio and (base_w - st["best_ms"]) >= 450:
             init_syl = count_spoken_syllables(st["zh_initial"])
-            max_exp = max(init_syl, int(math.floor(init_syl * 1.65)))
+            win_upper = max(init_syl + 2, int(round(6.6 * (base_w * 0.98 / 1000.0))) + 2)
+            ratio_cap = max(init_syl + 3, int(math.ceil(init_syl * 2.6)))
+            max_exp = min(win_upper, max(int(math.floor(init_syl * 1.65)), ratio_cap))
             cur_zh = st["best_zh"]
             cur_ms = st["best_ms"]
             for r_idx in range(min(2, max_rewrites)):
                 syl_now = count_spoken_syllables(cur_zh)
-                rate_sps = max(2.5, syl_now / max(0.3, cur_ms / 1000.0))
+                raw_rate = syl_now / max(0.3, cur_ms / 1000.0)
+                rate_sps = max(3.5, min(6.2 if r_idx == 0 else 6.8, raw_rate))
                 target_ms = base_w * (0.93 if r_idx == 0 else 0.96)
-                target_syl = max(init_syl + 2, min(max_exp, int(round(rate_sps * (target_ms / 1000.0)))))
-                if target_syl <= init_syl:
+                target_syl = max(syl_now + 2, min(max_exp, int(round(rate_sps * (target_ms / 1000.0)))))
+                if target_syl <= syl_now:
                     break
                 cand_zh = rewrite_cue_for_timing(
                     text_en=st["en_clean"],
@@ -1388,10 +1396,17 @@ def sync_cues_and_assemble(
                 if base_w * min_fill_ratio <= st["best_ms"] <= allow_w * 1.04:
                     break
 
-    # Final group coherence audit (used for honest needs_review signaling)
+    # Final group coherence & tiered terminology audit (used for honest needs_review + soft warnings)
     final_group_coherence: dict[int, tuple[bool, list[str]]] = {}
+    final_group_soft_warnings: dict[int, list[dict[str, Any]]] = {}
     for g_idx, g_states in enumerate(groups):
         final_group_coherence[g_idx] = _check_group(g_states, use_ref=False)
+        t_audit = audit_group_terminology(
+            [s["en_clean"] for s in g_states],
+            [s["best_zh"] for s in g_states],
+            eff_glossary_data,
+        )
+        final_group_soft_warnings[g_idx] = list(t_audit.get("soft_warning_details") or [])
 
     # Phase 3: Parallel pitch-preserving FFmpeg rubberband (0.88x ~ 1.18x) & finalize cue metadata in exact order
     phase3_plans: list[dict[str, Any]] = []
@@ -1480,6 +1495,7 @@ def sync_cues_and_assemble(
 
         g_idx, _ = group_idx_by_cid[st["cid"]]
         grp_coh_ok, grp_coh_issues = final_group_coherence[g_idx]
+        grp_soft_warnings = list(final_group_soft_warnings.get(g_idx) or [])
 
         fill_ratio = round(final_ms / max(1, base_window_ms), 3)
         underflow_ms = max(0, base_window_ms - final_ms)
@@ -1546,6 +1562,7 @@ def sync_cues_and_assemble(
                 "timing_overflow": timing_overflow,
                 "group_coherence_ok": grp_coh_ok,
                 "group_coherence_issues": list(grp_coh_issues),
+                "term_soft_warnings": grp_soft_warnings,
                 "needs_review": False,
                 "infeasible_reason": "",
                 "sync_status": status,

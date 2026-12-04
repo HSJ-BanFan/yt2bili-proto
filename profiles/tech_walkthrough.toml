@@ -1,0 +1,55 @@
+# Account-independent production style; Channel policy belongs in local config.
+name = "tech_walkthrough"
+version = "1.0"
+description = "Matt Pocock 风格的技术演示与软件工程讲解。"
+
+[tts]
+provider = "edge"
+voice = "tech"
+rate = "+0%"
+voice_sps = 4.55
+
+[sync]
+min_fill_ratio = 0.85
+comfort_tempo = 1.08
+min_tempo = 0.88
+max_tempo = 1.18
+max_slide_ms = 350
+pause_preserve_ms = 450
+
+[audio]
+preset = "wilderness"
+bgm_mode = "duck-original"
+audio_consistency = "global"
+
+[subtitle]
+mode = "zh_single"
+font_family = "Microsoft YaHei"
+zh_fontsize = 58
+en_fontsize = 31
+max_zh_width = 18.5
+max_en_width = 62.0
+enable_term_notes = true
+note_anchor = "top_left"
+note_margin_r = 540
+
+[tone]
+domain_hint = "软件工程与技术教程"
+persona = "清晰、自然的中文技术讲解者"
+glossary_mode = "keep_domain_terms"
+acronym_keep = ["AI", "API", "CLI", "PR", "DDD", "ADR"]
+disfluency_policy = "dissolve"
+rules = ["代码、文件名与领域实体保持准确。", "用自然口语解释操作目的，不添原文没有的结论。"]
+few_shot_examples = [{ en = "Let's walk through this API.", zh = "咱们来看这个 API 怎么用。" }]
+
+[cover]
+backend = "html_playwright"
+template = "tech_walkthrough"
+badge_text = "中文配音"
+safe_center_4_3 = true
+keyframe_strategy = "representative"
+
+[publish_defaults]
+default_tid = 231
+default_human_type2 = 1011
+chapter_strategy = "native10_plus_pinned_full"
