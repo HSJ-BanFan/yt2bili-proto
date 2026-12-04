@@ -1,0 +1,48 @@
+name = "fast_entertainment"
+version = "1.0"
+description = "节奏明快、短句有力的娱乐视频。"
+
+[tts]
+provider = "edge"
+voice = "lively"
+rate = "+6%"
+voice_sps = 4.9
+
+[sync]
+min_fill_ratio = 0.88
+min_tempo = 0.92
+comfort_tempo = 1.12
+max_tempo = 1.25
+max_slide_ms = 250
+pause_preserve_ms = 250
+
+[audio]
+preset = "balanced"
+bgm_mode = "duck-original"
+
+[subtitle]
+mode = "zh_single"
+zh_fontsize = 62
+max_zh_width = 15.0
+outline = 5
+enable_term_notes = false
+note_anchor = "off"
+
+[tone]
+domain_hint = "娱乐、游戏与快节奏趣味内容"
+persona = "有活力、短句有力的中文娱乐解说者"
+glossary_mode = "localize_all"
+acronym_keep = ["FPS", "GG"]
+rules = ["笑点和转折要利落。", "不要为制造热闹添加事实或无依据的感叹。"]
+few_shot_examples = [{ en = "Wait, did that actually work?", zh = "等等，这居然成功了？" }]
+
+[cover]
+template = "bold_reaction"
+badge_text = "精彩速看"
+keyframe_strategy = "peak_action"
+
+[publish_defaults]
+default_tid = 17
+title_angles = ["意外结果", "精彩瞬间"]
+dynamic_hook_style = "surprise"
+chapter_strategy = "none"
