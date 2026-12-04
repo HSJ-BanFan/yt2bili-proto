@@ -2194,37 +2194,35 @@ def _english_restart(left: str, right: str) -> bool:
 
 def check_adjacent_cue_coherence(
     en_list: list[str], zh_list: list[str],
+    *, protected_cues: list[bool] | None = None, check_single_cues: bool = True,
 ) -> tuple[bool, list[str]]:
     """Conservative full-intent duplicate and broken-modifier checks across any adjacent cues."""
-    if len(en_list) != len(zh_list):
+    if len(en_list) != len(zh_list) or (protected_cues is not None and len(protected_cues) != len(zh_list)):
         return False, ["group_len_mismatch"]
+    protected = protected_cues if protected_cues is not None else [False] * len(zh_list)
     issues: list[str] = []
     for idx in range(len(zh_list) - 1):
+        if protected[idx] and protected[idx + 1]:
+            continue
         left, right = str(zh_list[idx] or ""), str(zh_list[idx + 1] or "")
         a, b = _normalized_intent(left), _normalized_intent(right)
         restart = _english_restart(en_list[idx], en_list[idx + 1])
-        deliberate_repeat = (
-            _normalized_intent(en_list[idx]) == _normalized_intent(en_list[idx + 1])
-            and bool(re.search(r"[.!?]\s*$", en_list[idx]))
-        )
-        if a and b and not deliberate_repeat:
-            exact = a == b and len(a) >= (4 if restart else 8)
+        if a and b and restart:
+            exact = a == b and len(a) >= 4
             # Numbers, negation and modal changes can reverse the meaning of
             # otherwise nearly identical Chinese. Never treat those as duplicates.
             marker_pattern = r"\d+|[零一二三四五六七八九十百千万两]+|不|没|未|无|别|能|可|会|要|必须"
             near = (
-                restart and min(len(a), len(b)) >= 8
+                min(len(a), len(b)) >= 8
                 and re.findall(marker_pattern, a) == re.findall(marker_pattern, b)
                 and SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.90
             )
             if exact or near:
-                issues.append(f"adjacent_duplicate:{idx}->{idx + 1}:{'restart' if restart else 'exact'}")
+                issues.append(f"adjacent_duplicate:{idx}->{idx + 1}:restart")
 
         left_core = re.sub(r"[\s，。！？、,.!?；;：:]+$", "", left)
         right_core = re.sub(r"^[\s，。！？、,.!?；;：:]+", "", right)
         compressed = bool(re.search(r"(?:净|清洁)上下文(?:子)?\s*(?:AI\s*)?助手", right_core, re.IGNORECASE))
-        if compressed:
-            issues.append(f"compressed_modifier:{idx + 1}:clean_context")
         strong_tail = left_core.endswith(("全新的", "崭新的", "干净的", "新的"))
         independent_restart = bool(re.match(r"\s*(?:a|an)\s+(?:new|clean|fresh)\b", en_list[idx + 1], re.IGNORECASE))
         # A possessive/nominalized 的 (e.g. 这是我的) is not a detached modifier.
@@ -2233,7 +2231,7 @@ def check_adjacent_cue_coherence(
             issues.append(f"dangling_modifier:{idx}->{idx + 1}")
     # The malformed noun phrase can also occur in a single cue.
     for idx, text in enumerate(zh_list):
-        if re.search(r"(?:净|清洁)上下文(?:子)?\s*(?:AI\s*)?助手", str(text), re.IGNORECASE):
+        if check_single_cues and not protected[idx] and re.search(r"(?:净|清洁)上下文(?:子)?\s*(?:AI\s*)?助手", str(text), re.IGNORECASE):
             issue = f"compressed_modifier:{idx}:clean_context"
             if issue not in issues:
                 issues.append(issue)
@@ -2255,11 +2253,15 @@ def validate_translation_cues(
     """Fail closed on unsafe automatic text without changing protected cues or timing."""
     en = [str(c.get("text_en") or c.get("en_clean") or "") for c in cues]
     zh = [str(c.get("zh_initial") or c.get("zh_draft") or "") for c in cues]
-    _, issues = check_adjacent_cue_coherence(en, zh)
+    protected = [bool(c.get("locked") or c.get("manual_override")) for c in cues]
+    _, issues = check_adjacent_cue_coherence(en, zh, protected_cues=protected)
     if previous_cue and cues:
         prev_en = str(previous_cue.get("text_en") or previous_cue.get("en_clean") or "")
         prev_zh = str(previous_cue.get("final_zh") or previous_cue.get("zh_initial") or previous_cue.get("zh_draft") or "")
-        _, boundary_issues = check_adjacent_cue_coherence([prev_en, en[0]], [prev_zh, zh[0]])
+        _, boundary_issues = check_adjacent_cue_coherence(
+            [prev_en, en[0]], [prev_zh, zh[0]],
+            protected_cues=[True, protected[0]], check_single_cues=False,
+        )
         issues.extend("previous_chunk:" + issue for issue in boundary_issues)
     for cue, text in zip(cues, zh):
         if cue.get("locked") or cue.get("manual_override"):

@@ -118,14 +118,114 @@ def canonicalize_publish_metadata(metadata: dict[str, Any], table: dict[str, Any
     return {"metadata": result, "issues": issues}
 
 
+def _artifact_shape_errors(payload: Any, kind: str) -> list[str]:
+    errors: list[str] = []
+
+    def text_fields(item: dict[str, Any], fields: tuple[str, ...], location: str) -> None:
+        for field in fields:
+            if field in item and item[field] is not None and not isinstance(item[field], str):
+                errors.append(f"{location}.{field} must be a string")
+
+    def object_items(items: Any, location: str, fields: tuple[str, ...]) -> None:
+        if not isinstance(items, list):
+            errors.append(f"{location} must be an array")
+            return
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                errors.append(f"{location}[{index}] must be an object")
+            else:
+                text_fields(item, fields, f"{location}[{index}]")
+
+    if kind == "cues":
+        items = payload.get("cues") if isinstance(payload, dict) else payload
+        object_items(items, "cues", ("final_zh", "zh_initial"))
+        return errors
+    if not isinstance(payload, dict):
+        return ["top level must be an object"]
+    if kind == "metadata":
+        text_fields(payload, ("title", "description"), "metadata")
+        if "chapters" in payload and payload["chapters"] is not None:
+            object_items(payload["chapters"], "chapters", ("title",))
+        if "tags" in payload and payload["tags"] is not None:
+            if not isinstance(payload["tags"], list) or any(not isinstance(tag, str) for tag in payload["tags"]):
+                errors.append("tags must be an array of strings")
+    elif kind == "report":
+        if "cues" in payload:
+            object_items(payload["cues"], "cues", ("final_zh", "zh_initial"))
+        if "config" in payload:
+            if not isinstance(payload["config"], dict):
+                errors.append("config must be an object")
+            else:
+                text_fields(payload["config"], ("bgm_mode",), "config")
+    elif kind == "glossary":
+        if "glossary" in payload:
+            flat = payload["glossary"]
+            if not isinstance(flat, dict) or any(not isinstance(value, str) for value in flat.values()):
+                errors.append("glossary must be an object of string targets")
+        if "term_entries" in payload:
+            entries = payload["term_entries"]
+            if not isinstance(entries, dict):
+                errors.append("term_entries must be an object")
+            else:
+                for index, entry in enumerate(entries.values()):
+                    location = f"term_entries item {index}"
+                    if not isinstance(entry, dict):
+                        errors.append(f"{location} must be an object")
+                        continue
+                    text_fields(entry, ("source", "target", "policy", "kind", "status", "note", "first_chunk"), location)
+                    for field in ("aliases", "zh_aliases"):
+                        values = entry.get(field)
+                        if values is not None and (not isinstance(values, list) or any(not isinstance(value, str) for value in values)):
+                            errors.append(f"{location}.{field} must be an array of strings")
+        if "term_conflicts" in payload:
+            object_items(payload["term_conflicts"], "term_conflicts", ("source", "canonical_target", "conflicting_target"))
+        if "revision" in payload and payload["revision"] is not None:
+            try:
+                int(payload["revision"])
+            except (TypeError, ValueError, OverflowError):
+                errors.append("revision must be an integer")
+        schema_fields = {"glossary", "term_entries", "term_conflicts", "revision", "schema_version"}
+        if not schema_fields.intersection(payload) and any(not isinstance(value, str) for value in payload.values()):
+            errors.append("flat glossary must contain string targets")
+    return errors
+
+
+def read_publish_artifact(
+    path: Path, *, job_dir: Path, kind: str, artifact_errors: list[dict[str, Any]],
+) -> Any:
+    """Read optional evidence independently, recording safe parse/IO/shape errors."""
+    artifact = path.relative_to(job_dir).as_posix()
+    try:
+        if not path.exists():
+            return None
+        payload = read_json(path)
+    except (OSError, ValueError) as exc:
+        # Exception messages can contain source paths or snippets of corrupt JSON.
+        artifact_errors.append({"artifact": artifact, "type": "read_error", "error": type(exc).__name__})
+        return None
+    errors = _artifact_shape_errors(payload, kind)
+    if errors:
+        artifact_errors.extend({"artifact": artifact, "type": "invalid_shape", "error": error} for error in errors)
+        return None
+    return payload
+
+
 def export_publish_package(job_dir: Path, stitched_chunks: list[str]) -> dict[str, Any]:
     """Export shared expressions and validate the persisted text for exactly the stitched chunks."""
+    artifact_errors: list[dict[str, Any]] = []
     glossary_path = job_dir / "glossary.json"
-    table = build_publish_expression_table(read_json(glossary_path) if glossary_path.exists() else {})
-    metadata_path = job_dir / "publish_metadata.json"
-    if not metadata_path.exists():
-        metadata_path = job_dir / "meta.json"
-    raw_metadata = read_json(metadata_path) if metadata_path.exists() else {}
+    glossary = read_publish_artifact(glossary_path, job_dir=job_dir, kind="glossary", artifact_errors=artifact_errors)
+    table = build_publish_expression_table(glossary or {})
+    publish_metadata_path = job_dir / "publish_metadata.json"
+    meta_path = job_dir / "meta.json"
+    publish_metadata = read_publish_artifact(publish_metadata_path, job_dir=job_dir, kind="metadata", artifact_errors=artifact_errors)
+    source_metadata = read_publish_artifact(meta_path, job_dir=job_dir, kind="metadata", artifact_errors=artifact_errors)
+    metadata_path = None
+    if publish_metadata is not None:
+        metadata_path = publish_metadata_path
+    elif source_metadata is not None:
+        metadata_path = meta_path
+    raw_metadata = publish_metadata if publish_metadata is not None else source_metadata or {}
     metadata = {key: raw_metadata[key] for key in ("title", "description", "chapters", "tags") if key in raw_metadata}
     aligned = canonicalize_publish_metadata(metadata, table)
     after = canonicalize_publish_metadata(aligned["metadata"], table)
@@ -137,14 +237,11 @@ def export_publish_package(job_dir: Path, stitched_chunks: list[str]) -> dict[st
         # synced_cues is the text actually rendered/dubbed; editable text may
         # contain pending user edits that have not been rendered yet.
         cues_path = chunk_dir / "synced_cues.json"
-        cues: list[dict[str, Any]] | None = None
-        if cues_path.exists():
-            payload = read_json(cues_path)
-            cues = payload if isinstance(payload, list) else payload.get("cues")
-        else:
-            report_path = chunk_dir / "sync_report.json"
-            if report_path.exists():
-                cues = read_json(report_path).get("cues")
+        payload = read_publish_artifact(cues_path, job_dir=job_dir, kind="cues", artifact_errors=artifact_errors)
+        report = read_publish_artifact(chunk_dir / "sync_report.json", job_dir=job_dir, kind="report", artifact_errors=artifact_errors)
+        cues = payload.get("cues") if isinstance(payload, dict) else payload
+        if not cues and report is not None:
+            cues = report.get("cues")
         if not cues:
             unavailable.append(chunk_id)
             continue
@@ -156,15 +253,16 @@ def export_publish_package(job_dir: Path, stitched_chunks: list[str]) -> dict[st
     package = {
         "schema_version": 1,
         "expression_table": table,
-        "metadata_source": metadata_path.name if metadata_path.exists() else None,
+        "metadata_source": metadata_path.name if metadata_path is not None else None,
         "metadata": aligned["metadata"],
         "metadata_issues": aligned["issues"],
         "metadata_remaining_issues": after["issues"],
         "subtitle_dubbing_issues": cue_issues,
         "checked_cues": checked_cues,
         "unavailable_cue_chunks": unavailable,
-        "validation_complete": bool(glossary_path.exists() and metadata_path.exists() and not unavailable),
-        "consistent": not (cue_issues or after["issues"] or table["ambiguous_aliases"]),
+        "artifact_errors": artifact_errors,
+        "validation_complete": bool(glossary is not None and metadata_path is not None and not unavailable and not artifact_errors),
+        "consistent": not (cue_issues or after["issues"] or table["ambiguous_aliases"] or artifact_errors),
         "stitched_chunks": list(stitched_chunks),
     }
     write_json(job_dir / "publish_package.json", package)

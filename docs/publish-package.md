@@ -20,7 +20,7 @@ Chapter objects keep their timing fields.
 Source paths and unrelated job settings are excluded from the export.
 
 Subtitle and dubbing validation reads `synced_cues.json` for each stitched chunk.
-If that file is absent, validation reads the `cues` field of `sync_report.json`.
+If that file is absent, malformed, or has no cues, validation reads the `cues` field of a valid `sync_report.json`.
 Pending edits in `cues_editable.json` do not describe the rendered media.
 Missing chunks retain the existing stitch behavior and appear in `stitch_report.json`.
 
@@ -52,6 +52,18 @@ The export does not modify rendered subtitles or audio.
 Check both values before treating the package as verified.
 `unavailable_cue_chunks` identifies chunks whose cue evidence is absent.
 
+Each optional artifact is checked for read errors, invalid JSON, and unsupported container or item shapes.
+`artifact_errors` names the artifact relative to the job directory and records the error type or invalid field shape.
+Exception messages and corrupt JSON contents are excluded from these errors.
+Malformed `publish_metadata.json` falls back to valid `meta.json`, and malformed synced cues can fall back to valid report cues.
+Fallback preserves the original error. Any artifact error makes both `consistent` and `validation_complete` false.
+Metadata artifacts are checked independently when present, as are synced cues and sync reports.
+
+Optional publish failures do not discard a successfully stitched video or prevent a fresh `stitch_report.json`.
+If package export or writing fails, the report sets `publish_package` to null and both publish validation flags to false.
+`publish_export_error` records that failure. A pre-existing package is never referenced as fresh proof after an export failure.
+The report also records `bgm_artifact_errors` when optional sync reports cannot provide valid BGM metadata before stitching.
+
 The CLI also returns `publish_package`, `publish_consistent`, and `publish_validation_complete`.
 
 ## Text validation helpers
@@ -63,6 +75,9 @@ Set `normalize=False` to validate subtitle or dubbing text without changing that
 
 Translation, reflection, and group rewrite validation use the same expression table.
 Automatic translation raises `TranslationCoherenceError` for identifiable adjacent duplicates, broken modifiers, or terminology drift.
+Fatal duplicate detection requires English restart or disfluency evidence. Complete English paraphrases can share identical Chinese text.
+Translation and reflection skip cue-local defects on protected cues and pair defects where both cues are protected.
+Previous-chunk validation checks the shared boundary without revalidating defects local to the already-completed previous cue.
 Tier-2 group rewrites reject an unsafe whole-group candidate.
 The checks preserve cue IDs, ordering, and timing. Protected cue text remains unchanged.
 The grammar and near-duplicate checks are conservative and do not replace semantic or audio review.
