@@ -150,6 +150,25 @@ class LLMOutputTruncatedError(RuntimeError):
     """Raised when the provider finishes with finish_reason='length' before completing the response."""
 
 
+class LLMRequestRejectedError(RuntimeError):
+    """Raised when the provider rejects request parameters (HTTP 400/422) and splitting/retrying cannot recover."""
+
+
+_CONTEXT_LENGTH_ERROR_MARKERS = (
+    "context length",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+    "token limit",
+)
+
+
+def _is_context_length_error(detail: str) -> bool:
+    low = detail.lower()
+    return any(marker in low for marker in _CONTEXT_LENGTH_ERROR_MARKERS)
+
+
 def _llm_cache_settings(cfg: LLMConfig) -> dict[str, str]:
     safe = sanitize_llm_config_for_report(cfg)
     configured = (
@@ -211,6 +230,7 @@ def _call_llm_api(
         headers["Authorization"] = f"Bearer {cfg.api_key}"
 
     last_err: Exception | None = None
+    non_recoverable_http = False
     t0 = time.time()
     for attempt in range(retries):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -266,6 +286,7 @@ def _call_llm_api(
                 continue
             last_err = RuntimeError(f"HTTP {exc.code}: {detail}" if detail else str(exc))
             if exc.code in (400, 422):
+                non_recoverable_http = not _is_context_length_error(detail)
                 break
             if exc.code in (408, 504) and not retry_on_timeout:
                 break
@@ -297,7 +318,10 @@ def _call_llm_api(
         )
     safe_endpoint = sanitize_llm_config_for_report(cfg)["base_url"]
     message = f"LLM API call failed ({model_name} @ {safe_endpoint}): {last_err}"
-    raise RuntimeError(sanitize_llm_error(message, cfg)) from None
+    safe_message = sanitize_llm_error(message, cfg)
+    if non_recoverable_http:
+        raise LLMRequestRejectedError(safe_message) from None
+    raise RuntimeError(safe_message) from None
 
 
 def _call_index_api(
@@ -1103,7 +1127,7 @@ def enrich_chunk_glossary_before_translate(
             cue_count=len(candidates),
         )
         parsed = _parse_json_lenient(raw)
-    except ConfigError:
+    except (ConfigError, LLMRequestRejectedError):
         raise
     except Exception:
         return []
@@ -1833,7 +1857,7 @@ def translate_cues_in_blocks(
                 stage="translate_budgeted",
                 cue_count=len(block),
             )
-        except ConfigError:
+        except (ConfigError, LLMRequestRejectedError):
             raise
         except Exception:
             if len(block) > 1:
@@ -2321,7 +2345,7 @@ def reflect_polish_cues(
                 stage="reflect_polish",
                 cue_count=len(block),
             )
-        except ConfigError:
+        except (ConfigError, LLMRequestRejectedError):
             raise
         except LLMOutputTruncatedError:
             if len(block) > 1:
@@ -2469,7 +2493,7 @@ def batch_rewrite_cues_tier2(
                 stage="batch_surgical_rewrite",
                 cue_count=len(sub_items),
             )
-        except ConfigError:
+        except (ConfigError, LLMRequestRejectedError):
             raise
         except Exception as exc:
             if len(sub_items) > 1:
@@ -2684,7 +2708,7 @@ def batch_rewrite_groups_tier2(
                 stage="batch_group_rewrite",
                 cue_count=len(all_cues),
             )
-        except ConfigError:
+        except (ConfigError, LLMRequestRejectedError):
             raise
         except Exception as exc:
             if len(sub_groups) > 1:

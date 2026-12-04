@@ -23,6 +23,7 @@ from .translator import (
     INDEX_API_URL,
     LLMCallTracker,
     LLMConfig,
+    LLMRequestRejectedError,
     batch_rewrite_cues_tier2,
     batch_rewrite_groups_tier2,
     check_group_coherence,
@@ -1050,7 +1051,7 @@ def sync_cues_and_assemble(
                     tier2_config=tier2_config,
                     tracker=tracker,
                 )
-            except ConfigError:
+            except (ConfigError, LLMRequestRejectedError):
                 raise
             except Exception as exc:
                 for g_req, g_states, _ in flagged_group_refs:

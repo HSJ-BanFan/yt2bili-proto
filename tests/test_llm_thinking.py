@@ -27,6 +27,7 @@ from yt2bili_proto.config import (
 from yt2bili_proto.translator import (
     LLMCallTracker,
     LLMOutputTruncatedError,
+    LLMRequestRejectedError,
     _call_llm_api,
     _llm_cache_settings,
     batch_rewrite_cues_tier2,
@@ -563,6 +564,103 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
                 # Exactly one request sent: never stripped reasoning_effort and never retried identically.
                 self.assertEqual(len(self.requests), 1)
                 self.assertEqual(self.requests[0]["reasoning_effort"], "medium")
+
+    def test_provider_400_422_parameter_rejection_does_not_split_multi_item_batches(self) -> None:
+        cfg = LLMConfig(
+            base_url="https://api.openai.com/v1/chat/completions",
+            model="gpt-5",
+            thinking_level="xhigh",
+            max_tokens=4096,
+            retries=3,
+        )
+
+        # 1. Multi-group batch_rewrite_groups_tier2 sends exactly 1 request and raises immediately.
+        groups = [
+            {
+                "sentence_id": 1,
+                "cues": [{"id": 1, "en_clean": "First.", "zh_current": "第一句", "target_syl": 4, "direction": "shorten", "measured_ms": 2000, "allowed_ms": 1400}],
+            },
+            {
+                "sentence_id": 2,
+                "cues": [{"id": 2, "en_clean": "Second.", "zh_current": "第二句", "target_syl": 4, "direction": "shorten", "measured_ms": 2000, "allowed_ms": 1400}],
+            },
+        ]
+        err_group = urllib.error.HTTPError(
+            cfg.base_url, 400, "Bad Request", {},  # type: ignore[arg-type]
+            io.BytesIO(b'{"error":{"message":"unsupported reasoning_effort value xhigh"}}'),
+        )
+        self.responses.append(err_group)
+        try:
+            with self.assertRaises(LLMRequestRejectedError):
+                batch_rewrite_groups_tier2(flagged_groups=groups, glossary={}, tier2_config=cfg, max_cues_per_batch=12)
+        finally:
+            err_group.close()
+        self.assertEqual(len(self.requests), 1)
+
+        # 2. Multi-cue batch_rewrite_cues_tier2 sends exactly 1 request on HTTP 422.
+        self.requests.clear()
+        self.responses.clear()
+        items = [
+            {"id": 1, "en_clean": "One.", "zh_current": "第一条", "target_syl": 4, "direction": "shorten", "measured_ms": 2000, "allowed_ms": 1400},
+            {"id": 2, "en_clean": "Two.", "zh_current": "第二条", "target_syl": 4, "direction": "shorten", "measured_ms": 2000, "allowed_ms": 1400},
+        ]
+        err_surgical = urllib.error.HTTPError(
+            cfg.base_url, 422, "Unprocessable Entity", {},  # type: ignore[arg-type]
+            io.BytesIO(b'{"error":{"message":"invalid reasoning_effort"}}'),
+        )
+        self.responses.append(err_surgical)
+        try:
+            with self.assertRaises(LLMRequestRejectedError):
+                batch_rewrite_cues_tier2(flagged_items=items, glossary={}, tier2_config=cfg, max_batch_size=10)
+        finally:
+            err_surgical.close()
+        self.assertEqual(len(self.requests), 1)
+
+        # 3. Multi-cue translate_cues_in_blocks sends exactly 1 request and does not split or fall back.
+        self.requests.clear()
+        self.responses.clear()
+        cues = [
+            {"id": 1, "start_ms": 0, "end_ms": 1800, "duration_ms": 1800, "text_en": "Hello world.", "sentence_id": 1},
+            {"id": 2, "start_ms": 1800, "end_ms": 3600, "duration_ms": 1800, "text_en": "Second sentence.", "sentence_id": 2},
+        ]
+        err_translate = urllib.error.HTTPError(
+            cfg.base_url, 400, "Bad Request", {},  # type: ignore[arg-type]
+            io.BytesIO(b'{"error":{"message":"unsupported reasoning_effort"}}'),
+        )
+        self.responses.append(err_translate)
+        try:
+            with self.assertRaises(LLMRequestRejectedError):
+                translate_cues_in_blocks(
+                    cues,
+                    meta={"title": "Demo"},
+                    chunk={"chunk_id": "chunk_000", "title": "Demo"},
+                    glossary_data={"glossary": {}, "term_entries": {}, "style": "demo"},
+                    out_path=self.root / "translated_400.json",
+                    glossary_path=self.root / "glossary.json",
+                    llm_config=cfg,
+                )
+        finally:
+            err_translate.close()
+        self.assertEqual(len(self.requests), 1)
+
+        # 4. Context-length HTTP 400 still allows batch splitting to recover.
+        self.requests.clear()
+        self.responses.clear()
+        err_ctx = urllib.error.HTTPError(
+            cfg.base_url, 400, "Bad Request", {},  # type: ignore[arg-type]
+            io.BytesIO(b'{"error":{"message":"This model maximum context length is exceeded"}}'),
+        )
+        self.responses.extend([
+            err_ctx,
+            FakeChatResponse('[{"id":1,"zh":"第一组恢复"}]', finish_reason="stop"),
+            FakeChatResponse('[{"id":2,"zh":"第二组恢复"}]', finish_reason="stop"),
+        ])
+        try:
+            recovered = batch_rewrite_groups_tier2(flagged_groups=groups, glossary={}, tier2_config=cfg, max_cues_per_batch=12)
+        finally:
+            err_ctx.close()
+        self.assertEqual(recovered, {1: "第一组恢复", 2: "第二组恢复"})
+        self.assertEqual(len(self.requests), 3)
 
     def test_surgical_rewrite_splits_and_recovers_on_truncation(self) -> None:
         cfg = LLMConfig(
