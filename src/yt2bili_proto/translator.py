@@ -11,9 +11,12 @@ import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
-from dataclasses import dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
+
+from .profiles import ToneCardConfig
+from . import tone_prompts
 
 from .utils import count_spoken_syllables, extract_numbers_and_codes, read_json, sha256_obj, write_json
 
@@ -21,7 +24,7 @@ from .config import (
     ENV_LLM_API_KEY, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
     ENV_TIER2_API_KEY, ENV_TIER2_BASE_URL, ENV_TIER2_MODEL,
     HOMURA_MODEL, INDEX_API_URL, INDEX_CALL_DEFAULTS, INDEX_USER_AGENT, TRANSLATE_MODEL,
-    ConfigError, LLMConfig, StageLLMParams,
+    ConfigError, LLMConfig, LLMRequestRejectedError, StageLLMParams,
     _is_index_endpoint, _model_supports_temperature, _normalize_chat_url,
     resolve_fallback_config, resolve_llm_config, resolve_thinking_payload, resolve_tier2_config,
     resolve_stage_params, sanitize_llm_config_for_report, sanitize_llm_error, stage_call_kwargs,
@@ -151,10 +154,6 @@ class LLMOutputTruncatedError(RuntimeError):
     """Raised when the provider finishes with finish_reason='length' before completing the response."""
 
 
-class LLMRequestRejectedError(RuntimeError):
-    """Raised when the provider rejects request parameters (HTTP 400/422) and splitting/retrying cannot recover."""
-
-
 _CONTEXT_LENGTH_ERROR_MARKERS = (
     "context length",
     "maximum context",
@@ -199,6 +198,7 @@ def _call_llm_api(
     tier: str = "tier1",
     stage: str = "translate",
     cue_count: int = 1,
+    system_prompt: str | None = None,
 ) -> str:
     cfg = llm_config or resolve_llm_config()
     endpoint = _normalize_chat_url(cfg.base_url)
@@ -219,6 +219,8 @@ def _call_llm_api(
         "max_tokens": max_tokens,
     }
     payload.update(cfg.extra_body)
+    if system_prompt is not None:
+        payload["messages"].insert(0, {"role": "system", "content": system_prompt})
     if allow_temp:
         payload["temperature"] = temperature
     payload.update(thinking_payload)
@@ -1601,6 +1603,7 @@ def build_global_pass0_glossary(
     batch_size: int = 24,
     from_chunk: int | None = None,
     to_chunk: int | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> dict[str, Any]:
     """Pass-0 Phase 2: Global statistical recall + 1-2 batched LLM 4-way classifications -> frozen glossary.json."""
     cfg = llm_config or resolve_llm_config()
@@ -1697,6 +1700,7 @@ def build_global_pass0_glossary(
         try:
             raw = _call_llm_api(
                 prompt,
+                **({"system_prompt": tone_prompts.build_chunk_glossary_system_prompt(tone)} if tone else {}),
                 llm_config=cfg,
                 **stage_call_kwargs(cfg, "glossary_pass0_global", len(batch)),
                 tracker=tracker,
@@ -1833,6 +1837,7 @@ def enrich_chunk_glossary_before_translate(
     llm_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
     max_candidates: int = 16,
+    tone: ToneCardConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Stage 2: Pre-Block-1 LLM 4-way classification of locally recalled chunk term candidates.
 
@@ -1888,6 +1893,7 @@ def enrich_chunk_glossary_before_translate(
     try:
         raw = _call_llm_api(
             prompt,
+                **({"system_prompt": tone_prompts.build_chunk_glossary_system_prompt(tone)} if tone else {}),
             llm_config=cfg,
             **stage_call_kwargs(cfg, "enrich_glossary", len(candidates)),
             tracker=tracker,
@@ -1964,6 +1970,7 @@ def extract_or_load_glossary(
     force: bool = False,
     llm_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> dict[str, Any]:
     """Build or load a video-wide shared atomic glossary (schema v2) so all batches stay consistent."""
     if glossary_path.exists() and not force:
@@ -2006,6 +2013,7 @@ Transcript excerpt:
 
     raw = _call_llm_api(
         prompt,
+                **({"system_prompt": tone_prompts.build_pass0_glossary_system_prompt(tone)} if tone else {}),
         llm_config=cfg,
         **stage_call_kwargs(cfg, "glossary", len(sample_cues)),
         tracker=tracker,
@@ -2561,6 +2569,7 @@ def translate_cues_in_blocks(
     voice_sps: float = 4.55,
     llm_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + scoped glossary + Tier-1 repair."""
     cfg = llm_config or resolve_llm_config()
@@ -2591,7 +2600,9 @@ def translate_cues_in_blocks(
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
-            "cues": [(c["id"], _cue_group_id(c), c["text_en"], budgets[int(c["id"])]) for c in cues],
+            **({"tone": asdict(tone)} if tone is not None else {}),
+            "cues": [(c["id"], _cue_group_id(c), c["text_en"], budgets[int(c["id"])])
+                     + ((c["speaker_id"],) if c.get("speaker_id") is not None else ()) for c in cues],
             "glossary": glossary,
             "term_entries": term_entries_digest,
             "glossary_revision": int(glossary_data.get("revision") or 1),
@@ -2712,10 +2723,15 @@ def translate_cues_in_blocks(
 输入：
 {items_json}"""
 
+        if tone is not None:
+            prompt = json.dumps({"title": meta.get("title", ""), "chunk": chunk.get("title", ""),
+                "glossary": glossary_data, "context": ctx_lines, "want_summary": want_summary,
+                "cues": [{**item, "min_syllables": budgets[item["id"]][0], "max_syllables": budgets[item["id"]][1]} for item in compact_items]}, ensure_ascii=False)
         raw = ""
         try:
             raw = _call_llm_api(
                 prompt,
+                **({"system_prompt": tone_prompts.build_translate_block_system_prompt(tone)} if tone else {}),
                 llm_config=cfg,
                 **stage_call_kwargs(cfg, "translate_block", len(block)),
                 retry_on_timeout=(len(block) == 1),
@@ -2822,6 +2838,7 @@ def translate_cues_in_blocks(
                 zh = _clean_spoken_zh(
                     _call_llm_api(
                         single_prompt,
+                **({"system_prompt": tone_prompts.build_translate_block_system_prompt(tone)} if tone else {}),
                         llm_config=cfg,
                         **stage_call_kwargs(cfg, "translate_fallback_single"),
                         tracker=tracker,
@@ -3250,6 +3267,7 @@ def reflect_polish_cues(
     llm_config: LLMConfig | None = None,
     block_size: int | None = None,
     tracker: LLMCallTracker | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Optional dedicated reflection pass (enabled via --two-pass-reflect or when using basic Tier-1)."""
     cfg = llm_config or resolve_llm_config()
@@ -3275,6 +3293,7 @@ def reflect_polish_cues(
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
+            **({"tone": asdict(tone)} if tone is not None else {}),
             "cues": [
                 (c["id"], c.get("en_clean") or c.get("text_en", ""), c.get("zh_draft") or c.get("zh_initial", ""))
                 for c in translated_cues
@@ -3325,6 +3344,7 @@ def reflect_polish_cues(
         try:
             raw = _call_llm_api(
                 prompt,
+                **({"system_prompt": tone_prompts.build_translate_block_system_prompt(tone)} if tone else {}),
                 llm_config=cfg,
                 **stage_call_kwargs(cfg, "reflect_polish", len(block)),
                 retry_on_timeout=(len(block) == 1),
@@ -3576,6 +3596,7 @@ def batch_rewrite_groups_tier2(
     glossary_data: dict[str, Any] | None = None,
     tracker: LLMCallTracker | None = None,
     max_cues_per_batch: int | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> dict[int, str]:
     """Whole-group joint Tier-2 rewrite preserving locked cues verbatim and sub-batching strictly on group boundaries."""
     if not flagged_groups:
@@ -3689,6 +3710,7 @@ def batch_rewrite_groups_tier2(
         try:
             raw = _call_llm_api(
                 prompt,
+                **({"system_prompt": tone_prompts.build_tier2_rewrite_system_prompt(tone)} if tone else {}),
                 llm_config=tier2_config,
                 **stage_call_kwargs(tier2_config, "batch_group_rewrite", len(all_cues)),
                 retry_on_timeout=(len(sub_groups) == 1),
@@ -3761,6 +3783,7 @@ def rewrite_cue_for_timing(
     next_zh: str = "",
     tracker: LLMCallTracker | None = None,
     fallback_config: LLMConfig | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> str:
     """Free Bilibili Index-Homura-9B fallback for single-cue bidirectional syllable rewriting."""
     if direction not in ("shorten", "expand"):
@@ -3814,6 +3837,7 @@ def rewrite_cue_for_timing(
     cfg = fallback_config if fallback_config is not None else LLMConfig(model=HOMURA_MODEL)
     raw = _call_llm_api(
         prompt,
+                **({"system_prompt": tone_prompts.build_single_rewrite_system_prompt(tone)} if tone else {}),
         llm_config=cfg,
         **stage_call_kwargs(cfg, "timing_fallback"),
         tier="tier2-free" if _is_index_endpoint(cfg.base_url) else "fallback",
@@ -3821,5 +3845,10 @@ def rewrite_cue_for_timing(
         stage=f"homura_{direction}",
         cue_count=1,
     )
+    if tone is not None:
+        parsed = _parse_json_lenient(raw)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("zh"), str):
+            raise ValueError("Timing rewriter must return a JSON object with zh")
+        return _clean_spoken_zh(parsed["zh"])
     first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), raw.strip())
     return _clean_spoken_zh(first_line)

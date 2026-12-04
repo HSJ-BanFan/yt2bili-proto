@@ -2834,6 +2834,10 @@ def build_canonical_cues(
             we = max(ws, min(chunk_duration_ms, int(w["end_ms"])))
             prob = round(float(w.get("prob", 1.0)), 3)
             w_item: dict[str, Any] = {"word": w["word"], "start_ms": ws, "end_ms": we, "prob": prob}
+            if "speaker_id" in w:
+                if w["speaker_id"] is not None and not isinstance(w["speaker_id"], str):
+                    raise ValueError("ASR speaker_id must be a string or null")
+                w_item["speaker_id"] = w["speaker_id"]
             w_flags = list(w.get("edge_flags") or [])
             if w_flags:
                 w_item["edge_flags"] = w_flags
@@ -2847,6 +2851,8 @@ def build_canonical_cues(
                 "end_ms": end_ms,
                 "base_window_ms": end_ms - start_ms,
                 "text_en": _join_words(g),
+                "speaker_id": (g[0].get("speaker_id") if all(w.get("speaker_id") == g[0].get("speaker_id") for w in g)
+                               else None),
                 "word_count": len(g),
                 "low_conf_words": low_conf,
                 "words": cue_words,

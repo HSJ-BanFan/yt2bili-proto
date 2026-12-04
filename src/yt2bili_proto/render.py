@@ -1433,11 +1433,17 @@ def generate_subtitles(
     enable_term_notes: bool = True,
     already_annotated_terms: set[str] | None = None,
     chunk_duration_ms: int | None = None,
+    subtitle_profile: Any = None,
 ) -> tuple[Path, Path, list[dict[str, Any]]]:
     """Generate strict single-line SRT, styled ASS hardsub (WrapStyle=2 + \\fscx + visual-only NOTE layer), and cards JSON.
 
     Returns (srt_path, ass_path, cards). Also writes ``{output_stem}_notes.json`` with visual ASS term annotations.
     """
+    if subtitle_profile is not None:
+        font_name = subtitle_profile.font_family
+        max_zh_width, max_en_width = subtitle_profile.max_zh_width, subtitle_profile.max_en_width
+        sub_box = subtitle_profile.sub_box
+        enable_term_notes = enable_term_notes and subtitle_profile.enable_term_notes and subtitle_profile.note_anchor != "off"
     ensure_dir(chunk_dir)
     srt_path = chunk_dir / f"{output_stem}.srt"
     ass_path = chunk_dir / f"{output_stem}.ass"
@@ -1486,6 +1492,13 @@ def generate_subtitles(
     en_margin_v = 30
     en_outline = 10 if sub_box else 2.8
     en_shadow = 0 if sub_box else 1.2
+    if subtitle_profile is not None:
+        zh_fontsize, en_fontsize = subtitle_profile.zh_fontsize, subtitle_profile.en_fontsize
+        zh_margin_v = subtitle_profile.margin_v
+        zh_outline = en_outline = subtitle_profile.outline
+        zh_shadow = en_shadow = subtitle_profile.shadow
+    note_alignment = 9 if subtitle_profile is not None and subtitle_profile.note_anchor == "top_right" else 7
+    note_margin_r = subtitle_profile.note_margin_r if subtitle_profile is not None else 540
 
     # Independent visual-only top-left annotation style (Alignment=7, translucent dark pill box, right margin avoids webcam)
     note_fontsize = 28
@@ -1503,7 +1516,7 @@ ScaledBorderAndShadow: yes
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: ZH,{font_name},{zh_fontsize},&H00FFFFFF,&H0000FFFF,&H000A0A0A,{back_colour},-1,0,0,0,100,100,1,0,{border_style},{zh_outline},{zh_shadow},2,90,90,{zh_margin_v},1
 Style: EN,{font_name},{en_fontsize},&H00DCE6F2,&H0000FFFF,&H000A0A0A,{back_colour},0,0,0,0,100,100,0,0,{border_style},{en_outline},{en_shadow},2,90,90,{en_margin_v},1
-Style: NOTE,{font_name},{note_fontsize},&H00F2F4F8,&H0000FFFF,&H0012161E,&H8812161E,0,0,0,0,100,100,0.5,0,3,10,0,7,48,540,{note_slot_margins[0]},1
+Style: NOTE,{font_name},{note_fontsize},&H00F2F4F8,&H0000FFFF,&H0012161E,&H8812161E,0,0,0,0,100,100,0.5,0,3,10,0,{note_alignment},48,{note_margin_r},{note_slot_margins[0]},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -1550,7 +1563,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             f"{{\\fad(180,220){scale_tag}\\b1\\c&H0080D4FF&}}注 {term_esc}"
             f"{{\\b0\\c&H00F2F4F8&}}：{note_esc}"
         )
-        events.append(f"Dialogue: 2,{st},{et},NOTE,,48,540,{margin_v},,{note_payload}")
+        events.append(f"Dialogue: 2,{st},{et},NOTE,,48,{note_margin_r},{margin_v},,{note_payload}")
 
     ass_path.write_text(ass_header + "\n".join(events) + "\n", encoding="utf-8")
     return srt_path, ass_path, cards
@@ -1788,25 +1801,12 @@ def write_editable_cues(
     path: Path,
     *,
     overwrite: bool = False,
+    reset_human_edits: bool = False,
 ) -> Path:
     """Write clean editable cues JSON for human/Agent review; preserve existing file unless overwrite=True."""
-    if path.exists() and not overwrite:
-        return path
-
-    items = [
-        {
-            "id": int(c["id"]),
-            "start_ms": int(c.get("start_ms", c.get("actual_start_ms", 0))),
-            "end_ms": int(c.get("end_ms", c.get("actual_end_ms", 0))),
-            "en_clean": str(c.get("en_clean") or c.get("text_en") or ""),
-            "zh": str(c.get("final_zh") or c.get("zh_initial") or ""),
-            "locked": False,
-            "note": str(c.get("sync_status") or ""),
-        }
-        for c in synced_cues
-    ]
-    write_json(path, items)
-    return path
+    from .pipeline.runner import merge_editable_cues
+    return merge_editable_cues(synced_cues, path, overwrite=overwrite,
+                               reset_human_edits=reset_human_edits)
 
 
 def load_editable_overrides(path: Path) -> dict[int, dict[str, Any]]:
@@ -1829,7 +1829,8 @@ def load_editable_overrides(path: Path) -> dict[int, dict[str, Any]]:
         cleaned = dict(item)
         cleaned["id"] = cid
         cleaned["zh"] = str(item.get("zh") or "").strip()
-        cleaned["locked"] = bool(item.get("locked", False))
+        cleaned["human_locked"] = bool(item.get("human_locked", False))
+        cleaned["locked"] = bool(item.get("human_locked") or item.get("locked", False))
         overrides[cid] = cleaned
     return overrides
 
@@ -2063,6 +2064,9 @@ def verify_and_build_review_html(
     }
     if audio_config is not None:
         report["config"]["audio_mix"] = dict(audio_config)
+    from .pipeline.runner import human_glossary_warnings
+    human_warnings = human_glossary_warnings(synced_cues, glossary_data)
+    report["human_edit_warnings"] = human_warnings
     write_json(chunk_dir / "sync_report.json", report)
 
     # Group subtitle cards by cue_id for per-row preview
@@ -2505,5 +2509,12 @@ function switchDubTrack(filename, btnId) {{
 </html>"""
 
     review_path = chunk_dir / "review.html"
+    if human_warnings:
+        warning_html = "<section class='human-edit-warnings'><h2>Human-locked Glossary warnings</h2><ul>"
+        warning_html += "".join(f"<li>Cue {w['cue_id']}: {html.escape(w['source'])} requires "
+                                f"{html.escape(w['target'])}; retained human text: {html.escape(w['human_zh'])}</li>"
+                                for w in human_warnings)
+        warning_html += "</ul></section>"
+        review_html = review_html.replace("</body>", warning_html + "</body>")
     review_path.write_text(review_html, encoding="utf-8")
     return report, review_path
