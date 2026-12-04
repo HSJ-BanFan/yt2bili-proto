@@ -24,6 +24,24 @@ ENV_TIER2_API_KEY = f"{_ENV_PREFIX}TIER2_API_KEY"
 ENV_TIER2_MODEL = f"{_ENV_PREFIX}TIER2_MODEL"
 
 
+THINKING_LEVELS = ("auto", "off", "on", "minimal", "low", "medium", "high", "xhigh", "max")
+THINKING_PROTOCOLS = ("auto", "openai_effort", "openrouter", "chat_template", "deepseek_thinking", "none")
+_PROTOCOL_SUPPORTED_LEVELS: dict[str, tuple[str, ...]] = {
+    "openai_effort": ("off", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "openrouter": ("off", "on", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "chat_template": ("off", "on"),
+    "deepseek_thinking": ("off", "on"),
+    "none": (),
+    "unknown": (),
+}
+_ROLE_STAGES: dict[str, tuple[str, ...]] = {
+    "tier1": ("glossary", "enrich_glossary", "translate_block", "translate_fallback_single", "reflect_polish"),
+    "tier2": ("batch_surgical_rewrite", "batch_group_rewrite"),
+    "fallback": ("timing_fallback",),
+}
+_EXTRA_BODY_THINKING_KEYS = {"reasoning_effort", "reasoning", "thinking"}
+
+
 class ConfigError(ValueError):
     """Invalid application configuration."""
 
@@ -119,6 +137,7 @@ class StageLLMParams:
     retries: int | None = None
     max_batch_size: int | None = None
     max_cues_per_batch: int | None = None
+    thinking_level: str | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +148,7 @@ class RoleConfig(StageLLMParams):
     timeout: float | None = None
     supports_temperature: bool | None = None
     enable_thinking_false: bool | None = None
+    thinking_protocol: str | None = None
     user_agent: str | None = None
     enabled: bool | None = None
     extra_body: dict[str, Any] = field(default_factory=dict)
@@ -170,6 +190,9 @@ class LLMConfig:
     extra_body: dict[str, Any] = field(default_factory=dict)
     stage_overrides: dict[str, StageLLMParams] = field(default_factory=dict)
     max_tokens_offset: int | None = None
+    thinking_level: str | None = None
+    thinking_protocol: str = "auto"
+    enable_thinking_false_explicit: bool = False
 
     def __repr__(self) -> str:
         return f"LLMConfig({sanitize_llm_config_for_report(self)!r})"
@@ -249,6 +272,10 @@ def _validate_field(name: str, value: Any, location: str) -> None:
         valid = type(value) is bool
     elif name in _STRING_FIELDS:
         valid = isinstance(value, str)
+    elif name == "thinking_level":
+        valid = isinstance(value, str) and value in THINKING_LEVELS
+    elif name == "thinking_protocol":
+        valid = isinstance(value, str) and value in THINKING_PROTOCOLS
     elif name == "extra_body":
         validate_extra_body(value, location)
     if not valid:
@@ -307,7 +334,7 @@ def load_app_config(config_path: str | Path | None = None) -> AppConfig:
             canonical = STAGE_ALIASES.get(name, name)
             if canonical in stages:
                 raise ConfigError("Use only one of timing_fallback and homura_fallback")
-            allowed = {key for key, val in asdict(STAGE_DEFAULTS[canonical]).items() if val is not None}
+            allowed = {key for key, val in asdict(STAGE_DEFAULTS[canonical]).items() if val is not None} | {"thinking_level"}
             # A cap or offset can be added to any adaptive token budget.
             if "max_tokens_per_cue" in allowed:
                 allowed |= {"max_tokens_cap", "max_tokens_offset"}
@@ -370,6 +397,136 @@ def _is_index_endpoint(url: str) -> bool:
     return urlsplit(url).hostname == "index-translate.bilibili.com"
 
 
+def detect_thinking_protocol(base_url: str, configured_protocol: str | None = "auto") -> str:
+    """Resolve the thinking wire protocol conservatively from explicit override or known hosts only.
+
+    Never guesses a gateway's wire protocol from model names. Unrecognized hosts resolve to "unknown".
+    """
+    proto = (configured_protocol or "auto").strip()
+    if proto != "auto":
+        if proto not in THINKING_PROTOCOLS:
+            raise ConfigError(f"Invalid thinking_protocol: {proto!r}")
+        return proto
+    host = (urlsplit(base_url or "").hostname or "").lower()
+    if host == "index-translate.bilibili.com":
+        return "chat_template"
+    if host in ("api.openai.com", "generativelanguage.googleapis.com"):
+        return "openai_effort"
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return "openrouter"
+    if host == "api.deepseek.com":
+        return "deepseek_thinking"
+    return "unknown"
+
+
+def _extra_body_thinking_conflicts(extra_body: dict[str, Any]) -> list[str]:
+    """Return any thinking-related keys present in extra_body."""
+    found: list[str] = []
+    for key, val in (extra_body or {}).items():
+        low = key.lower()
+        if low in _EXTRA_BODY_THINKING_KEYS:
+            found.append(key)
+        elif low == "chat_template_kwargs" and isinstance(val, dict):
+            if any(isinstance(k, str) and k.lower() == "enable_thinking" for k in val):
+                found.append(f"{key}.enable_thinking")
+        elif low == "google" and isinstance(val, dict):
+            if any(isinstance(k, str) and k.lower() == "thinking_config" for k in val):
+                found.append(f"{key}.thinking_config")
+    return found
+
+
+def _validate_known_model_thinking_level(model: str, protocol: str, level: str) -> None:
+    """Reject documented model-level restrictions without claiming exhaustive model coverage."""
+    base = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if not base:
+        return
+    if protocol in ("openai_effort", "openrouter"):
+        if level == "off" and re.match(r"^(?:o1|o3|o4)(?:[-.]|$)", base):
+            raise ConfigError(
+                f"model {model!r} requires reasoning and does not support thinking_level='off'"
+            )
+        if re.match(r"^gpt-5-pro(?:[-.]|$)", base) and level != "high":
+            raise ConfigError(
+                f"model {model!r} only supports thinking_level='high' (got {level!r})"
+            )
+    if protocol in ("deepseek_thinking", "openrouter", "openai_effort"):
+        if level == "off" and re.match(r"^(?:deepseek-r1|deepseek-reasoner)(?:[-.]|$)", base):
+            raise ConfigError(
+                f"model {model!r} requires reasoning and does not support thinking_level='off'"
+            )
+
+
+def resolve_thinking_payload(cfg: LLMConfig, stage: str = "translate") -> dict[str, Any]:
+    """Return the provider wire payload fields for thinking settings, or raise ConfigError on conflict/unsupported level."""
+    _validate_field("thinking_protocol", cfg.thinking_protocol, "thinking_protocol")
+    if cfg.thinking_level is not None:
+        _validate_field("thinking_level", cfg.thinking_level, "thinking_level")
+    canonical_stage = STAGE_ALIASES.get(stage, stage)
+    direct_stage = cfg.stage_overrides.get(canonical_stage)
+    if direct_stage is not None and direct_stage.thinking_level is not None:
+        _validate_field("thinking_level", direct_stage.thinking_level, f"{canonical_stage}.thinking_level")
+    stage_params = resolve_stage_params(cfg, stage)
+    level = stage_params.thinking_level
+    if level is not None:
+        _validate_field("thinking_level", level, f"{canonical_stage}.thinking_level")
+
+    protocol = detect_thinking_protocol(cfg.base_url, cfg.thinking_protocol)
+
+    if cfg.thinking_protocol == "none" and cfg.enable_thinking_false_explicit and cfg.enable_thinking_false:
+        raise ConfigError("enable_thinking_false=true conflicts with thinking_protocol='none'")
+
+    if cfg.enable_thinking_false_explicit and (cfg.thinking_level is not None or (direct_stage is not None and direct_stage.thinking_level is not None)):
+        raise ConfigError(
+            f"enable_thinking_false conflicts with explicit thinking_level={level!r}; "
+            "remove enable_thinking_false and configure thinking_level alone"
+        )
+
+    if level is not None and level != "auto":
+        conflicts = _extra_body_thinking_conflicts(cfg.extra_body)
+        if conflicts:
+            raise ConfigError(
+                f"extra_body thinking parameter(s) ({', '.join(conflicts)}) conflict with "
+                f"explicit thinking_level={level!r}; configure only one"
+            )
+        if protocol == "unknown":
+            raise ConfigError(
+                f"Cannot apply thinking_level={level!r} because endpoint thinking protocol is 'unknown'. "
+                "Set thinking_protocol explicitly (openai_effort, openrouter, chat_template, deepseek_thinking) "
+                "or pass provider-specific parameters via extra_body."
+            )
+        if protocol == "none":
+            raise ConfigError(f"Cannot apply thinking_level={level!r} when thinking_protocol='none'")
+        supported = _PROTOCOL_SUPPORTED_LEVELS[protocol]
+        if level not in supported:
+            raise ConfigError(
+                f"thinking_level={level!r} is not supported by thinking_protocol={protocol!r}; "
+                f"supported levels: {', '.join(supported)}"
+            )
+        _validate_known_model_thinking_level(cfg.model, protocol, level)
+        if protocol == "openai_effort":
+            return {"reasoning_effort": "none" if level == "off" else level}
+        if protocol == "openrouter":
+            if level == "off":
+                return {"reasoning": {"enabled": False}}
+            if level == "on":
+                return {"reasoning": {"enabled": True}}
+            return {"reasoning": {"effort": level}}
+        if protocol == "chat_template":
+            return {"chat_template_kwargs": {"enable_thinking": level == "on"}}
+        if protocol == "deepseek_thinking":
+            return {"thinking": {"type": "enabled" if level == "on" else "disabled"}}
+
+    # level is None or "auto": preserve legacy Index behavior cleanly.
+    if cfg.thinking_protocol != "none" and cfg.enable_thinking_false and _is_index_endpoint(cfg.base_url):
+        if any(k.lower() == "chat_template_kwargs" for k in (cfg.extra_body or {})):
+            raise ConfigError(
+                "extra_body.chat_template_kwargs conflicts with enable_thinking_false=true on Index endpoint; "
+                "set enable_thinking_false=false or thinking_protocol='none' to manage chat_template_kwargs via extra_body"
+            )
+        return {"chat_template_kwargs": {"enable_thinking": False}}
+    return {}
+
+
 def _model_supports_temperature(model_name: str) -> bool:
     low = (model_name or "").strip().lower()
     base = low.rsplit("/", 1)[-1]
@@ -390,6 +547,8 @@ def _normalize_chat_url(url: str) -> str:
 def _resolve_role(
     role: str, app_config: AppConfig | None, explicit: dict[str, Any],
     *, inherited_url: str | None = None, inherited_key: str | None = None,
+    inherited_protocol: str | None = None,
+    filter_role_stages: bool = False,
 ) -> LLMConfig | None:
     app = app_config if app_config is not None else AppConfig()
     table = getattr(app, role)
@@ -428,10 +587,13 @@ def _resolve_role(
     default_model = {"tier1": TRANSLATE_MODEL, "tier2": "", "fallback": HOMURA_MODEL}[role]
     model = pick("model", default_model).strip()
     url = pick("base_url", "" if role == "tier2" else INDEX_API_URL).strip()
+    used_inherited_url = False
     if role == "tier2":
         if not pick("enabled", True) or not model:
             return None
-        url = url or (inherited_url or "")
+        if not url:
+            url = inherited_url or ""
+            used_inherited_url = bool(url)
         # Old resolve_tier2_config callers without a Tier-1 URL remain disabled.
         if not url:
             return None
@@ -450,7 +612,11 @@ def _resolve_role(
         key = (inherited_key or "") if role == "tier2" else ""
     is_index = _is_index_endpoint(url)
     params = {f.name: pick(f.name) for f in fields(StageLLMParams)}
-    stages = dict(app.stages)
+    role_stages = _ROLE_STAGES[role]
+    if filter_role_stages:
+        stages = {name: stage_params for name, stage_params in app.stages.items() if name in role_stages}
+    else:
+        stages = dict(app.stages)
     # CLI/environment settings also outrank file stage overrides.
     priority_params = {
         name: value for name, value in params.items()
@@ -460,14 +626,29 @@ def _resolve_role(
         stages[name] = replace(stage_params, **priority_params)
     extra_body = explicit.get("extra_body", table.extra_body)
     validate_extra_body(extra_body, f"{role}.extra_body")
-    return LLMConfig(
+    enable_thinking_false_explicit = (
+        explicit.get("enable_thinking_false") is not None
+        or bool(os.environ.get(prefix + "ENABLE_THINKING_FALSE", "").strip())
+        or table.enable_thinking_false is not None
+    )
+    default_protocol = (inherited_protocol or "auto") if (role == "tier2" and used_inherited_url) else "auto"
+    thinking_protocol = pick("thinking_protocol", default_protocol)
+    cfg = LLMConfig(
         base_url=url, api_key=key, model=model,
         timeout=pick("timeout", 90 if role == "tier2" else 60),
         user_agent=pick("user_agent", INDEX_USER_AGENT if is_index else "yt2bili-proto/1.0"),
         supports_temperature=pick("supports_temperature", _model_supports_temperature(model)),
         enable_thinking_false=pick("enable_thinking_false", is_index),
-        extra_body=dict(extra_body), stage_overrides=stages, **params,
+        extra_body=dict(extra_body), stage_overrides=stages,
+        thinking_protocol=thinking_protocol,
+        enable_thinking_false_explicit=enable_thinking_false_explicit,
+        **params,
     )
+    # Fail fast on unsupported thinking levels, unknown endpoints, or parameter conflicts.
+    resolve_thinking_payload(cfg, "__role__")
+    for stage_name in _ROLE_STAGES[role]:
+        resolve_thinking_payload(cfg, stage_name)
+    return cfg
 
 
 def resolve_llm_config(
@@ -479,7 +660,10 @@ def resolve_llm_config(
         base_url = base_url.strip() or None if base_url is not None else None
         api_key = api_key.strip() or None if api_key is not None else None
         model = model.strip() or None if model is not None else None
-    return _resolve_role("tier1", app_config, dict(base_url=base_url, api_key=api_key, model=model, timeout=timeout))
+    cfg = _resolve_role("tier1", app_config, dict(base_url=base_url, api_key=api_key, model=model, timeout=timeout))
+    if cfg is None:
+        raise RuntimeError("tier1 role unexpectedly resolved to None")
+    return cfg
 
 
 def resolve_tier2_config(
@@ -488,6 +672,7 @@ def resolve_tier2_config(
     fallback_api_key: str | None = None, timeout: float | None = None,
     app_config: AppConfig | None = None, enabled: bool | None = None,
 ) -> LLMConfig | None:
+    inherited_protocol: str | None = None
     if app_config is None:
         tier2_base_url = tier2_base_url.strip() or None if tier2_base_url is not None else None
         tier2_api_key = tier2_api_key.strip() or None if tier2_api_key is not None else None
@@ -497,9 +682,11 @@ def resolve_tier2_config(
         fallback_base_url = tier1.base_url
         if fallback_api_key is None:
             fallback_api_key = tier1.api_key
+        inherited_protocol = tier1.thinking_protocol
     return _resolve_role(
         "tier2", app_config, dict(base_url=tier2_base_url, api_key=tier2_api_key, model=tier2_model, timeout=timeout, enabled=enabled),
         inherited_url=fallback_base_url, inherited_key=fallback_api_key,
+        inherited_protocol=inherited_protocol,
     )
 
 
@@ -507,7 +694,10 @@ def resolve_fallback_config(
     *, base_url: str | None = None, api_key: str | None = None, model: str | None = None,
     app_config: AppConfig | None = None,
 ) -> LLMConfig:
-    return _resolve_role("fallback", app_config, dict(base_url=base_url, api_key=api_key, model=model))
+    cfg = _resolve_role("fallback", app_config, dict(base_url=base_url, api_key=api_key, model=model))
+    if cfg is None:
+        raise RuntimeError("fallback role unexpectedly resolved to None")
+    return cfg
 
 
 def resolve_app_llm_configs(
@@ -515,12 +705,18 @@ def resolve_app_llm_configs(
 ) -> tuple[LLMConfig, LLMConfig | None, LLMConfig]:
     """Resolve CLI overrides over environment and TOML, then Tier-2 inheritance."""
     explicit = overrides or {}
-    tier1 = _resolve_role("tier1", app_config, explicit.get("tier1", {}))
+    tier1 = _resolve_role("tier1", app_config, explicit.get("tier1", {}), filter_role_stages=True)
+    if tier1 is None:
+        raise RuntimeError("tier1 role unexpectedly resolved to None")
     tier2 = _resolve_role(
         "tier2", app_config, explicit.get("tier2", {}),
         inherited_url=tier1.base_url, inherited_key=tier1.api_key,
+        inherited_protocol=tier1.thinking_protocol,
+        filter_role_stages=True,
     )
-    fallback = _resolve_role("fallback", app_config, explicit.get("fallback", {}))
+    fallback = _resolve_role("fallback", app_config, explicit.get("fallback", {}), filter_role_stages=True)
+    if fallback is None:
+        raise RuntimeError("fallback role unexpectedly resolved to None")
     return tier1, tier2, fallback
 
 
@@ -567,6 +763,8 @@ def sanitize_llm_config_for_report(cfg: LLMConfig) -> dict[str, Any]:
         "timeout": cfg.timeout,
         "supports_temperature": cfg.supports_temperature,
         "enable_thinking_false": cfg.enable_thinking_false,
+        "thinking_protocol": cfg.thinking_protocol,
+        "resolved_thinking_protocol": detect_thinking_protocol(cfg.base_url, cfg.thinking_protocol),
         **{f.name: getattr(cfg, f.name) for f in fields(StageLLMParams)},
         "stages": {name: asdict(params) for name, params in cfg.stage_overrides.items()},
     }

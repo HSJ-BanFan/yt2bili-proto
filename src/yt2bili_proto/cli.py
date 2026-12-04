@@ -16,6 +16,7 @@ from typing import Any
 
 from .config import (
     AUDIO_BGM_MODES, AUDIO_PRESETS, AUDIO_PRESET_ALIASES, AudioMixConfig,
+    THINKING_LEVELS, THINKING_PROTOCOLS,
     AppConfig, StageLLMParams, load_app_config, resolve_app_llm_configs,
     resolve_audio_mix_config, sanitize_audio_config_for_report, sanitize_llm_config_for_report,
 )
@@ -73,7 +74,7 @@ def _resolve_cli_llm_configs(args: argparse.Namespace) -> tuple[LLMConfig, LLMCo
     overrides: dict[str, dict[str, Any]] = {}
     names = {f.name for f in fields(StageLLMParams)} | {
         "base_url", "model", "api_key_env", "timeout", "user_agent",
-        "supports_temperature", "enable_thinking_false", "enabled",
+        "supports_temperature", "enable_thinking_false", "thinking_protocol", "enabled",
     }
     for role, prefix in (("tier1", "llm"), ("tier2", "tier2"), ("fallback", "fallback")):
         overrides[role] = {name: getattr(args, f"{prefix}_{name}", None) for name in names}
@@ -1720,6 +1721,18 @@ def _add_llm_flags(p: argparse.ArgumentParser) -> None:
             group.add_argument(f"--{prefix}-{name}", type=int, default=None)
         for name in ("supports-temperature", "enable-thinking-false"):
             group.add_argument(f"--{prefix}-{name}", action=argparse.BooleanOptionalAction, default=None)
+        group.add_argument(
+            f"--{prefix}-thinking-level",
+            default=None,
+            choices=list(THINKING_LEVELS),
+            help="Managed thinking level (auto|off|on|minimal|low|medium|high|xhigh|max)",
+        )
+        group.add_argument(
+            f"--{prefix}-thinking-protocol",
+            default=None,
+            choices=list(THINKING_PROTOCOLS),
+            help="Wire protocol for thinking_level (auto|openai_effort|openrouter|chat_template|deepseek_thinking|none)",
+        )
     p.add_argument("--tier2-enabled", action=argparse.BooleanOptionalAction, default=None)
 
 

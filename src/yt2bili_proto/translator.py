@@ -20,9 +20,9 @@ from .config import (
     ENV_LLM_API_KEY, ENV_LLM_BASE_URL, ENV_LLM_MODEL,
     ENV_TIER2_API_KEY, ENV_TIER2_BASE_URL, ENV_TIER2_MODEL,
     HOMURA_MODEL, INDEX_API_URL, INDEX_CALL_DEFAULTS, INDEX_USER_AGENT, TRANSLATE_MODEL,
-    LLMConfig, StageLLMParams,
+    ConfigError, LLMConfig, StageLLMParams,
     _is_index_endpoint, _model_supports_temperature, _normalize_chat_url,
-    resolve_fallback_config, resolve_llm_config, resolve_tier2_config,
+    resolve_fallback_config, resolve_llm_config, resolve_thinking_payload, resolve_tier2_config,
     resolve_stage_params, sanitize_llm_config_for_report, sanitize_llm_error, stage_call_kwargs,
     validate_extra_body,
 )
@@ -146,6 +146,29 @@ def _strip_thought_tags(text: str) -> str:
     return cleaned.strip()
 
 
+class LLMOutputTruncatedError(RuntimeError):
+    """Raised when the provider finishes with finish_reason='length' before completing the response."""
+
+
+class LLMRequestRejectedError(RuntimeError):
+    """Raised when the provider rejects request parameters (HTTP 400/422) and splitting/retrying cannot recover."""
+
+
+_CONTEXT_LENGTH_ERROR_MARKERS = (
+    "context length",
+    "maximum context",
+    "too many tokens",
+    "prompt is too long",
+    "input is too long",
+    "token limit",
+)
+
+
+def _is_context_length_error(detail: str) -> bool:
+    low = detail.lower()
+    return any(marker in low for marker in _CONTEXT_LENGTH_ERROR_MARKERS)
+
+
 def _llm_cache_settings(cfg: LLMConfig) -> dict[str, str]:
     safe = sanitize_llm_config_for_report(cfg)
     configured = (
@@ -154,6 +177,7 @@ def _llm_cache_settings(cfg: LLMConfig) -> dict[str, str]:
         or cfg.base_url != safe["base_url"]
         or cfg.supports_temperature != _model_supports_temperature(cfg.model)
         or cfg.enable_thinking_false != _is_index_endpoint(cfg.base_url)
+        or cfg.thinking_protocol != "auto"
     )
     if configured:
         # Persist only a hash of inference settings, never request extras or keys.
@@ -186,6 +210,7 @@ def _call_llm_api(
     max_tokens = max_tokens if max_tokens is not None else params["max_tokens"]
     retries = retries if retries is not None else params["retries"]
     validate_extra_body(cfg.extra_body)
+    thinking_payload = resolve_thinking_payload(cfg, stage)
 
     payload: dict[str, Any] = {
         "model": model_name,
@@ -195,8 +220,7 @@ def _call_llm_api(
     payload.update(cfg.extra_body)
     if allow_temp:
         payload["temperature"] = temperature
-    if cfg.enable_thinking_false and _is_index_endpoint(endpoint):
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    payload.update(thinking_payload)
 
     headers = {
         "Content-Type": "application/json",
@@ -206,6 +230,7 @@ def _call_llm_api(
         headers["Authorization"] = f"Bearer {cfg.api_key}"
 
     last_err: Exception | None = None
+    non_recoverable_http = False
     t0 = time.time()
     for attempt in range(retries):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -213,7 +238,29 @@ def _call_llm_api(
             req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-                raw_content = (data["choices"][0]["message"]["content"] or "").strip()
+                choice = data["choices"][0]
+                finish_reason = str(choice.get("finish_reason") or "").strip().lower()
+                raw_content = ((choice.get("message") or {}).get("content") or "").strip()
+                if finish_reason == "length":
+                    trunc_err = LLMOutputTruncatedError(
+                        sanitize_llm_error(
+                            f"LLM response truncated (finish_reason=length, stage={stage}, "
+                            f"max_tokens={max_tokens}, content_chars={len(raw_content)})",
+                            cfg,
+                        )
+                    )
+                    if tracker is not None:
+                        tracker.record(
+                            tier=tier,
+                            stage=stage,
+                            model=sanitize_llm_error(model_name, cfg),
+                            cue_count=cue_count,
+                            latency_s=time.time() - t0,
+                            prompt_chars=len(prompt),
+                            response_chars=len(raw_content),
+                            ok=False,
+                        )
+                    raise trunc_err
                 content = _strip_thought_tags(raw_content)
                 if tracker is not None:
                     tracker.record(
@@ -238,6 +285,9 @@ def _call_llm_api(
                 payload.pop("temperature", None)
                 continue
             last_err = RuntimeError(f"HTTP {exc.code}: {detail}" if detail else str(exc))
+            if exc.code in (400, 422):
+                non_recoverable_http = not _is_context_length_error(detail)
+                break
             if exc.code in (408, 504) and not retry_on_timeout:
                 break
             if attempt < retries - 1:
@@ -268,7 +318,10 @@ def _call_llm_api(
         )
     safe_endpoint = sanitize_llm_config_for_report(cfg)["base_url"]
     message = f"LLM API call failed ({model_name} @ {safe_endpoint}): {last_err}"
-    raise RuntimeError(sanitize_llm_error(message, cfg)) from None
+    safe_message = sanitize_llm_error(message, cfg)
+    if non_recoverable_http:
+        raise LLMRequestRejectedError(safe_message) from None
+    raise RuntimeError(safe_message) from None
 
 
 def _call_index_api(
@@ -1074,6 +1127,8 @@ def enrich_chunk_glossary_before_translate(
             cue_count=len(candidates),
         )
         parsed = _parse_json_lenient(raw)
+    except (ConfigError, LLMRequestRejectedError):
+        raise
     except Exception:
         return []
 
@@ -1802,6 +1857,8 @@ def translate_cues_in_blocks(
                 stage="translate_budgeted",
                 cue_count=len(block),
             )
+        except (ConfigError, LLMRequestRejectedError):
+            raise
         except Exception:
             if len(block) > 1:
                 left, right = _split_block_group_safe(block)
@@ -2288,6 +2345,15 @@ def reflect_polish_cues(
                 stage="reflect_polish",
                 cue_count=len(block),
             )
+        except (ConfigError, LLMRequestRejectedError):
+            raise
+        except LLMOutputTruncatedError:
+            if len(block) > 1:
+                mid = len(block) // 2
+                _process_polish_block(block[:mid])
+                _process_polish_block(block[mid:])
+                return
+            raise
         except Exception:
             if len(block) > 1:
                 mid = len(block) // 2
@@ -2427,6 +2493,8 @@ def batch_rewrite_cues_tier2(
                 stage="batch_surgical_rewrite",
                 cue_count=len(sub_items),
             )
+        except (ConfigError, LLMRequestRejectedError):
+            raise
         except Exception as exc:
             if len(sub_items) > 1:
                 mid = len(sub_items) // 2
@@ -2640,6 +2708,8 @@ def batch_rewrite_groups_tier2(
                 stage="batch_group_rewrite",
                 cue_count=len(all_cues),
             )
+        except (ConfigError, LLMRequestRejectedError):
+            raise
         except Exception as exc:
             if len(sub_groups) > 1:
                 mid = len(sub_groups) // 2

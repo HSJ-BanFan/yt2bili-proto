@@ -17,11 +17,13 @@ from typing import Any
 import edge_tts
 import numpy as np
 
+from .config import ConfigError
 from .translator import (
     HOMURA_MODEL,
     INDEX_API_URL,
     LLMCallTracker,
     LLMConfig,
+    LLMRequestRejectedError,
     batch_rewrite_cues_tier2,
     batch_rewrite_groups_tier2,
     check_group_coherence,
@@ -1049,6 +1051,8 @@ def sync_cues_and_assemble(
                     tier2_config=tier2_config,
                     tracker=tracker,
                 )
+            except (ConfigError, LLMRequestRejectedError):
+                raise
             except Exception as exc:
                 for g_req, g_states, _ in flagged_group_refs:
                     for c_req, st in zip(g_req["cues"], g_states):
@@ -1095,6 +1099,22 @@ def sync_cues_and_assemble(
                                     "candidate_zh": rewrites.get(st["cid"], ""),
                                     "accepted": False,
                                     "reason": "locked_cue_altered",
+                                }
+                            )
+                    continue
+
+                if not any(st["cid"] in rewrites for st in g_states if not st["manual_override"]):
+                    for c_req, st in zip(g_req["cues"], g_states):
+                        if not st["manual_override"]:
+                            st["rewrite_history"].append(
+                                {
+                                    "round": batch_round + 1,
+                                    "provider": f"tier2:{tier2_config.model}",
+                                    "direction": c_req["direction"],
+                                    "target_syllables": c_req["target_syl"],
+                                    "candidate_zh": "",
+                                    "accepted": False,
+                                    "reason": "tier2_no_rewrite_returned",
                                 }
                             )
                     continue
