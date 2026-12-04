@@ -73,6 +73,7 @@ DEFAULT_JOBS_ROOT = Path(__file__).resolve().parents[2] / "jobs"
 from functools import wraps
 from .pipeline import runner
 from .pipeline import publish_flow
+from .bilibili.feedback import cmd_feedback_fetch
 
 cmd_publish_prepare = publish_flow.cmd_publish_prepare
 cmd_publish_validate = publish_flow.cmd_publish_validate
@@ -335,13 +336,22 @@ def main() -> None:
             p.add_argument("--confirm-public", action="store_true", help="Separate explicit public-release authorization")
             p.add_argument("--cover-backend", default=None, choices=["html_playwright", "pillow_template", "external_gen"])
 
+    p = sub.add_parser("feedback-fetch", help="Read public comments and danmaku with optional Job timeline alignment")
+    p.add_argument("--bvid", default=None)
+    p.add_argument("--aid", type=int, default=None)
+    p.add_argument("--job", default=None, help="Read-only Job reference; otherwise online-only")
+    p.add_argument("--jobs-root", default=None, help="Job root (defaults to --jobs-dir)")
+    p.add_argument("--since", default=None, help="ISO-8601 or Unix epoch seconds; naive dates use UTC")
+    p.add_argument("--max-comment-pages", type=int, default=5)
+    p.add_argument("--json", action="store_true", help="One JSON object on stdout; diagnostic logs on stderr")
+
     args = parser.parse_args()
-    if args.cmd in ("publish-prepare", "publish-validate", "publish"):
+    if args.cmd in ("publish-prepare", "publish-validate", "publish", "feedback-fetch"):
         logs = io.StringIO()
         with contextlib.redirect_stdout(logs), contextlib.redirect_stderr(logs):
             try:
                 out = {"publish-prepare": cmd_publish_prepare, "publish-validate": cmd_publish_validate,
-                       "publish": cmd_publish}[args.cmd](args)
+                       "publish": cmd_publish, "feedback-fetch": cmd_feedback_fetch}[args.cmd](args)
             except Exception:
                 out = {"ok": False, "command": args.cmd, "job": args.job, "status": "blocked",
                        "violations": [{"code": "operation_failed", "field": "job",
