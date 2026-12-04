@@ -332,6 +332,8 @@ class TestCLIConsistency(AudioTestCase):
         args.jobs_dir, args.job, args.chunk, args.range = str(self.root), "job", 0, None
         args.from_chunk, args.to_chunk = 0, None
         args.force_rerun, args.no_prefetch, args.no_full_source = False, True, False
+        # These cases isolate the audio policy; Pass-0 has dedicated integration coverage.
+        args.no_global_glossary_pass = True
         return args
 
     def run_all(self, profiles: list[dict], source: Path, args: argparse.Namespace | None = None,

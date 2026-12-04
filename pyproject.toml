@@ -1,6 +1,6 @@
 [project]
 name = "yt2bili-proto"
-version = "0.5.0"
+version = "0.5.1"
 description = "Generalizable YouTube-to-Chinese batch dubbing, sync, and hardsub prototype"
 readme = "README.md"
 requires-python = ">=3.11"

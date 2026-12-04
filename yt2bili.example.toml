@@ -1,10 +1,12 @@
 # Copy to yt2bili.toml and replace the example endpoint/model names.
 # yt2bili.toml and yt2bili.local.toml are ignored by Git.
-# Discovery: --config PATH > YT2BILI_CONFIG > ./yt2bili.toml > no file.
+# Explicit --config PATH or YT2BILI_CONFIG loads only that file.
+# Default discovery overlays ./yt2bili.local.toml on ./yt2bili.toml when present.
+# Nested tables preserve lower-layer keys unless the local file overrides them.
 # Values: explicit CLI flags > YT2BILI_* environment > TOML > built-in defaults.
 # Omitted CLI options never override the file. Environment/CLI role parameters
 # also override file stage parameters. Within TOML, stages override their role.
-# These are example tuning values. With no file, all historical defaults remain.
+# These are example tuning values. With no file, built-in stage defaults apply.
 # Never store api_key or Authorization here. Use api_key_env only, and export
 # credentials in your shell. For example, api_key_env = "OPENAI_API_KEY".
 # extra_body accepts JSON data but rejects request control/credential keys,
@@ -85,10 +87,9 @@ retries = 3
 enable_thinking_false = true
 extra_body = {}
 
-# Stage tables are optional. Glossary extraction, enrichment, and future Pass-0
-# stages inherit llm.tier1 unless a stage setting overrides a role setting.
-# Missing stage fields preserve the stage's historical defaults when the role
-# has no value for that field. No new Pass-0 stage is introduced by this file.
+# Stage tables are optional. Glossary extraction, enrichment, global Pass-0,
+# and Tier-1 term repair inherit llm.tier1 unless a stage setting overrides it.
+# Missing stage fields use built-in stage defaults when the role has no value.
 # Adaptive budget = min(cap, max(max_tokens, cues * per_cue + offset)).
 # The cap and offset are optional. Batch sizes are positive integers.
 
@@ -96,6 +97,19 @@ extra_body = {}
 max_tokens = 1400
 temperature = 0.1
 retries = 3
+
+[llm.stages.glossary_pass0_global]
+max_tokens = 2600
+temperature = 0.1
+retries = 2
+# thinking_level = "auto"
+
+[llm.stages.tier1_term_repair]
+max_tokens = 480
+max_tokens_per_cue = 180
+temperature = 0.1
+retries = 1
+# thinking_level = "auto"
 
 [llm.stages.enrich_glossary]
 max_tokens = 1600
