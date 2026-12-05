@@ -142,7 +142,7 @@ def sync_cues_and_assemble(
         timing_rewriter.rewrite_single if timing_rewriter is not None else eff_hooks.rewrite_single
     )
     check_group_coherence_fn = eff_hooks.check_group_coherence
-    active_tone = getattr(timing_rewriter, "tone", None) or eff_hooks.tone
+    active_tone = semantic_tone or getattr(timing_rewriter, "tone", None) or eff_hooks.tone
     if not isinstance(active_tone, ToneCardConfig):
         active_tone = None
     check_adjacent_cue_coherence_fn = eff_hooks.check_adjacent_cue_coherence
@@ -579,9 +579,15 @@ def sync_cues_and_assemble(
                 for pos, (st, request) in enumerate(zip(g_states, cue_payloads)):
                     seam = any(i.startswith(("boundary_duplicate:", "adjacent_duplicate:")) for i in local_issues[pos])
                     at_floor = request["direction"] == "shorten" and count_spoken_syllables(st["best_zh"]) <= _min_shorten_syllables(st["allowed_ms"])
+                    initial_syl = count_spoken_syllables(st["zh_initial"])
+                    expansion_ceiling = min(
+                        max(initial_syl + 2, int(round(6.6 * st["base_window_ms"] * 0.98 / 1000)) + 2),
+                        max(int(initial_syl * 1.65), initial_syl + 3, int(math.ceil(initial_syl * 2.6))),
+                    )
+                    at_ceiling = request["direction"] == "expand" and count_spoken_syllables(st["best_zh"]) >= expansion_ceiling
                     if seam:
                         cross_indices.add(pos)
-                    if at_floor:
+                    if at_floor or at_ceiling:
                         cross_indices.update(i for i in (pos - 1, pos, pos + 1) if 0 <= i < len(g_states))
                 for pos, request in enumerate(cue_payloads):
                     request["mutable"] = not request["locked"] and (request["direction"] != "ok" or pos in cross_indices)
@@ -620,6 +626,7 @@ def sync_cues_and_assemble(
                     flagged_groups,
                     glossary=glossary,
                     glossary_data=eff_glossary_data,
+                    tone=active_tone,
                     tier2_config=tier2_config,
                     tracker=tracker,
                     **low_risk_kwargs,
@@ -875,6 +882,8 @@ def sync_cues_and_assemble(
                     target_syllables=target_syl,
                     direction=direction,
                     glossary_data=eff_glossary_data,
+                    tone=active_tone,
+                    source_window_ms=st["orig_end_ms"] - st["orig_start_ms"],
                 )
                 if not ok_sem:
                     st["rewrite_history"].append(

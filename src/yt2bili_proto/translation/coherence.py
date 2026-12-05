@@ -56,9 +56,9 @@ def _discount_equivalent(number: str, source: str, zh: str) -> bool:
         remaining = 100 - int(number)
         digits = str(remaining).rstrip("0")
         folded = "".join(_CN_DIGIT_MAP[d][0] for d in digits) + "折"
-        if folded in zh or (remaining == 50 and "半价" in zh):
+        if re.search(rf"(?<![零一二三四五六七八九十百]){folded}", zh) or (remaining == 50 and "半价" in zh):
             return True
-    return bool(number == "50" and re.search(r"\b50%", source) and not matches and "一半" in zh)
+    return bool(number == "50" and re.search(r"\b50%", source) and not matches and any(s in zh for s in ("一半", "半数", "二分之一")))
 
 _MATCH_EN_STOPWORDS = frozenset(
     {
@@ -186,31 +186,38 @@ def _clean_en_text(candidate: str | None, fallback: str) -> str:
     return s
 
 
+def _chinese_integer(value: int) -> str:
+    if value == 0:
+        return "零"
+    for unit, name in ((100000000, "亿"), (10000, "万")):
+        if value >= unit:
+            head, tail = divmod(value, unit)
+            return _chinese_integer(head) + name + (("零" if tail < unit // 10 else "") + _chinese_integer(tail) if tail else "")
+    result = ""
+    remainder = value
+    for unit, name in ((1000, "千"), (100, "百"), (10, "十"), (1, "")):
+        digit, remainder = divmod(remainder, unit)
+        if digit:
+            result += _CN_DIGIT_MAP[str(digit)][0] + name
+        elif remainder and result and not result.endswith("零"):
+            result += "零"
+    return result[1:] if result.startswith("一十") else result
+
+
 def _number_present_in_zh(num_str: str, zh: str) -> bool:
     clean = num_str.replace(",", "")
-    if clean in zh or num_str in zh:
+    if re.search(rf"(?<![\d.]){re.escape(num_str)}(?![\d.])", zh) or re.search(rf"(?<![\d.]){re.escape(clean)}(?![\d.])", zh):
         return True
+    forms: set[str] = set()
     if clean.isdigit():
-        val = int(clean)
-        if val >= 10000 and ("万" in zh):
-            return True
-        if val >= 1000 and ("千" in zh):
-            return True
-        if 100 <= val < 1000 and ("百" in zh) and any(ch in zh for ch in _CN_DIGIT_MAP.get(clean[0], "")):
-            return True
-        if 10 <= val < 100 and ("十" in zh):
-            if clean[0] == "1" or any(ch in zh for ch in _CN_DIGIT_MAP.get(clean[0], "")):
-                return True
-        if len(clean) == 1 and any(ch in zh for ch in _CN_DIGIT_MAP.get(clean, "")):
-            return True
-    elif "." in clean:
-        head, tail = clean.split(".", 1)
-        if "点" in zh and head.isdigit() and tail.isdigit():
-            head_ok = _number_present_in_zh(head, zh)
-            tail_ok = any(ch in zh for ch in _CN_DIGIT_MAP.get(tail[0], "")) if tail else True
-            if head_ok and tail_ok:
-                return True
-    return False
+        forms.add(_chinese_integer(int(clean)))
+        forms.add("".join(_CN_DIGIT_MAP[d][0] for d in clean))
+    elif re.fullmatch(r"\d+\.\d+", clean):
+        head, tail = clean.split(".")
+        forms.add(_chinese_integer(int(head)) + "点" + "".join(_CN_DIGIT_MAP[d][0] for d in tail))
+    numeral_chars = "零〇一二两三四五六七八九十百千万亿点"
+    normalized = zh.replace("两", "二").replace("〇", "零")
+    return any(re.search(rf"(?<![{numeral_chars}]){re.escape(form)}(?![{numeral_chars}])", normalized) for form in forms)
 
 
 def _normalized_intent(text: str) -> str:
@@ -446,12 +453,14 @@ def check_group_coherence(
 
     combined_en = " ".join(str(x or "") for x in group_en_list)
     combined_zh = " ".join(str(x or "") for x in group_zh_list)
-    ref_combined_zh = " ".join(str(x or "") for x in ref_zh_list) if ref_zh_list is not None else None
 
     for num in dict.fromkeys(extract_numbers_and_codes(combined_en)):
-        if ref_combined_zh is None or _number_present_in_zh(num, ref_combined_zh):
-            if not _number_present_in_zh(num, combined_zh) and not _discount_equivalent(num, combined_en, combined_zh):
-                issues.append(f"group_dropped_number:{num}")
+        if not _number_present_in_zh(num, combined_zh) and not _discount_equivalent(num, combined_en, combined_zh):
+            issues.append(f"group_dropped_number:{num}")
+    if re.search(r"\bhalf\b(?!-)", combined_en, re.IGNORECASE) and not any(
+        s in combined_zh for s in ("一半", "半数", "二分之一", "半价", "半个", "半小时", "半天")
+    ):
+        issues.append("group_dropped_number:half")
 
     keep_acronyms = set((tone or ToneCardConfig()).acronym_keep)
     for ent in match_terms_in_text(combined_en, glossary_data, include_proposed=False):
@@ -459,7 +468,7 @@ def check_group_coherence(
             keep_acronyms.update(re.findall(r"\b[A-Z]{2,5}\b", str(ent.get("source") or "")))
     for acr in sorted(set(re.findall(r"\b[A-Z]{2,5}\b", combined_en))):
         must_keep = acr in keep_acronyms
-        present = bool(re.search(rf"\b{re.escape(acr)}\b", combined_zh))
+        present = bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(acr)}(?![A-Za-z0-9_])", combined_zh))
         equivalent = not must_keep and any(z in combined_zh for z in _ACRONYM_EQUIVALENTS.get(acr, ()))
         if (must_keep or acr in _ACRONYM_EQUIVALENTS) and not present and not equivalent:
             issues.append(f"group_dropped_acronym:{acr}")
@@ -483,13 +492,15 @@ def check_semantic_integrity(
     target_syllables: int | None = None,
     direction: str = "shorten",
     glossary_data: dict[str, Any] | None = None,
+    tone: ToneCardConfig | None = None,
+    source_window_ms: int | None = None,
 ) -> tuple[bool, list[str]]:
     """Deterministic guard for both shortening and expansion rewrites."""
     issues: list[str] = []
     cand = zh_candidate.strip()
-    if len(cand) < 2:
+    if len(cand) < 2 and not _short_response_ok(text_en, cand, source_window_ms):
         return False, ["empty_candidate"]
-    if not _is_valid_spoken_candidate(cand, text_en, glossary_data, zh_initial):
+    if not _is_valid_spoken_candidate(cand, text_en, glossary_data, zh_initial, source_window_ms):
         return False, ["no_chinese_chars"]
     issues.extend(check_untranslated_generic_concepts(cand, glossary_data))
 
@@ -516,14 +527,13 @@ def check_semantic_integrity(
         if not init_clean.endswith(("，", "、", ",")):
             issues.append("dangling_comma")
 
-    en_nums = extract_numbers_and_codes(text_en)
-    for n in en_nums:
-        if _number_present_in_zh(n, zh_initial) and not _number_present_in_zh(n, cand):
-            issues.append(f"dropped_number:{n}")
-
-    for acr in set(re.findall(r"\b[A-Z]{2,5}\b", text_en)):
-        if acr in zh_initial.upper() and acr not in cand.upper():
-            issues.append(f"dropped_acronym:{acr}")
+    _, facts = check_group_coherence([text_en], [cand], glossary_data=glossary_data, tone=tone,
+                                    source_windows_ms=[source_window_ms] if source_window_ms is not None else None)
+    for fact in facts:
+        if fact.startswith("group_dropped_number:"):
+            issues.append(fact.replace("group_dropped_number:", "dropped_number:", 1))
+        elif fact.startswith("group_dropped_acronym:"):
+            issues.append(fact.replace("group_dropped_acronym:", "dropped_acronym:", 1))
 
     if glossary_data:
         _, term_issues = check_group_terminology(
@@ -543,9 +553,11 @@ def _reflection_candidate_ok(
     zh_polished: str,
     *,
     glossary_data: dict[str, Any] | None = None,
+    tone: ToneCardConfig | None = None,
+    source_window_ms: int | None = None,
 ) -> bool:
     cand = zh_polished.strip()
-    if not _is_valid_spoken_candidate(cand, en_clean, glossary_data, zh_draft):
+    if not _is_valid_spoken_candidate(cand, en_clean, glossary_data, zh_draft, source_window_ms):
         return False
     if check_untranslated_generic_concepts(cand, glossary_data):
         return False
@@ -553,12 +565,10 @@ def _reflection_candidate_ok(
     cand_syl = count_spoken_syllables(cand)
     if draft_syl >= 8 and (cand_syl < max(4, int(draft_syl * 0.45)) or cand_syl > int(draft_syl * 1.85)):
         return False
-    for n in extract_numbers_and_codes(en_clean):
-        if _number_present_in_zh(n, zh_draft) and not _number_present_in_zh(n, cand):
-            return False
-    for acr in set(re.findall(r"\b[A-Z]{2,5}\b", en_clean)):
-        if acr in zh_draft.upper() and acr not in cand.upper():
-            return False
+    _, facts = check_group_coherence([en_clean], [cand], glossary_data=glossary_data, tone=tone,
+                                    source_windows_ms=[source_window_ms] if source_window_ms is not None else None)
+    if any(i.startswith(("group_dropped_number:", "group_dropped_acronym:")) for i in facts):
+        return False
     if glossary_data:
         term_ok, _ = check_group_terminology([en_clean], [cand], glossary_data, ref_zh_list=[zh_draft])
         if not term_ok:

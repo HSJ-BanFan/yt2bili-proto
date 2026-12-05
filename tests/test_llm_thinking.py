@@ -708,7 +708,7 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
         # then dubber falls back to single-cue Homura for cue 2, which still leaves it too long.
         self.responses.extend([
             FakeChatResponse('[{"id":1,"zh":"截断', finish_reason="length"),
-            FakeChatResponse('[{"id":1,"zh":"缩短成功。","original_target":"第一句太长了。"}]', finish_reason="stop"),
+            FakeChatResponse('[{"id":1,"zh":"缩短成功。","original_target":"第一条太长了。"}]', finish_reason="stop"),
             FakeChatResponse("", finish_reason="length", reasoning_content="ran out of budget"),
             FakeChatResponse("第二条还是太长了。", finish_reason="stop"),
         ])

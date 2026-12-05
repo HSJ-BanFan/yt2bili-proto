@@ -825,16 +825,14 @@ def repair_tier1_group_terminology(
 
     payload_cues: list[dict[str, Any]] = []
     mutable_ids: set[int] = set()
-    for cid, en_c, cur_zh in zip(cue_ids, g_en, g_zh):
+    for pos, (cue, cid, en_c, cur_zh) in enumerate(zip(group, cue_ids, g_en, g_zh)):
         item: dict[str, Any] = {"id": cid, "en": en_c, "zh_bad": cur_zh}
         if tier == "tier2":
             item["original_target"] = cur_zh
-            cue = group[cue_ids.index(cid)]
             _, local_issues = check_group_coherence(
                 [en_c], [cur_zh], glossary_data=glossary_data, tone=tone,
                 source_windows_ms=[int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0))],
             )
-            pos = cue_ids.index(cid)
             indexed = any(re.match(rf"(?:boundary_duplicate|adjacent_duplicate|dangling_modifier):(?:{pos}->\d+|\d+->{pos}):?", i) for i in term_issues)
             if local_issues or indexed:
                 mutable_ids.add(cid)
@@ -858,9 +856,10 @@ def repair_tier1_group_terminology(
         payload_cues=payload_cues,
         prev_neighbor=eff_prev,
     )
-    sys_prompt = prompts.build_tier1_repair_system_prompt(tone)
-    if tier == "tier2":
-        sys_prompt += "\n仅返回 mutable 为 true 且修改的 id、zh 与逐字复制的 original_target；不得改动其它健康子句。"
+    sys_prompt = prompts.build_tier1_repair_system_prompt(tone, tier2=(tier == "tier2"))
+    stage = "tier1_term_repair" if tier == "tier1" else "batch_group_rewrite"
+    call_kwargs = stage_call_kwargs(llm_config, stage, len(group))
+    call_kwargs["retries"] = 1
 
     record: dict[str, Any] = {
         "sentence_id": gid,
@@ -876,11 +875,11 @@ def repair_tier1_group_terminology(
             prompt,
             system_prompt=sys_prompt,
             llm_config=llm_config,
-            **{**stage_call_kwargs(llm_config, "tier1_term_repair" if tier == "tier1" else "batch_group_rewrite", len(group)), "retries": 1},
+            **call_kwargs,
             retry_on_timeout=False,
             tracker=tracker,
             tier=tier,
-            stage="tier1_term_repair" if tier == "tier1" else "batch_group_rewrite",
+            stage=stage,
             cue_count=len(group),
         )
         obj = _parse_json_lenient(raw)
@@ -900,7 +899,7 @@ def repair_tier1_group_terminology(
             if val is not None:
                 try:
                     cid = int(it["id"])
-                    if cid not in cue_ids or (tier == "tier2" and it.get("original_target") != block_out[cid][1]):
+                    if cid not in cue_ids or cid in repaired_map or (tier == "tier2" and it.get("original_target") != block_out[cid][1]):
                         return record
                     cleaned = _clean_spoken_zh(str(val))
                     if tier == "tier2" and cid not in mutable_ids and cleaned != block_out[cid][1]:
@@ -1042,7 +1041,7 @@ def translate_cues_in_blocks(
     }
     cache_key = sha256_obj(
         {
-            "schema_v": 8,
+            "schema_v": 9,
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
@@ -1579,7 +1578,8 @@ def reflect_polish_cues(
             cand = block_out.get(cid)
             final_p = (
                 cand
-                if (cand and _reflection_candidate_ok(en_clean, zh_draft, cand, glossary_data=glossary_data))
+                if (cand and _reflection_candidate_ok(en_clean, zh_draft, cand, glossary_data=glossary_data,
+                    tone=tone, source_window_ms=int(c.get("end_ms", 0)) - int(c.get("start_ms", 0))))
                 else zh_draft
             )
             polished_map[cid] = final_p
@@ -1599,7 +1599,7 @@ def reflect_polish_cues(
             item["zh_initial"] = str(c.get("zh_initial") or c.get("zh_draft") or "")
         out_cues.append(item)
 
-    validate_translation_cues(out_cues, glossary_data)
+    validate_translation_cues(out_cues, glossary_data, tone=tone)
     write_json(
         out_path,
         {

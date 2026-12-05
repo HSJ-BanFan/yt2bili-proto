@@ -243,7 +243,13 @@ def build_single_translate_system_prompt(tone: ToneCardConfig | None = None) -> 
     return _render(_SINGLE_TRANSLATE, tone)
 
 
-def build_tier1_repair_system_prompt(tone: ToneCardConfig | None = None) -> str:
+def build_tier1_repair_system_prompt(tone: ToneCardConfig | None = None, *, tier2: bool = False) -> str:
+    if tier2:
+        return _render(_kernel(
+            "你是中文视频配音文本抢修总监。仅修复列出的阻断性文本违规。只修改 mutable 为 true 的子句，健康子句冻结。"
+            "保留术语、数字、源实体及上下文衔接，仅返回实际修改的 id、zh 与逐字复制的 original_target。",
+            {"type": "array", "items": _object({"id": {"type": "integer"}, "zh": _STRING, "original_target": _STRING})},
+        ), tone)
     return _render(_TIER1_REPAIR, tone)
 
 
