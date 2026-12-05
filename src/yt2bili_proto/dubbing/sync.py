@@ -187,8 +187,10 @@ def sync_cues_and_assemble(
     per-group call/deadline budget covers both rewrite routes and candidate reviews.
     Arbitrary hooks and in-flight requests cannot be forcibly cancelled here.
     """
-    if not 0 < min_tempo <= 1 <= comfort_tempo <= max_tempo or not math.isfinite(max_tempo):
-        raise ConfigError("sync: expected 0 < min_tempo <= 1 <= comfort_tempo <= max_tempo")
+    if (not 0 < min_tempo <= 1 <= max_tempo or not math.isfinite(max_tempo)
+            or not math.isfinite(comfort_tempo) or comfort_tempo < 1):
+        raise ConfigError("sync: expected 0 < min_tempo <= 1 <= max_tempo and finite comfort_tempo >= 1")
+    comfort_tempo = min(comfort_tempo, max_tempo)
     if not isinstance(timing_rewrite_enabled, bool):
         raise ConfigError("sync.timing_rewrite_enabled must be boolean")
     if isinstance(rewrite_call_budget, bool) or not isinstance(rewrite_call_budget, int) or rewrite_call_budget < 0:
@@ -1310,6 +1312,10 @@ def sync_cues_and_assemble(
         actual_end_ms = int(round(end_idx * 1000.0 / SAMPLE_RATE))
         final_ms = int(round(len(samples) * 1000.0 / SAMPLE_RATE))
         cue["final_tts_ms"] = final_ms
+        cue["timing_adaptation"].update(
+            output_ms=final_ms,
+            state="cannot_fit" if final_ms > cue["allowed_window_ms"] else "fixed_text",
+        )
         cue["sync_ratio"] = round(final_ms / max(1, cue["allowed_window_ms"]), 3)
         cue["fill_ratio"] = round(final_ms / max(1, cue["base_window_ms"]), 3)
         cue["underflow_ms"] = max(0, cue["base_window_ms"] - final_ms)

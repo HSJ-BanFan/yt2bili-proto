@@ -73,6 +73,7 @@ def test_real_rubberband_drift_is_repaired_without_losing_end_pulses(tmp_path):
         tts_adapter=DriftTTS({"speech1": 1080, "speech2": 1100}), max_rewrites=0,
     )
     assert synced[0]["final_tts_ms"] == 1080
+    assert synced[0]["timing_adaptation"]["output_ms"] == 1080
     assert synced[1]["final_tts_ms"] == 1100
     assert synced[0]["actual_end_ms"] <= synced[1]["actual_start_ms"]
     with wave.open(str(master), "rb") as wf:
@@ -132,7 +133,9 @@ def test_real_ffmpeg_speedup_preserves_pulses_and_complete_sample_clock(tmp_path
 
 
 @pytest.mark.parametrize("amplitude", [0.0, 1 / 32768])
-def test_only_exact_zero_tail_can_be_trimmed(tmp_path, amplitude):
+def test_only_exact_zero_tail_can_be_trimmed(tmp_path, amplitude, monkeypatch):
+    from yt2bili_proto.dubbing import sync
+    monkeypatch.setattr(sync, "_trim_dead_air_numpy", lambda samples, **kwargs: (samples, 0))
     class TailTTS(PulseTTS):
         def synthesize(self, text, cache_dir):
             samples = np.full(1100 * 48, .1, dtype=np.float32)

@@ -14,6 +14,7 @@ from yt2bili_proto.config import LLMConfig
 from yt2bili_proto.dubbing import SyncRewriteHooks, TTSAdapter, TTSResult, sync_cues_and_assemble
 from yt2bili_proto.dubbing.audio_ops import _read_mono_f32, _write_mono_s16
 from yt2bili_proto.profiles import SyncProfileConfig, ProfileConfigError
+from yt2bili_proto.utils import read_json
 
 
 def hooks_for(calls, **overrides):
@@ -39,6 +40,21 @@ def cue(text="请检查代码注释。", **overrides):
                      text_en="Review code comments.", zh_initial=text), **overrides)
 
 
+def assemble_or_reject(cues, *, expected_failure=False, **kwargs):
+    if not expected_failure:
+        return sync_cues_and_assemble(cues, **kwargs)
+    with pytest.raises(RuntimeError, match="placement"):
+        sync_cues_and_assemble(cues, **kwargs)
+    chunk_dir = kwargs["chunk_dir"]
+    assert not (chunk_dir / "dub_master.wav").exists()
+    result = read_json(chunk_dir / "synced_cues.json")
+    assert any(c["placement_status"] == "failed" for c in result)
+    assert all(c["truncated_tail_ms"] == 0 for c in result)
+    for c in result:
+        assert len(_read_mono_f32(Path(c["final_wav"]))) == c["actual_end_sample"] - c["actual_start_sample"]
+    return result, chunk_dir / "dub_master.wav"
+
+
 @pytest.mark.parametrize("duration", [1140, 300, 1800])
 def test_ordinary_timing_keeps_text_and_synthesizes_once(tmp_path, duration):
     calls = Counter()
@@ -50,11 +66,12 @@ def test_ordinary_timing_keeps_text_and_synthesizes_once(tmp_path, duration):
         tempos.append(tempo)
         return _pure_python_rubberband(src, dst, tempo)
 
-    synced, _ = sync_cues_and_assemble(
+    synced, _ = assemble_or_reject(
         [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
         tts_adapter=adapter, rubberband_fn=rubberband,
         rewrite_hooks=hooks_for(calls), tier2_config=LLMConfig(model="synthetic"),
         max_slide_ms=0,
+        expected_failure=duration == 1800,
     )
     assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
     assert adapter.calls == [source["zh_initial"]]
@@ -73,16 +90,18 @@ def test_real_ffmpeg_fixed_text_replay(tmp_path, duration):
     calls = Counter()
     source = cue()
     adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
-    result, master = sync_cues_and_assemble(
+    result, master = assemble_or_reject(
         [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
         tts_adapter=adapter, rewrite_hooks=hooks_for(calls), tier2_config=LLMConfig(model="synthetic"),
+        expected_failure=duration == 1800,
     )
     output = result[0]
     with wave.open(output["final_wav"], "rb") as stream:
         measured_ms = round(stream.getnframes() * 1000 / stream.getframerate())
         assert len(stream.readframes(stream.getnframes())) == stream.getnframes() * 2
     assert measured_ms == output["final_tts_ms"]
-    assert master.is_file() and calls == Counter(review=1)
+    assert master.is_file() == (duration != 1800)
+    assert calls == Counter(review=1)
     assert output["final_zh"] == source["zh_initial"]
     if duration == 1140:
         assert measured_ms <= 1000 and output["timing_adaptation"]["state"] == "fixed_text"
@@ -140,10 +159,10 @@ def test_source_uncertain_stops_rewrites_and_remains_reviewable(tmp_path):
         return result
 
     source = cue(source_uncertain=True)
-    result, _ = sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
+    result, _ = assemble_or_reject([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
         glossary={}, tts_adapter=InMemoryTTSAdapter({source["zh_initial"]: 1800}),
         rewrite_hooks=hooks_for(calls, review_cues=uncertain),
-        tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True)
+        tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True, expected_failure=True)
     assert calls == Counter(review=1)
     assert result[0]["timing_adaptation"]["stop_reason"] == "source_uncertain"
     assert result[0]["needs_review"]
@@ -168,11 +187,11 @@ def test_exceptional_rejected_candidate_reviewed_once_and_never_synthesized(tmp_
         return result
 
     adapter = InMemoryTTSAdapter({source["zh_initial"]: 1800})
-    result, _ = sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
+    result, _ = assemble_or_reject([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
         glossary={}, tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
         rewrite_hooks=hooks_for(calls, rewrite_groups=rewrite, review_cues=review),
         tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True,
-        max_rewrites=2, rewrite_call_budget=4)
+        max_rewrites=2, rewrite_call_budget=4, expected_failure=True)
     assert calls["review"] == 2 and calls["rewrite"] <= 3
     assert all(p == tmp_path / "semantic_review_cache.json" for p in cache_paths)
     assert adapter.calls == [source["zh_initial"]]
@@ -189,11 +208,11 @@ def test_both_routes_share_call_budget_and_no_unreviewed_text_committed(tmp_path
         return {1: "检查注释。"} if args else "检查注释。"
 
     adapter = InMemoryTTSAdapter({source["zh_initial"]: 1800, "检查注释。": 900})
-    result, _ = sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
+    result, _ = assemble_or_reject([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
         glossary={}, tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
         rewrite_hooks=hooks_for(calls, rewrite_groups=rewrite, rewrite_single=rewrite),
         tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True,
-        max_rewrites=10, rewrite_call_budget=budget)
+        max_rewrites=10, rewrite_call_budget=budget, expected_failure=budget < 2)
     assert calls["rewrite"] + calls["review"] - 1 <= budget
     assert (result[0]["final_zh"] == "检查注释。") == (budget == 2)
     assert adapter.calls == ([source["zh_initial"], "检查注释。"] if budget == 2 else [source["zh_initial"]])
@@ -211,10 +230,10 @@ def test_elapsed_budget_stops_candidate_review_and_new_tts(tmp_path, monkeypatch
 
     source = cue()
     adapter = InMemoryTTSAdapter({source["zh_initial"]: 1800})
-    result, _ = sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
+    result, _ = assemble_or_reject([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
         glossary={}, tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
         rewrite_hooks=hooks_for(calls, rewrite_groups=rewrite),
-        tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True)
+        tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True, expected_failure=True)
     assert calls == Counter(review=1, rewrite=1)
     assert adapter.calls == [source["zh_initial"]]
     assert result[0]["timing_adaptation"]["stop_reason"] == "rewrite_budget_exhausted"
@@ -230,10 +249,11 @@ def test_profile_rejects_invalid_quality_budget(field, value):
 def test_zero_max_rewrites_keeps_existing_disable_semantics(tmp_path):
     calls = Counter()
     source = cue()
-    result, _ = sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
+    result, _ = assemble_or_reject([source], chunk_dir=tmp_path, chunk_duration_ms=2500,
         glossary={}, tts_adapter=InMemoryTTSAdapter({source["zh_initial"]: 1800}),
         rewrite_hooks=hooks_for(calls), rubberband_fn=_pure_python_rubberband,
-        tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True, max_rewrites=0)
+        tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True, max_rewrites=0,
+        expected_failure=True)
     assert calls == Counter(review=1)
     assert result[0]["final_zh"] == source["zh_initial"]
 
@@ -254,7 +274,6 @@ def test_coherence_repair_is_independent_of_default_fixed_timing(tmp_path):
     assert adapter.calls == [source["zh_initial"], fixed] and calls["review"] == 2
 
 
-@pytest.mark.xfail(strict=True, reason="Issue35 owns base canvas tail clipping; remove marker once its planner is integrated")
 def test_locked_text_cannot_fit_tail_is_rejected_before_canvas(tmp_path):
     calls = Counter()
     source = cue(human_locked=True)
@@ -267,6 +286,13 @@ def test_locked_text_cannot_fit_tail_is_rejected_before_canvas(tmp_path):
     assert calls == Counter(review=1)
     assert adapter.calls == [source["zh_initial"]]
     assert not (tmp_path / "dub_master.wav").exists()
+    persisted = read_json(tmp_path / "synced_cues.json")[0]
+    assert persisted["placement_status"] == "failed"
+    assert persisted["truncated_tail_ms"] == 0
+    assert persisted["tail_overflow_ms"] > 0
+    expected_ms = round(1800 / persisted["applied_tempo"])
+    assert len(_read_mono_f32(Path(persisted["final_wav"]))) == expected_ms * 48
+    assert persisted["actual_end_sample"] - persisted["actual_start_sample"] == expected_ms * 48
 
 
 def test_adjacent_no_gap_does_not_borrow_spoken_window(tmp_path):
