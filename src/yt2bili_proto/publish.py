@@ -10,7 +10,7 @@ import re
 from typing import Any
 import unicodedata
 
-from .translator import (
+from .glossary import (
     _compile_phrase_matcher,
     _iter_glossary_entries,
     _norm_term_key,
