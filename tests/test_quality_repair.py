@@ -192,8 +192,11 @@ def test_sync_rejects_semantically_unverified_duration_improvement(tmp_path):
         check_group_coherence=lambda *a, **kw: (True, []),
         check_adjacent_cue_coherence=lambda *a, **kw: (True, []),
         audit_group_terminology=lambda *a, **kw: {})
-    synced, _ = sync_cues_and_assemble(source, chunk_dir=tmp_path, chunk_duration_ms=1000,
-        glossary={}, max_rewrites=1, tts_adapter=adapter, tier2_config=LLMConfig(model="synthetic"), rewrite_hooks=hooks)
+    with pytest.raises(RuntimeError, match="placement"):
+        sync_cues_and_assemble(source, chunk_dir=tmp_path, chunk_duration_ms=1000,
+            glossary={}, max_rewrites=1, tts_adapter=adapter, tier2_config=LLMConfig(model="synthetic"), rewrite_hooks=hooks)
+    synced = read_json(tmp_path / "synced_cues.json")
+    assert not (tmp_path / "dub_master.wav").exists()
     assert "关闭文件。" not in adapter.calls
     assert synced[0]["final_zh"] == source[0]["zh_initial"]
     assert any(not h["accepted"] and "semantic_review" in h["reason"] for h in synced[0]["rewrite_history"])

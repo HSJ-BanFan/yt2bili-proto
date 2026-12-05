@@ -202,16 +202,26 @@ def test_three_cues_freeze_healthy_audio_and_review(tmp_path, repair):
     )
     cues = [dict(id=i+1, sentence_id=1, start_ms=i*1500, end_ms=i*1500+1200,
                  text_en=f"Clause {i+1}.", zh_initial=z) for i, z in enumerate([draft, second, third])]
-    synced, _ = sync_cues_and_assemble(
-        cues, chunk_dir=tmp_path, chunk_duration_ms=4800, glossary={}, rewrite_hooks=hooks,
-        tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
-        tier2_config=LLMConfig(model="synthetic-tier2"), max_rewrites=1,
-    )
+    def assemble():
+        return sync_cues_and_assemble(
+            cues, chunk_dir=tmp_path, chunk_duration_ms=4800, glossary={}, rewrite_hooks=hooks,
+            tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
+            tier2_config=LLMConfig(model="synthetic-tier2"), max_rewrites=1,
+        )
+
+    success = repair is True or repair == "extra"
+    if success:
+        synced, _ = assemble()
+    else:
+        with pytest.raises(RuntimeError, match="placement"):
+            assemble()
+        synced = json.loads((tmp_path / "synced_cues.json").read_text(encoding="utf-8"))
+        assert not (tmp_path / "dub_master.wav").exists()
+        assert synced[1]["overlap_cue_ids"] == [1]
     assert requests[0]["cues"][0]["original_target"] == draft
     assert [c["direction"] for c in requests[0]["cues"]][1:] == ["ok", "ok"]
     assert Counter(adapter.calls)[second] == Counter(adapter.calls)[third] == 1
-    success = repair is True or repair == "extra"
-    assert [c["needs_review"] for c in synced] == [not success, False, False]
+    assert [c["needs_review"] for c in synced] == [not success, not success, False]
     assert [c["final_zh"] for c in synced][1:] == [second, third]
     assert "被额外改写的健康句。" not in adapter.calls
     if repair == "stale":
