@@ -36,6 +36,7 @@ from .cache import (
     translation_config,
 )
 from .source_download import FullSourceDownload
+from .captions import acquire_job_caption, caption_identity, chunk_caption, summarize_job_caption
 from .pass0_flow import (
     ChunkPrefetcher,
     resolve_pass0_prelim_state,
@@ -559,6 +560,7 @@ def _cli_stage_config(
         },
     )
     config["dubbing"]["semantic_context"] = _load_semantic_context(job_dir, chunk, deps=d)
+    config["cues"]["source_caption_identity"] = caption_identity(job_dir=job_dir)
     return config
 
 def _recompute_auto_status(
@@ -754,6 +756,8 @@ def _dub_mix_and_render(
 ) -> dict[str, Any]:
     d = resolve_deps(deps)
     style = runtime_config.style_profile if runtime_config else None
+    d.seed_story_premise(job_dir / "story_state.json", meta=meta,
+        glossary_data=d.read_json(job_dir / "glossary.json") if (job_dir / "glossary.json").exists() else None)
     actual_dur_ms = int(source_duration_ms if source_duration_ms is not None else src_info["duration_ms"])
     direct_slice = source_start_ms is not None and source_duration_ms is not None
     direct_mix_kwargs: dict[str, Any] = (
@@ -1701,6 +1705,7 @@ def _prepare_chunk_stage(
         "asr": {"engine": asr_engine, "model": asr_model, "device": asr_device},
         "cues": {"detect_scene_cuts": detect_scene_cuts, "diarizer": diarizer},
     }
+    prep_config["cues"]["source_caption_identity"] = caption_identity(meta, job_dir)
     prep_specs = chunk_stage_specs(job_dir, chunk_dir, config=prep_config)[:4]
     if (
         not audio_only
@@ -1838,7 +1843,8 @@ def _prepare_chunk_stage(
             if (detect_scene_cuts and scenes_path.exists())
             else []
         )
-        if cues_path.exists() and bgm_path.exists():
+        caption = chunk_caption(meta, chunk, asr_data, chunk_dir)
+        if cues_path.exists() and bgm_path.exists() and (manifest.is_fresh(prep_specs[3]) or not meta.get("_caption_snapshot")):
             cues = d.read_json(cues_path)
             bgm_profile = d.read_json(bgm_path)
         else:
@@ -1847,12 +1853,15 @@ def _prepare_chunk_stage(
                 chunk_duration_ms=planned_dur_ms,
                 scene_cuts_ms=known_scenes,
                 wav_16k=wav_16k,
+                **_supported_kwargs(d.build_canonical_cues, {"source_caption": caption}),
             )
             speech_spans = [(int(c["start_ms"]), int(c["end_ms"])) for c in cues]
             bgm_profile = d.detect_bgm_profile(wav_16k, speech_spans)
             d.write_json(bgm_path, bgm_profile)
             if not detect_scene_cuts or scenes_path.exists():
                 d.write_json(cues_path, cues)
+                manifest.record_success(prep_specs[3])
+                manifest.save()
 
         return {
             "chunk_dir": chunk_dir,
@@ -2063,7 +2072,8 @@ def _prepare_chunk_stage(
     reused_cues = False
     cues: list[dict[str, Any]] = []
     bgm_profile: dict[str, Any] = {}
-    if asr_already_fresh and cues_path.exists() and bgm_path.exists():
+    caption = chunk_caption(meta, chunk, asr_data, chunk_dir)
+    if (fresh[3] or not meta.get("_caption_snapshot")) and asr_already_fresh and cues_path.exists() and bgm_path.exists():
         try:
             cand_cues = d.read_json(cues_path)
             cand_bgm = d.read_json(bgm_path)
@@ -2089,6 +2099,7 @@ def _prepare_chunk_stage(
             chunk_duration_ms=actual_dur_ms,
             scene_cuts_ms=scenes,
             wav_16k=wav_16k,
+            **_supported_kwargs(d.build_canonical_cues, {"source_caption": caption}),
         )
         d.write_json(cues_path, cues)
         d.log(
@@ -2099,8 +2110,8 @@ def _prepare_chunk_stage(
         bgm_profile = d.detect_bgm_profile(wav_16k, speech_spans)
         d.write_json(bgm_path, bgm_profile)
         d.log(
-            f"[{cid}]     BGM profile: bg={bgm_profile['bg_rms_db']} dBFS, speech={bgm_profile['speech_rms_db']} dBFS, "
-            f"ratio={bgm_profile['bg_to_speech_db']} dB -> recommended={bgm_profile['recommended_mode']}"
+            f"[{cid}]     BGM profile: bg={bgm_profile.get('bg_rms_db')} dBFS, speech={bgm_profile.get('speech_rms_db')} dBFS, "
+            f"ratio={bgm_profile.get('bg_to_speech_db')} dB -> recommended={bgm_profile['recommended_mode']}"
         )
 
     if diarizer:
@@ -2270,6 +2281,7 @@ def _execute_chunk_stage(
             tracker=tracker,
             **tone_kwargs,
             **pack_kwargs,
+            **(_supported_kwargs(d.extract_or_load_glossary, {"llm_client": d.llm_transport}) if d.llm_transport is not None else {}),
         )
         d.ensure_glossary_schema(glossary_data)
 
@@ -2289,6 +2301,7 @@ def _execute_chunk_stage(
                 llm_config=cfg,
                 tracker=tracker,
                 **tone_kwargs,
+                **(_supported_kwargs(d.enrich_chunk_glossary_before_translate, {"llm_client": d.llm_transport}) if d.llm_transport is not None else {}),
             )
             if pre_added:
                 summary_terms = ", ".join(
@@ -2300,10 +2313,12 @@ def _execute_chunk_stage(
                 )
 
         story_state_path = job_dir / "story_state.json"
+        d.seed_story_premise(story_state_path, meta=meta, glossary_data=glossary_data)
         cur_idx = int(chunk.get("chunk_index", 0))
         video_premise, recent_summary, prev_ctx = d.load_story_context(
             story_state_path, cur_idx
         )
+        prev_ctx = _load_semantic_context(job_dir, chunk, deps=d).get("prev_context_cues") or prev_ctx
         if not prev_ctx and cur_idx > 0:
             prev_dir = job_dir / "chunks" / f"chunk_{cur_idx - 1:03d}"
             for fname in ("polished_cues.json", "translated_cues.json"):
@@ -2341,6 +2356,7 @@ def _execute_chunk_stage(
             tracker=tracker,
             tier2_config=tier2_config,
             **tone_kwargs,
+            **(_supported_kwargs(d.translate_cues_in_blocks, {"llm_client": d.llm_transport}) if d.llm_transport is not None else {}),
         )
         tier1_term_repairs: list[dict[str, Any]] = []
         if translated_cues_path.exists():
@@ -2364,6 +2380,7 @@ def _execute_chunk_stage(
                 chunk=chunk,
                 glossary_data=glossary_data,
                 out_path=chunk_dir / "polished_cues.json",
+                **(_supported_kwargs(d.reflect_polish_cues, {"llm_client": d.llm_transport}) if d.llm_transport is not None else {}),
                 llm_config=cfg,
                 tracker=tracker,
                 **tone_kwargs,
@@ -2471,6 +2488,11 @@ def _execute_chunk_stage(
     res["asr"] = asr_summary
     res["used_full_source"] = bool(prep.get("used_full_source", False))
     res["prep_elapsed_s"] = prep.get("prep_elapsed_s")
+    summarize_job_caption(job_dir, [chunk])
+    audit_path = chunk_dir / "source_caption_audit.json"
+    if audit_path.exists():
+        audit = d.read_json(audit_path)
+        res["source_caption"] = {k: audit.get(k) for k in ("status", "reason", "provenance", "raw_digest", "metrics")}
     return res
 
 def _is_hermetic_args(args: argparse.Namespace) -> bool:
@@ -2520,6 +2542,9 @@ def _run_single_chunk(
     d = resolve_deps(deps)
     t0 = time.perf_counter()
     d.log(f"=== Running {chunk['chunk_id']} ({chunk['title']}) ===")
+    gd_path = job_dir / "glossary.json"
+    d.seed_story_premise(job_dir / "story_state.json", meta=meta,
+        glossary_data=d.read_json(gd_path) if gd_path.exists() else None)
     if not (force_rerun or force_glossary or reset_human_edits):
         config = _production_stage_config(runtime=runtime_config, voice=voice,
             tts_provider=tts_provider, tts_rate=tts_rate, audio_config=audio_config,
@@ -2535,7 +2560,8 @@ def _run_single_chunk(
                 max_height=max_height)["fingerprint"]},
             extract={"detect_scene_cuts": detect_scene_cuts},
             asr={"engine": asr_engine, "model": asr_model, "device": asr_device},
-            cues={"detect_scene_cuts": detect_scene_cuts, "diarizer": diarizer})
+            cues={"detect_scene_cuts": detect_scene_cuts, "diarizer": diarizer,
+                  "source_caption_identity": caption_identity(meta, job_dir)})
         directory = job_dir / "chunks" / chunk["chunk_id"]
         if _is_chunk_completed(directory, bilingual=bilingual, both_subs=both_subs,
                                no_sub=no_sub, expected_chunk=chunk, expected_stage_config=config, deps=d):
@@ -2642,6 +2668,7 @@ def cmd_run_chunk(
     args = _with_runtime_args(args, runtime_config)
     job_dir = Path(args.jobs_dir) / args.job
     meta = d.read_json(job_dir / "meta.json")
+    meta = acquire_job_caption(job_dir, meta, args, d)
     chunks = d.read_json(job_dir / "chunks.json")
     chunk = _call_with_optional_deps(
         d.resolve_chunk_target,
@@ -2723,6 +2750,10 @@ def cmd_run_all(
     t_total = time.perf_counter()
     job_dir = Path(args.jobs_dir) / args.job
     meta = d.read_json(job_dir / "meta.json")
+    meta = acquire_job_caption(job_dir, meta, args, d)
+    gd_path = job_dir / "glossary.json"
+    d.seed_story_premise(job_dir / "story_state.json", meta=meta,
+        glossary_data=d.read_json(gd_path) if gd_path.exists() else None)
     chunks = d.read_json(job_dir / "chunks.json")
     start = args.from_chunk
     end = args.to_chunk if args.to_chunk is not None else len(chunks) - 1
@@ -3051,6 +3082,7 @@ def cmd_run_all(
     out_payload: dict[str, Any] = {
         "ok": True,
         "command": "run-all",
+        "source_caption_audit": str(job_dir / "source_caption_audit.json"),
         "completed": len(results),
         "executed": executed_count,
         "skipped": skipped_count,
@@ -3064,6 +3096,7 @@ def cmd_run_all(
     }
     if pass0_summary is not None:
         out_payload["glossary_pass0"] = pass0_summary
+    summarize_job_caption(job_dir, target_chunks)
     return out_payload
 
 

@@ -1,0 +1,14 @@
+{
+  "core_only": {
+    "fetch_calls": 0,
+    "manual_ref": false,
+    "premise_on_first_block": false,
+    "caption_audit": false
+  },
+  "integrated": {
+    "fetch_calls": 1,
+    "manual_ref": true,
+    "premise_on_first_block": true,
+    "caption_audit": true
+  }
+}

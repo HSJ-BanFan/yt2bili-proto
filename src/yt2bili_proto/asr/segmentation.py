@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from ..source_captions import VerifiedSourceCaption, caption_boundary_weights, attach_source_caption
 
 _STRONG_END_RE = re.compile(r"[.?!。？！…]+[\"')\]”’]*$")
 _HARD_TERMINAL_RE = re.compile(r"[?!？！…]+[\"')\]”’]*$")
@@ -1403,6 +1404,7 @@ def build_canonical_cues(
     pause_break_ms: int = 450,
     safe_guard_ms: int = 110,
     max_borrow_slack_ms: int = 450,
+    source_caption: VerifiedSourceCaption | None = None,
 ) -> list[dict[str, Any]]:
     """Global Viterbi/DP semantic-prosodic cue segmentation with hard protected spans & sentence_id grouping.
 
@@ -1424,6 +1426,7 @@ def build_canonical_cues(
         return None
 
     protected_cuts = _build_protected_cuts(words, raw_segments=raw_segments, scenes=scenes)
+    caption_weights = caption_boundary_weights(source_caption, words) if source_caption is not None else {}
 
     # Precompute boundary break cost at every position j in 1..n-1 (lower is better!)
     boundary_cost = [0.0] * (n + 1)
@@ -1462,6 +1465,8 @@ def build_canonical_cues(
                 c += 2300.0
             if not clause_end and gap < 160 and not scene_cut:
                 c += 1300.0
+        if j not in protected_cuts and prev_tok not in _DANGLING_TAIL_WORDS and next_tok not in _CLAUSE_CONTINUERS:
+            c -= caption_weights.get(j, 0.0)
         boundary_cost[j] = c
 
     # Global DP: first pass strictly forbids protected_cuts; fallback pass relaxes only as absolute last resort
@@ -1598,4 +1603,6 @@ def build_canonical_cues(
         )
 
     cues = _assign_sentence_groups(cues, scenes=scenes)
+    if source_caption is not None:
+        cues = attach_source_caption(cues, source_caption)
     return cues

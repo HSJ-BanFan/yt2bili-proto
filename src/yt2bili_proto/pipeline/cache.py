@@ -19,6 +19,33 @@ if TYPE_CHECKING:
 TRANSLATION_PROMPT_VERSION = "chinese-kernel-budgeted-v1"
 
 
+def consumed_translation_context(job_dir, chunk_dir):
+    from ..translation.memory import load_story_context
+    from ..translation.tier1 import TIER1_CONTEXT_POLICY
+    index = int(chunk_dir.name.split("_")[-1]) if chunk_dir.name.startswith("chunk_") else 0
+    premise, summary, tail = load_story_context(job_dir / "story_state.json", index)
+    meta_path = job_dir / "meta.json"
+    meta = read_json(meta_path) if meta_path.exists() else {}
+    if index > 0:
+        previous_dir = job_dir / "chunks" / f"chunk_{index - 1:03d}"
+        for filename in ("synced_cues.json", "polished_cues.json", "translated_cues.json"):
+            path = previous_dir / filename
+            if not path.exists():
+                continue
+            data = read_json(path)
+            previous = data.get("cues", []) if isinstance(data, dict) else data
+            if isinstance(previous, list) and previous:
+                start = max(0, len(previous) - 3)
+                while start > 0 and previous[start].get("sentence_id") is not None and previous[start].get("sentence_id") == previous[start - 1].get("sentence_id"):
+                    start -= 1
+                tail = [{key: cue[key] for key in ("id", "sentence_id", "text_en", "en_clean", "zh_initial", "final_zh",
+                    "low_conf_words", "exact_identifiers", "confirmed_source_evidence", "source_uncertain") if key in cue}
+                    for cue in previous[start:]]
+                break
+    return {"premise": premise, "summary": summary, "tail": tail, "policy": TIER1_CONTEXT_POLICY,
+            "title": str(meta.get("title") or "")}
+
+
 def saved_chunk_config(manifest: JobManifest, chunk_dir: Path) -> dict[str, Any]:
     config = {}
     for suffix, section in (
@@ -73,6 +100,8 @@ def translation_config(
     boundary = next((c for c in chunks if c.get("chunk_id") == chunk_dir.name), {})
     return {
         "settings": settings,
+        "context_identity": content_digest(consumed_translation_context(job_dir, chunk_dir)),
+        "source_identity": content_digest(cues),
         "translation_identity": content_digest(
             {
                 "boundary": boundary,
@@ -81,6 +110,7 @@ def translation_config(
                 "protected_entities": source_entities(text),
                 "prompt_version": TRANSLATION_PROMPT_VERSION,
                 "settings": settings,
+                "context": consumed_translation_context(job_dir, chunk_dir),
             }
         ),
     }
@@ -141,6 +171,8 @@ def chunk_identities(
             "glossary": compute_glossary_fingerprint(gd),
             "tone": tone,
             "context": config.get("dubbing", {}).get("semantic_context"),
+            "source_evidence": [{k: c.get(k) for k in ("text_en", "words", "source_uncertain",
+                "confirmed_source_evidence", "source_caption_references", "source_caption_status", "source_caption_digest")} for c in cues],
         }
     )
     audio = content_digest(
@@ -189,6 +221,10 @@ def revalidate_cached_chunk(
     expected_settings = dict(script.config["settings"])
     expected_settings.setdefault("llm_settings", None)
     if old_settings != expected_settings:
+        return False
+    if old_script.get("context_identity") != script.config.get("context_identity"):
+        return False
+    if old_script.get("source_identity") != script.config.get("source_identity"):
         return False
     dub = specs[5]
     if stages[dub.key]["metadata"].get("config") != dub.config:

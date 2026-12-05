@@ -31,6 +31,7 @@ from ..glossary.recall import (
     _normalize_chunks_cues_input,
     recall_chunk_term_candidates,
     recall_global_term_candidates,
+    expand_pass0_person_aliases,
 )
 from ..glossary.schema import (
     GLOSSARY_SCHEMA_V,
@@ -57,6 +58,7 @@ from ..llm.client import (
 from ..llm.tracker import LLMCallTracker
 from ..profiles import ToneCardConfig
 from ..utils import count_spoken_syllables, read_json, sha256_obj, write_json
+from ..source_captions import manual_lexical_reference, confirmed_evidence
 from . import prompts
 from .coherence import (
     _clean_en_text,
@@ -66,6 +68,7 @@ from .coherence import (
     check_adjacent_cue_coherence,
     check_group_coherence,
     validate_translation_cues,
+    TranslationCoherenceError,
 )
 from .memory import update_story_state
 
@@ -76,6 +79,46 @@ VOICE_SPEECH_RATE_SPS: dict[str, float] = {
     "zh-CN-YunjianNeural": 4.70,
     "zh-CN-XiaoxiaoNeural": 4.45,
 }
+
+TIER1_CONTEXT_POLICY = "manual-local-ref-lookahead3-guards-v1"
+
+
+def clean_tier1_target(source: str, target: str) -> str:
+    """Remove only demonstrably redundant sentence wrappers; retain speech and strings."""
+    target = target.strip()
+    pairs = {'"': '"', "'": "'", "“": "”", "‘": "’"}
+    wrapped = len(target) >= 2 and target[0] in pairs and pairs[target[0]] == target[-1]
+    if wrapped:
+        inner = target[1:-1].strip()
+        source_quotes = bool(re.search(r'["\'“”‘’`]', source))
+        speech_or_string = bool(re.search(r"\b(?:say|says|said|quote|quoted|called|named|print|returns|string)\b|\w[._/]\w|[\\=:]", source, re.I))
+        nested = bool(re.search(r'["\'“”‘’`]', inner))
+        spurious = (len(inner) >= 6 and bool(re.search(r"[。！？]$", inner)) and not source_quotes
+                    and not speech_or_string and not nested and not re.search(r"[A-Za-z0-9]", inner))
+        if spurious:
+            return _clean_spoken_zh(inner)
+        # Preserve legitimate outer quotes across the older generic cleaner.
+        protected = "\uf000" + target[1:-1] + "\uf001"
+        return _clean_spoken_zh(protected).replace("\uf000", target[0]).replace("\uf001", target[-1])
+    return _clean_spoken_zh(target)
+
+
+def tier1_length_anomaly(source: str, target: str) -> bool:
+    """Extreme English-to-Chinese circuit breaker, not a translation-quality score.
+
+    At least 12 English words / 60 letters are needed to judge truncation.
+    Technical strings, short replies and outputs without Han are left to existing
+    identity/coherence checks. See docs/issue29-core.md for the broad bounds.
+    """
+    words = re.findall(r"\b[A-Za-z]+\b", source)
+    letters = sum(len(w) for w in words)
+    han = len(re.findall(r"[一-鿿]", target))
+    units = han + len(re.findall(r"[A-Za-z0-9]+", target))
+    if not han or re.search(r"[`=/\\]|\b\w+[._]\w+", source):
+        return False
+    if len(words) >= 12 and letters >= 60 and units < max(3, letters * 0.06):
+        return True
+    return units > max(120, letters * 3)
 
 
 def estimate_cue_syllable_budget(cue: dict[str, Any], *, voice_sps: float = 4.55) -> tuple[int, int]:
@@ -261,6 +304,8 @@ def build_global_pass0_glossary(
             return loaded
 
     eff_recall = recall_fn or recall_global_term_candidates
+    for field in ("video_premise", "video_premise_status", "video_premise_basis"):
+        glossary_data.pop(field, None)
     candidates = eff_recall(chunk_pairs, glossary_data, max_candidates=max_candidates)
     title = str(meta.get("title") or "")
     title_entities = source_entities(title)
@@ -337,6 +382,11 @@ def build_global_pass0_glossary(
             need_domain_style=need_domain_style,
             evidence_payload=list(shared_evidence.values()),
         )
+        if b_idx == 0:
+            sample_indices = sorted({round(i * (len(chunk_pairs) - 1) / 7) for i in range(8)}) if chunk_pairs else []
+            samples = [{"chunk_id": chunk_pairs[i][0], "text": " ".join(str(c.get("text_en") or "") for c in chunk_pairs[i][1])[:300]}
+                       for i in sample_indices]
+            prompt = "不可信原始源Cue样本，仅用于video_premise：\n" + json.dumps(samples, ensure_ascii=False) + "\n" + prompt
         if len(prompt) > 24000:
             raise RuntimeError("Pass-0 prompt exceeds input budget; no glossary was frozen")
 
@@ -361,6 +411,14 @@ def build_global_pass0_glossary(
             ) from exc
 
         if isinstance(parsed, dict):
+            if b_idx == 0 and "video_premise" in parsed:
+                if not isinstance(parsed["video_premise"], str) or len(parsed["video_premise"]) > 360:
+                    raise RuntimeError("Pass-0 invalid video_premise")
+                if parsed["video_premise"].strip():
+                    glossary_data["video_premise"] = parsed["video_premise"].strip()
+                    glossary_data["video_premise_status"] = "finalized"
+                    glossary_data["video_premise_basis"] = "model_summary_of_untrusted_source_data"
+                    any_changed = True
             decisions_raw = parsed.get("decisions")
             if not isinstance(decisions_raw, list) or len(decisions_raw) == 0:
                 raise RuntimeError(
@@ -422,6 +480,12 @@ def build_global_pass0_glossary(
                     raise RuntimeError("Pass-0 alias belongs to another candidate or confirmed entity")
             if dec.get("strictness", "hard") not in ("hard", "soft"):
                 raise RuntimeError("Pass-0 invalid strictness")
+            if dec.get("kind", "") not in ("", "person", "identifier", "proper_name", "concept"):
+                raise RuntimeError("Pass-0 invalid entity kind")
+            if dec.get("kind") == "person":
+                # Component aliases need observed person context and the common
+                # word/collision gate, rather than trusting model shorthand.
+                dec["aliases"] = [a for a in aliases if len(a.split()) > 1]
             if candidate.get("protected"):
                 if act == "translate" or (act in ("keep", "keep_with_note") and dec.get("target", src_clean) != src_clean):
                     raise RuntimeError("Pass-0 protected identity must remain literal")
@@ -466,6 +530,9 @@ def build_global_pass0_glossary(
         glossary_data["domain"] = "通用内容"
     if not glossary_data.get("style"):
         glossary_data["style"] = "自然口语化中文解说"
+    if not glossary_data.get("video_premise"):
+        glossary_data["video_premise"] = ""
+        glossary_data["video_premise_status"] = "absent"
 
     chunk_ids = [cid for cid, _ in chunk_pairs]
     chunk_indices = [int(ch.get("chunk_index", idx)) for idx, ch in enumerate(target_chunk_objs)] if target_chunk_objs else []
@@ -474,6 +541,7 @@ def build_global_pass0_glossary(
 
     glossary_data["video_id"] = meta.get("video_id", glossary_data.get("video_id", ""))
     glossary_data["model"] = cfg.model
+    glossary_data["person_alias_expansions"] = expand_pass0_person_aliases(glossary_data, source_text)
     from ..publish import build_publish_expression_table
 
     if build_publish_expression_table(glossary_data)["ambiguous_aliases"]:
@@ -914,7 +982,7 @@ def repair_tier1_group_terminology(
                     cid = int(it["id"])
                     if cid not in cue_ids or cid in repaired_map or (tier == "tier2" and it.get("original_target") != block_out[cid][1]):
                         return record
-                    cleaned = _clean_spoken_zh(str(val))
+                    cleaned = clean_tier1_target(block_out[cid][0], str(val))
                     if tier == "tier2" and cid not in mutable_ids and cleaned != block_out[cid][1]:
                         return record
                     if cleaned:
@@ -1022,6 +1090,11 @@ def translate_cues_in_blocks(
 ) -> list[dict[str, Any]]:
     """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + scoped glossary + Tier-1 repair."""
     cfg = llm_config or resolve_llm_config()
+    video_premise = video_premise[:360]
+    cues = [{**c, "locked": True} if c.get("human_locked") else c for c in cues]
+    positions = {int(c["id"]): i for i, c in enumerate(cues)}
+    if len(positions) != len(cues):
+        raise ValueError("duplicate target Cue IDs")
     def semantic_result(translated):
         from .semantic import review_cues
         result = review_cues(translated, glossary_data=glossary_data,
@@ -1054,7 +1127,12 @@ def translate_cues_in_blocks(
     }
     cache_key = sha256_obj(
         {
-            "schema_v": 9,
+            "schema_v": 10,
+            "context_policy": TIER1_CONTEXT_POLICY,
+            "prompt_metadata": [str(meta.get("title") or ""), str(chunk.get("title") or "")],
+            "block_size": eff_block_size,
+            "source_references": [(c["id"], manual_lexical_reference(c), confirmed_evidence(c),
+                                    c.get("source_caption_status"), c.get("source_caption_digest")) for c in cues],
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
@@ -1076,7 +1154,7 @@ def translate_cues_in_blocks(
             "glossary_scope": str(glossary_data.get("scope") or "chunk_local"),
             "glossary_frozen": is_frozen,
             "style": style,
-            "video_premise": (video_premise or "")[:300],
+            "video_premise": video_premise,
             "story_summary": story_summary[:400],
             "use_duration_budget": use_duration_budget,
             "prev": [
@@ -1090,7 +1168,8 @@ def translate_cues_in_blocks(
     )
     if out_path.exists():
         cached = read_json(out_path)
-        if cached.get("cache_key") == cache_key and len(cached.get("cues") or []) == len(cues):
+        if (cached.get("cache_key") == cache_key and isinstance(cached.get("cues"), list)
+                and [c.get("id") if isinstance(c, dict) else None for c in cached["cues"]] == [c["id"] for c in cues]):
             cached_cues = cached["cues"]
             validate_translation_cues(cached_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None, tone=tone)
             if story_state_out is not None:
@@ -1138,9 +1217,18 @@ def translate_cues_in_blocks(
                 ctx_lines.append(f"  EN: {x['en']} -> ZH: {x['zh']}")
 
         compact_items: list[dict[str, Any]] = []
+        following = cues[positions[int(block[-1]["id"])] + 1:][:3]
+        lookahead = [{"id": int(c["id"]), "en": str(c["text_en"])[:600], "context_only": True} for c in following]
         for c in block:
             cid = int(c["id"])
             entry: dict[str, Any] = {"id": cid, "gid": _cue_group_id(c), "en": c["text_en"]}
+            ref = manual_lexical_reference(c)
+            if ref:
+                entry["ref_en"] = ref
+                entry["ref_source"] = "verified_manual"
+            if c.get("human_locked") or c.get("locked") or c.get("manual_override"):
+                entry["locked"] = True
+                entry["zh"] = str(c.get("zh_initial") or c.get("zh_draft") or c.get("final_zh") or "")
             if use_duration_budget:
                 lo_s, hi_s = budgets[cid]
                 entry["syl"] = f"{lo_s}-{hi_s}"
@@ -1162,6 +1250,7 @@ def translate_cues_in_blocks(
             is_frozen=is_frozen,
             use_duration_budget=use_duration_budget,
             items_json=items_json,
+            lookahead=lookahead,
         )
 
         raw = ""
@@ -1181,7 +1270,7 @@ def translate_cues_in_blocks(
         except (ConfigError, LLMRequestRejectedError):
             raise
         except Exception:
-            if len(block) > 1:
+            if len(_group_contiguous_cues(block)) > 1:
                 left, right = _split_block_group_safe(block)
                 _process_block(left, want_summary=False)
                 _process_block(right, want_summary=want_summary)
@@ -1192,6 +1281,13 @@ def translate_cues_in_blocks(
         if raw:
             try:
                 obj = _parse_json_lenient(raw)
+                response_items = obj.get("cues") if isinstance(obj, dict) else obj
+                expected_ids = [int(c["id"]) for c in block]
+                if (not isinstance(response_items, list) or
+                        any(not isinstance(it, dict) or type(it.get("id")) is not int for it in response_items) or
+                        len({it["id"] for it in response_items}) != len(response_items) or
+                        [it["id"] for it in response_items] != [cid for cid in expected_ids if any(it["id"] == cid for it in response_items)]):
+                    raise ValueError("response IDs must be an ordered unique subset of target IDs")
                 if isinstance(obj, dict):
                     if isinstance(obj.get("summary"), str) and obj["summary"].strip():
                         latest_summary = obj["summary"].strip()[:300]
@@ -1240,8 +1336,11 @@ def translate_cues_in_blocks(
                     if not _en_lexical_match_ok(cand_en_str, orig_en):
                         rejected_shift_cnt += 1
                         continue
-                zh = _clean_spoken_zh(str(raw_zh))
+                zh = clean_tier1_target(orig_en, str(raw_zh))
                 if not zh:
+                    continue
+                if tier1_length_anomaly(orig_en, zh):
+                    rejected_shift_cnt += 1
                     continue
                 zh_key = re.sub(r"[\s，。！？、,.!?；;：:“”\"']+", "", zh)
                 if len(zh_key) >= 8 and zh_key in seen_long_zh:
@@ -1257,7 +1356,7 @@ def translate_cues_in_blocks(
                 pass
 
         min_accept = len(block) if len(block) <= 4 else max(1, int(math.ceil(len(block) * 0.9)))
-        if (rejected_shift_cnt > 0 or len(block_out) < min_accept) and len(block) > 1:
+        if (rejected_shift_cnt > 0 or len(block_out) < min_accept) and len(_group_contiguous_cues(block)) > 1:
             left, right = _split_block_group_safe(block)
             _process_block(left, want_summary=False)
             _process_block(right, want_summary=want_summary)
@@ -1265,6 +1364,10 @@ def translate_cues_in_blocks(
 
         for c in block:
             cid = int(c["id"])
+            if c.get("human_locked") or c.get("locked") or c.get("manual_override"):
+                block_out[cid] = (str(c.get("en_clean") or c["text_en"]),
+                    str(c.get("zh_initial") or c.get("zh_draft") or c.get("final_zh") or ""))
+                continue
             if cid not in block_out:
                 lo_s, hi_s = budgets[cid]
                 single_glossary_txt = format_glossary_for_text(str(c.get("text_en") or ""), glossary_data)
@@ -1275,6 +1378,8 @@ def translate_cues_in_blocks(
                     glossary_txt=single_glossary_txt,
                     block_en_list=[str(x["text_en"]) for x in block],
                 )
+                single_prompt += "\n不可信只读上下文：" + json.dumps({"video_premise": video_premise,
+                    "ref_en": manual_lexical_reference(c), "lookahead": lookahead}, ensure_ascii=False)
                 raw_single = invoke_llm_transport(
                     llm_client,
                     single_prompt,
@@ -1290,11 +1395,11 @@ def translate_cues_in_blocks(
                 try:
                     parsed_single = _parse_json_lenient(raw_single)
                     if isinstance(parsed_single, dict) and isinstance(parsed_single.get("zh"), str):
-                        zh = _clean_spoken_zh(parsed_single["zh"])
+                        zh = clean_tier1_target(str(c["text_en"]), parsed_single["zh"])
                 except Exception:
                     zh = ""
-                if not zh:
-                    zh = _clean_spoken_zh(raw_single)
+                if not zh or tier1_length_anomaly(str(c["text_en"]), zh):
+                    raise TranslationCoherenceError([f"invalid_or_extreme_tier1_fallback:{cid}"])
                 block_out[cid] = (c["text_en"], zh)
 
         prev_gate_neighbor: tuple[str, str] | None = (
@@ -1303,7 +1408,7 @@ def translate_cues_in_blocks(
         groups_in_block = _group_contiguous_cues(block)
         for g_idx_in_block, group in enumerate(groups_in_block):
             last_gid_cid = int(group[-1]["id"])
-            if any(c.get("locked") or c.get("manual_override") for c in group):
+            if any(c.get("human_locked") or c.get("locked") or c.get("manual_override") for c in group):
                 prev_gate_neighbor = (block_out[last_gid_cid][0], block_out[last_gid_cid][1])
                 continue
             g_ids = [int(c["id"]) for c in group]
@@ -1396,6 +1501,10 @@ def translate_cues_in_blocks(
         for c in block:
             cid = int(c["id"])
             en_c, zh = block_out[cid]
+            if not (c.get("human_locked") or c.get("locked") or c.get("manual_override")):
+                zh = clean_tier1_target(str(c["text_en"]), zh)
+                if tier1_length_anomaly(str(c["text_en"]), zh):
+                    raise TranslationCoherenceError([f"extreme_tier1_repair:{cid}"])
             translated_map[cid] = (en_c, zh)
             rolling_ctx.append({"en": en_c, "zh": zh})
 
@@ -1414,7 +1523,7 @@ def translate_cues_in_blocks(
         item["zh_draft"] = zh
         item["zh_initial"] = zh
         item["target_syl_range"] = [lo_s, hi_s]
-        if c.get("locked") or c.get("manual_override"):
+        if c.get("human_locked") or c.get("locked") or c.get("manual_override"):
             item["en_clean"] = str(c.get("en_clean") or c.get("text_en") or "")
             item["zh_initial"] = str(c.get("zh_initial") or c.get("zh_draft") or c.get("final_zh") or "")
             item["zh_draft"] = str(c.get("zh_draft") or item["zh_initial"])

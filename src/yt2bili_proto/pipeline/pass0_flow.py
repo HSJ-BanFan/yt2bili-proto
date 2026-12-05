@@ -230,7 +230,9 @@ def run_pass0_global_blueprint(
         to_chunk=end,
         **tone_kwargs,
         **pack_kwargs,
+        **(_supported_kwargs(d.build_global_pass0_glossary, {"llm_client": d.llm_transport}) if d.llm_transport is not None else {}),
     )
+    d.seed_story_premise(job_dir / "story_state.json", meta=meta, glossary_data=pass0_gd)
     if before_video is not None:
         full_source_path = before_video()
     if audio_consistency == "global" and effective_bgm_mode_override is None:
