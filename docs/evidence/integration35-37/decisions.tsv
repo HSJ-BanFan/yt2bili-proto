@@ -1,0 +1,15 @@
+ts	phase	decision	why	evidence	result
+2026-12-05T12:49:09Z	start	Integrate three supplied committed heads in existing isolated worktree	Task excludes source worktrees and production changes	3a93741cb77384f7db75b21384782c2d23712a9b	clean initial base
+2026-12-05T12:50:30Z	merge	Merge semantic then PCM then fixed text heads	Keep each supplied commit intact	7b32afd,66b27af,3ddeeb6	one test conflict
+2026-12-05T12:52:00Z	conflict	Keep timing opt-in and unsafe placement exception together	Both changes are required behavior	tests/test_quality_repair.py	resolved without dropping semantic assertions
+2026-12-05T12:53:00Z	verification	Run combined targeted tests before full suite	Find combination failures first	initial-failures.txt	20 failed and 83 passed
+2026-12-05T12:54:00Z	fix	Clamp preferred comfort target to hard maximum in sync API	Existing maximum-only API calls must reach actual placement	7391046	max_tempo 1.0 callers accepted
+2026-12-05T12:54:00Z	tests	Expect explicit failure for speech outside fixed group window	The final planner must reject unsafe former masters	7391046	original service and text assertions retained
+2026-12-05T12:55:00Z	verification	Preserve exact-zero-tail planner assertion by isolating upstream trim	Edge trim and final planner own separate stages	tests/test_sync_collision_35.py	4800 frame assertion retained
+2026-12-05T12:57:00Z	replay	Copy original-layout historical WAVs and small single-cue windows	Prove rejection without new inference or artificial gaps	replay.json,targeted.txt	unsafe history fails and complete speech remains
+2026-12-05T12:57:30Z	fix	Update timing adaptation from final measured PCM	Provider duration must not override sample clock	7391046	actual output identity consistent
+2026-12-05T12:58:00Z	verification	Run final targeted check including source/cache/facade integration	Verify combined behavior before full suite	targeted.txt	111 passed
+2026-12-05T13:01:00Z	verification	Run one startup socket-blocked full suite at committed code	Verify real combined artifact	full.txt,socket-probe.txt	1204 tests and 505 subtests passed
+2026-12-05T13:01:30Z	control	Corrupt expected snapshot digest in external scratch	Ensure verifier refuses mismatched instruction evidence	snapshot-control.txt	expected mismatch rejected
+2026-12-05T13:02:00Z	limit	Leave production quality acceptance unexecuted	Observed CLI lacks required quality commands	report.md	coordinator production work and independent review pending
+2026-12-05T13:03:00Z	audit	Earlier timestamps are reconstructed checkpoint labels; exact command timestamps are in transcript-checkpoints.json	Avoid presenting rounded reconstruction as exact execution time	transcript-checkpoints.json	actions and evidence verified in own transcript
