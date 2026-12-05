@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from yt2bili_proto import cli, translator
+from yt2bili_proto.translation.tier2 import batch_rewrite_groups_tier2 as direct_batch_rewrite_groups_tier2
 from yt2bili_proto.config import (
     ConfigError, LLMConfig, LLMRequestRejectedError, StageLLMParams,
     load_app_config, resolve_app_llm_configs, resolve_stage_params,
@@ -183,6 +184,30 @@ class Tier2ConcurrencyTests(unittest.TestCase):
         with patch.object(translator, "_call_llm_api", side_effect=lambda prompt, **kw: response(request_ids(prompt))):
             result = self.rewrite(items, max_cues_per_batch=1)
         self.assertEqual(result[1], "这是原来的完整句子")
+
+    def test_direct_llm_transport_injection_runs_concurrently_without_monkeypatch(self):
+        barrier = threading.Barrier(2)
+        sys_prompts = []
+        lock = threading.Lock()
+
+        class ConcurrentTransport:
+            def complete(self, prompt, **kwargs):
+                ids = request_ids(prompt)
+                barrier.wait(timeout=2)
+                with lock:
+                    sys_prompts.append(kwargs.get("system_prompt"))
+                return response(ids)
+
+        result = direct_batch_rewrite_groups_tier2(
+            groups(1, 3),
+            glossary={},
+            tier2_config=LLMConfig(base_url="http://synthetic.invalid/v1", model="synthetic", max_concurrency=2),
+            max_cues_per_batch=1,
+            llm_client=ConcurrentTransport(),
+        )
+        self.assertEqual(result, {1: "这是第1个句子", 3: "这是第3个句子"})
+        self.assertEqual(len(sys_prompts), 2)
+        self.assertTrue(all(isinstance(sp, str) and "STAGE JSON SCHEMA:" in sp for sp in sys_prompts))
 
 
 class Tier2ConcurrencyConfigTests(unittest.TestCase):

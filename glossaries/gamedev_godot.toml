@@ -1,0 +1,54 @@
+# Built-in Godot 4 & Indie Game Development Glossary Pack.
+name = "gamedev_godot"
+version = "1.0"
+description = "Godot 4 游戏开发、着色器与像素美术核心术语"
+
+keep = [
+  "Godot",
+  "Unity",
+  "Unreal",
+  "Blender",
+  "Aseprite",
+  "Steam",
+  "itch.io",
+  "FPS",
+  "NPC",
+  "UI",
+  "2D",
+  "3D",
+  "VRAM",
+  "GLSL",
+  "HLSL",
+  "SDF",
+]
+
+[keep_with_note]
+"SceneTree" = { note = "Godot 管理所有活动节点的场景树", aliases = ["scene tree"] }
+"TileMapLayer" = { note = "Godot 4 瓦片地图图层节点", aliases = ["tilemap layer"] }
+"GDScript" = { note = "Godot 内置脚本语言" }
+"CharacterBody2D" = { note = "Godot 2D 角色物理移动节点" }
+"CharacterBody3D" = { note = "Godot 3D 角色物理移动节点" }
+"Area2D" = { note = "Godot 2D 区域触发检测节点" }
+"RigidBody2D" = { note = "Godot 2D 刚体物理节点" }
+"AnimationPlayer" = { note = "Godot 关键帧动画播放节点" }
+"AnimationTree" = { note = "Godot 动画状态机混合树节点" }
+"Node2D" = { note = "Godot 2D 游戏对象基础节点" }
+"PackedScene" = { note = "Godot 可实例化场景资源" }
+"Autoload" = { note = "Godot 全局单例自动加载机制", aliases = ["autoloads"] }
+
+[translate]
+"shader" = { target = "着色器", strictness = "hard", aliases = ["shaders"] }
+"sprite" = { target = "精灵图", strictness = "soft", aliases = ["sprites"] }
+"spritesheet" = { target = "精灵图集", strictness = "hard", aliases = ["sprite sheet", "spritesheets"] }
+"state machine" = { target = "状态机", strictness = "hard", aliases = ["state machines"] }
+"hitbox" = { target = "受击框", strictness = "hard", aliases = ["hitboxes"] }
+"hurtbox" = { target = "伤害框", strictness = "hard", aliases = ["hurtboxes"] }
+"tilemap" = { target = "瓦片地图", strictness = "hard", aliases = ["tile map", "tilemaps"] }
+"tileset" = { target = "瓦片集", strictness = "hard", aliases = ["tile set", "tilesets"] }
+"raycast" = { target = "射线检测", strictness = "hard", aliases = ["raycasting", "ray cast"] }
+"pathfinding" = { target = "寻路", strictness = "soft" }
+"collision" = { target = "碰撞", strictness = "soft", aliases = ["collisions"] }
+"pixel art" = { target = "像素画", strictness = "hard" }
+"frame rate" = { target = "帧率", strictness = "hard", aliases = ["framerate"] }
+"game jam" = { target = "极限游戏开发", strictness = "hard", aliases = ["game jams"] }
+"devlog" = { target = "开发日志", strictness = "soft", aliases = ["devlogs", "dev log"] }

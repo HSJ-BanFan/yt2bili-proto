@@ -224,13 +224,13 @@ def test_pass0_runs_audio_first_without_video_prep_and_restores_background_prefe
             "sync_metrics": {"needs_review_cues": 0, "overflow_cues": 0, "truncated_tail_cues": 0},
         }
 
-    services = {
-        "download_full_source": lambda m, jd, **kw: full_source,
-        "extract_chunk_audio_from_full": fake_extract_chunk_audio,
-        "prepare_chunk_media": fake_prepare_media,
-        "detect_scenes": fake_detect_scenes,
-        "transcribe_chunk_auto": fake_asr,
-        "ffprobe_media": lambda p: {
+    deps = runner.PipelineDependencies(
+        download_full_source=lambda m, jd, **kw: full_source,
+        extract_chunk_audio_from_full=fake_extract_chunk_audio,
+        prepare_chunk_media=fake_prepare_media,
+        detect_scenes=fake_detect_scenes,
+        transcribe_chunk_auto=fake_asr,
+        ffprobe_media=lambda p: {
             "path": str(p),
             "duration_ms": 10_000 if Path(p).name == "full_source.mp4" else 5000,
             "video_duration_ms": 10_000 if Path(p).name == "full_source.mp4" else 5000,
@@ -241,13 +241,12 @@ def test_pass0_runs_audio_first_without_video_prep_and_restores_background_prefe
             "has_video": True,
             "has_audio": True,
         },
-        "build_global_pass0_glossary": fake_pass0_glossary,
-        "_execute_chunk_stage": fake_execute,
-    }
+        build_global_pass0_glossary=fake_pass0_glossary,
+        execute_chunk_stage=fake_execute,
+    )
 
     args = _base_run_all_args(jobs_dir)
-    with runner.pipeline_services(services):
-        out = runner.cmd_run_all(args, audio_config=AudioMixConfig(bgm_mode="none"))
+    out = runner.cmd_run_all(args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
 
     assert out["ok"] is True
     assert out["executed"] == 2
@@ -369,128 +368,128 @@ def test_single_stage_direct_source_skips_crf17_intermediate_and_stitches_cleanl
         write_json(chunk_dir / "synced_cues.json", synced)
         return synced, dub_wav
 
-    services = {
-        "prepare_chunk_media": forbid_crf17_slice,
-        "transcribe_chunk_auto": fake_asr,
-        "extract_or_load_glossary": lambda meta_d, cues_l, gpath, **kw: (
+    deps = runner.PipelineDependencies(
+        prepare_chunk_media=forbid_crf17_slice,
+        transcribe_chunk_auto=fake_asr,
+        extract_or_load_glossary=lambda meta_d, cues_l, gpath, **kw: (
             write_json(gpath, {"glossary": {}, "frozen": True, "scope": "global_pass0"})
             or {"glossary": {}, "frozen": True, "scope": "global_pass0"}
         ),
-        "translate_cues_in_blocks": lambda cues_l, *, out_path, **kw: (
+        translate_cues_in_blocks=lambda cues_l, *, out_path, **kw: (
             write_json(out_path, {"cues": [{**c, "en_clean": c["text_en"], "zh_draft": "你好世界。", "zh_initial": "你好世界。"} for c in cues_l]})
             or [{**c, "en_clean": c["text_en"], "zh_draft": "你好世界。", "zh_initial": "你好世界。"} for c in cues_l]
         ),
-        "sync_cues_and_assemble": fake_sync,
-    }
+        sync_cues_and_assemble=fake_sync,
+    )
 
-    with runner.pipeline_services(services):
-        for ch in chunks:
-            res = runner._run_single_chunk(
-                job_dir,
-                ch,
-                meta=meta,
-                asr_model="small",
-                asr_device="cpu",
-                voice="tech",
-                tts_provider="edge",
-                tts_rate="+0%",
-                bgm_mode="duck-original",
-                bilingual=False,
-                both_subs=False,
-                sub_box=False,
-                max_height=720,
-                detect_scene_cuts=True,
-                full_source_path=full_source,
-                video_encoder="x264",
-                audio_config=AudioMixConfig(bgm_mode="duck-original", orig_weight=0.14),
-            )
-            cdir = job_dir / "chunks" / ch["chunk_id"]
-            assert res["ok"] is True
-            # No CRF17 intermediate source.mp4 and no redundant clean MP4 during hardsub render!
-            assert not (cdir / "source.mp4").exists()
-            assert (cdir / "source_meta.json").is_file()
-            assert not (cdir / "output_dub_clean.mp4").exists()
-            assert (cdir / "output_dub_sub.mp4").is_file()
-            assert abs(res["media"]["source_duration_ms"] - 2000) <= 40
-            assert abs(res["media"]["sub_duration_ms"] - 2000) <= 60
-            review_html = (cdir / "review.html").read_text(encoding="utf-8")
-            assert "../../full_source.mp4#t=" in review_html
-
-        # Verify cmd_re_render also works cleanly without chunk_dir/source.mp4!
-        rr_args = argparse.Namespace(
-            jobs_dir=str(tmp_path / "jobs"),
-            job="single_stage_job",
-            chunk=1,
-            range=None,
+    for ch in chunks:
+        res = runner._run_single_chunk(
+            job_dir,
+            ch,
+            meta=meta,
+            asr_model="small",
+            asr_device="cpu",
             voice="tech",
             tts_provider="edge",
             tts_rate="+0%",
-            tts_concurrency=2,
             bgm_mode="duck-original",
-            audio_consistency="global",
             bilingual=False,
             both_subs=False,
-            no_sub=False,
             sub_box=False,
-            no_term_notes=False,
+            max_height=720,
+            detect_scene_cuts=True,
+            full_source_path=full_source,
             video_encoder="x264",
-            reset_human_edits=False,
-            config=None,
-            profile=None,
-            channel=None,
-            llm_base_url=None,
-            llm_model=None,
-            llm_api_key_env=None,
-            tier2_base_url=None,
-            tier2_model=None,
-            tier2_api_key_env=None,
-            fallback_base_url=None,
-            fallback_model=None,
-            fallback_api_key_env=None,
+            audio_config=AudioMixConfig(bgm_mode="duck-original", orig_weight=0.14),
+            deps=deps,
         )
-        rr_out = runner.cmd_re_render(rr_args, audio_config=AudioMixConfig(bgm_mode="duck-original", orig_weight=0.14))
-        assert rr_out["ok"] is True
-        assert rr_out["command"] == "re-render"
+        cdir = job_dir / "chunks" / ch["chunk_id"]
+        assert res["ok"] is True
+        # No CRF17 intermediate source.mp4 and no redundant clean MP4 during hardsub render!
+        assert not (cdir / "source.mp4").exists()
+        assert (cdir / "source_meta.json").is_file()
+        assert not (cdir / "output_dub_clean.mp4").exists()
+        assert (cdir / "output_dub_sub.mp4").is_file()
+        assert abs(res["media"]["source_duration_ms"] - 2000) <= 40
+        assert abs(res["media"]["sub_duration_ms"] - 2000) <= 60
+        review_html = (cdir / "review.html").read_text(encoding="utf-8")
+        assert "../../full_source.mp4#t=" in review_html
 
-        # Verify lossless stitch_chunks over the single-stage chunk outputs
-        stitched = media.stitch_chunks(job_dir, hardsub=True, bilingual=False)
-        stitch_rep = read_json(job_dir / "stitch_report.json")
-        assert stitched.is_file()
-        assert stitch_rep["audio_stitch_mode"] == "pcm_zero_drift"
-        assert stitch_rep["missing_chunks"] == []
-        assert abs(stitch_rep["media_info"]["duration_ms"] - 4000) <= 80
-        assert (stitch_rep["av_delta_ms"] or 0) <= 40
+    # Verify cmd_re_render also works cleanly without chunk_dir/source.mp4!
+    rr_args = argparse.Namespace(
+        jobs_dir=str(tmp_path / "jobs"),
+        job="single_stage_job",
+        chunk=1,
+        range=None,
+        voice="tech",
+        tts_provider="edge",
+        tts_rate="+0%",
+        tts_concurrency=2,
+        bgm_mode="duck-original",
+        audio_consistency="global",
+        bilingual=False,
+        both_subs=False,
+        no_sub=False,
+        sub_box=False,
+        no_term_notes=False,
+        video_encoder="x264",
+        reset_human_edits=False,
+        config=None,
+        profile=None,
+        channel=None,
+        llm_base_url=None,
+        llm_model=None,
+        llm_api_key_env=None,
+        tier2_base_url=None,
+        tier2_model=None,
+        tier2_api_key_env=None,
+        fallback_base_url=None,
+        fallback_model=None,
+        fallback_api_key_env=None,
+    )
+    rr_out = runner.cmd_re_render(rr_args, audio_config=AudioMixConfig(bgm_mode="duck-original", orig_weight=0.14), deps=deps)
+    assert rr_out["ok"] is True
+    assert rr_out["command"] == "re-render"
 
-        # Verify zero decode errors and exact 240-frame continuity (4.0s @ 60fps) on stitched MP4
-        dec_proc = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", str(stitched), "-f", "null", "-"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert dec_proc.returncode == 0
-        assert dec_proc.stderr.strip() == ""
-        probe_frames = subprocess.run(
-            [
-                "ffprobe",
-                "-v",
-                "error",
-                "-select_streams",
-                "v:0",
-                "-count_frames",
-                "-show_entries",
-                "stream=nb_read_frames,time_base",
-                "-of",
-                "json",
-                str(stitched),
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        v_meta = json.loads(probe_frames.stdout)["streams"][0]
-        assert int(v_meta["nb_read_frames"]) == 240
-        assert v_meta["time_base"] == "1/90000"
+    # Verify lossless stitch_chunks over the single-stage chunk outputs
+    stitched = media.stitch_chunks(job_dir, hardsub=True, bilingual=False)
+    stitch_rep = read_json(job_dir / "stitch_report.json")
+    assert stitched.is_file()
+    assert stitch_rep["audio_stitch_mode"] == "pcm_zero_drift"
+    assert stitch_rep["missing_chunks"] == []
+    assert abs(stitch_rep["media_info"]["duration_ms"] - 4000) <= 80
+    assert (stitch_rep["av_delta_ms"] or 0) <= 40
+
+    # Verify zero decode errors and exact 240-frame continuity (4.0s @ 60fps) on stitched MP4
+    dec_proc = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(stitched), "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dec_proc.returncode == 0
+    assert dec_proc.stderr.strip() == ""
+    probe_frames = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=nb_read_frames,time_base",
+            "-of",
+            "json",
+            str(stitched),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    v_meta = json.loads(probe_frames.stdout)["streams"][0]
+    assert int(v_meta["nb_read_frames"]) == 240
+    assert v_meta["time_base"] == "1/90000"
 
 
 def test_estimate_cue_syllable_budget_calibrates_prosody_and_code_tokens_without_overshoot():
@@ -881,12 +880,12 @@ def test_rerun_with_new_asr_model_or_max_height_never_duplicates_pass0_asr(tmp_p
             write_json(kwargs["glossary_path"], gd)
         return gd
 
-    services = {
-        "download_full_source": lambda m, jd, **kw: full_source,
-        "extract_chunk_audio_from_full": lambda fa, ch, wo: _write_pcm_wav(wo, duration_ms=int(ch["duration_ms"])),
-        "detect_scenes": lambda vp, *a, **kw: [2000],
-        "transcribe_chunk_auto": fake_asr,
-        "ffprobe_media": lambda p: {
+    deps = runner.PipelineDependencies(
+        download_full_source=lambda m, jd, **kw: full_source,
+        extract_chunk_audio_from_full=lambda fa, ch, wo: _write_pcm_wav(wo, duration_ms=int(ch["duration_ms"])),
+        detect_scenes=lambda vp, *a, **kw: [2000],
+        transcribe_chunk_auto=fake_asr,
+        ffprobe_media=lambda p: {
             "path": str(p),
             "duration_ms": 10_000,
             "video_duration_ms": 10_000,
@@ -897,35 +896,40 @@ def test_rerun_with_new_asr_model_or_max_height_never_duplicates_pass0_asr(tmp_p
             "has_video": True,
             "has_audio": True,
         },
-        "build_global_pass0_glossary": fake_pass0_glossary,
-        "_execute_chunk_stage": lambda jdir, ch, *, prep, before_render_wait=None, **kw: (
+        build_global_pass0_glossary=fake_pass0_glossary,
+        execute_chunk_stage=lambda jdir, ch, *, prep, before_render_wait=None, **kw: (
             (before_render_wait() if before_render_wait else None)
             or {"ok": True, "chunk_id": ch["chunk_id"], "chunk_title": ch["title"], "sync_metrics": {"needs_review_cues": 0}}
         ),
-    }
+    )
 
-    with runner.pipeline_services(services):
-        # 1. Initial run: ASR runs once per chunk
-        runner.cmd_run_all(_base_run_all_args(jobs_dir, job="rerun_job", max_height=1080, asr_model="small"), audio_config=AudioMixConfig(bgm_mode="none"))
-        assert asr_calls == [("chunk_000", "small"), ("chunk_001", "small")]
+    # 1. Initial run: ASR runs once per chunk
+    runner.cmd_run_all(
+        _base_run_all_args(jobs_dir, job="rerun_job", max_height=1080, asr_model="small"),
+        audio_config=AudioMixConfig(bgm_mode="none"),
+        deps=deps,
+    )
+    assert asr_calls == [("chunk_000", "small"), ("chunk_001", "small")]
 
-        # 2. Rerun with changed max_height=720: video/scenes refresh, ZERO new ASR calls!
-        asr_calls.clear()
-        runner.cmd_run_all(
-            _base_run_all_args(jobs_dir, job="rerun_job", max_height=720, asr_model="small", force_glossary=True),
-            audio_config=AudioMixConfig(bgm_mode="none"),
-        )
-        assert asr_calls == []
+    # 2. Rerun with changed max_height=720: video/scenes refresh, ZERO new ASR calls!
+    asr_calls.clear()
+    runner.cmd_run_all(
+        _base_run_all_args(jobs_dir, job="rerun_job", max_height=720, asr_model="small", force_glossary=True),
+        audio_config=AudioMixConfig(bgm_mode="none"),
+        deps=deps,
+    )
+    assert asr_calls == []
 
-        # 3. Rerun with changed asr_model="medium": Pass-0 runs ASR once per chunk and deferred video prep reuses it (2 calls, never 4!)
-        asr_calls.clear()
-        runner.cmd_run_all(
-            _base_run_all_args(jobs_dir, job="rerun_job", max_height=720, asr_model="medium", force_glossary=True),
-            audio_config=AudioMixConfig(bgm_mode="none"),
-        )
-        assert asr_calls == [("chunk_000", "medium"), ("chunk_001", "medium")]
-        cues_0 = read_json(job_dir / "chunks" / "chunk_000" / "cues.json")
-        assert "Word_medium" in cues_0[0]["text_en"]
+    # 3. Rerun with changed asr_model="medium": Pass-0 runs ASR once per chunk and deferred video prep reuses it (2 calls, never 4!)
+    asr_calls.clear()
+    runner.cmd_run_all(
+        _base_run_all_args(jobs_dir, job="rerun_job", max_height=720, asr_model="medium", force_glossary=True),
+        audio_config=AudioMixConfig(bgm_mode="none"),
+        deps=deps,
+    )
+    assert asr_calls == [("chunk_000", "medium"), ("chunk_001", "medium")]
+    cues_0 = read_json(job_dir / "chunks" / "chunk_000" / "cues.json")
+    assert "Word_medium" in cues_0[0]["text_en"]
 
 
 def test_replacing_full_source_bytes_invalidates_media_fingerprint_and_manifest_freshness(tmp_path):

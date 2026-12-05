@@ -180,7 +180,8 @@ class TestMockedTranslation(unittest.TestCase):
                 self.assertEqual(cues, before)
                 self.assertEqual(result[0]["start_ms"], before[0]["start_ms"])
                 self.assertEqual(result[0]["end_ms"], before[0]["end_ms"])
-                self.assertIn("false start", llm.call_args.args[0])
+                self.assertIn("false start", llm.call_args.kwargs["system_prompt"])
+                self.assertNotIn("false start", llm.call_args.args[0])
 
     def test_reflection_rejects_new_adjacent_duplicate(self):
         cues = [cue(1, RESTART_EN[0], "看着还挺"), cue(2, RESTART_EN[1], DUP_ZH)]
@@ -239,8 +240,11 @@ class TestGroupCandidateGate(unittest.TestCase):
         group = {"sentence_id": 1, "cues": [dict(id=1, en_clean="Hello.", zh_current="你好", target_syl=2)]}
         with patch.object(translator, "_call_llm_api", return_value='[{"id":1,"zh":"你好"}]') as llm:
             translator.batch_rewrite_groups_tier2([group], glossary={}, tier2_config=CFG)
-        self.assertIn("This is pretty um", llm.call_args.args[0])
-        self.assertIn("data model", llm.call_args.args[0])
+        self.assertIn("false start", llm.call_args.kwargs["system_prompt"])
+        self.assertIn("data model", llm.call_args.kwargs["system_prompt"])
+        self.assertIn("净上下文", llm.call_args.kwargs["system_prompt"])
+        self.assertIn("待精修整句组：\n", llm.call_args.args[0])
+        self.assertNotIn("false start", llm.call_args.args[0])
 
     def test_adjacent_candidates_across_batches_are_rejected(self):
         groups = [{"sentence_id": i + 1, "cues": [dict(id=i + 1, en_clean=en, zh_current="原来的完整句子", target_syl=12)]}

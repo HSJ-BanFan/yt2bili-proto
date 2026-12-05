@@ -535,48 +535,48 @@ class OfflinePipeline:
 
     def run(self, runtime=None, audio=None, **options):
         runtime = runtime or resolve_runtime_config()
-        services = {
-            "prepare_chunk_media": self.media,
-            "extract_audio_16k": self.extract,
-            "detect_scenes": lambda _: [],
-            "transcribe_chunk_auto": self.asr,
-            "build_canonical_cues": lambda *a, **k: [self.cue],
-            "ffprobe_media": lambda _: self.info,
-            "detect_bgm_profile": lambda *a, **k: {
+        deps = runner.PipelineDependencies(
+            prepare_chunk_media=self.media,
+            extract_audio_16k=self.extract,
+            detect_scenes=lambda _: [],
+            transcribe_chunk_auto=self.asr,
+            build_canonical_cues=lambda *a, **k: [self.cue],
+            ffprobe_media=lambda _: self.info,
+            detect_bgm_profile=lambda *a, **k: {
                 "recommended_mode": "none",
                 "bg_rms_db": -60,
                 "speech_rms_db": -20,
                 "bg_to_speech_db": -40,
             },
-            "extract_or_load_glossary": self.glossary,
-            "translate_cues_in_blocks": self.translate,
-            "sync_cues_and_assemble": self.sync,
-            "mix_audio": self.mix,
-            "generate_subtitles": self.subtitles,
-            "render_chunk_outputs": self.render,
-            "verify_and_build_review_html": self.verify,
-            "resolve_video_encoder": lambda _: {"name": "synthetic", "codec": "h264"},
-        }
-        with runner.pipeline_services(services):
-            return runner._run_single_chunk(
-                self.job,
-                self.chunk,
-                meta=self.meta,
-                asr_model="small",
-                asr_device="cpu",
-                voice=runtime.style_profile.tts.voice,
-                tts_provider="edge",
-                tts_rate=runtime.style_profile.tts.rate,
-                bgm_mode="none",
-                bilingual=False,
-                both_subs=False,
-                sub_box=False,
-                max_height=1080,
-                detect_scene_cuts=True,
-                runtime_config=runtime,
-                audio_config=audio or runtime.audio,
-                **options,
-            )
+            extract_or_load_glossary=self.glossary,
+            translate_cues_in_blocks=self.translate,
+            sync_cues_and_assemble=self.sync,
+            mix_audio=self.mix,
+            generate_subtitles=self.subtitles,
+            render_chunk_outputs=self.render,
+            verify_and_build_review_html=self.verify,
+            resolve_video_encoder=lambda _: {"name": "synthetic", "codec": "h264"},
+        )
+        return runner._run_single_chunk(
+            self.job,
+            self.chunk,
+            meta=self.meta,
+            asr_model="small",
+            asr_device="cpu",
+            voice=runtime.style_profile.tts.voice,
+            tts_provider="edge",
+            tts_rate=runtime.style_profile.tts.rate,
+            bgm_mode="none",
+            bilingual=False,
+            both_subs=False,
+            sub_box=False,
+            max_height=1080,
+            detect_scene_cuts=True,
+            runtime_config=runtime,
+            audio_config=audio or runtime.audio,
+            deps=deps,
+            **options,
+        )
 
 
 def test_actual_orchestrator_minimal_audio_subtitle_and_deleted_mix_reruns(tmp_path):

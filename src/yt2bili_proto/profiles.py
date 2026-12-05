@@ -270,6 +270,7 @@ class StyleProfile:
     name: str
     version: str = "1.0"
     description: str = ""
+    glossary_packs: tuple[str, ...] = ("base",)
     tts: TTSProfileConfig = field(default_factory=TTSProfileConfig)
     sync: SyncProfileConfig = field(default_factory=SyncProfileConfig)
     audio: AudioProfileConfig = field(default_factory=AudioProfileConfig)
@@ -283,6 +284,11 @@ class StyleProfile:
         _string(self.name, "profile.name")
         _string(self.version, "profile.version")
         _string(self.description, "profile.description", empty=True)
+        packs = _strings(self.glossary_packs, "profile.glossary_packs")
+        for pack in packs:
+            if any(ch in pack for ch in ("\n", "\r", "\0", ";", "=")) or "://" in pack:
+                raise ProfileConfigError("profile.glossary_packs: expected pack names or local TOML paths")
+        object.__setattr__(self, "glossary_packs", packs)
         if self.source_path is not None:
             _string(self.source_path, "profile.source_path")
         for name, cls in _SECTIONS.items():
@@ -410,13 +416,23 @@ def _read_toml(path: str | Path) -> dict[str, Any]:
 
 
 def _style_from_dict(raw: dict[str, Any], *, source_path: str | None = None) -> StyleProfile:
-    raw = _table(raw, {"name", "version", "description"} | _SECTIONS.keys(), "profile")
+    raw = _table(raw, {"name", "version", "description", "glossary_packs"} | _SECTIONS.keys(), "profile")
     if "name" not in raw:
         raise ProfileConfigError("profile.name: required field is missing")
-    sections = {name: cls(**_table(raw.get(name, {}), {item.name for item in fields(cls)}, name))
+    tone_raw = raw.get("tone", {})
+    glossary_packs_val = raw.get("glossary_packs")
+    if isinstance(tone_raw, dict) and "glossary_packs" in tone_raw:
+        if "glossary_packs" in raw:
+            raise ProfileConfigError("profile.glossary_packs: specify at top level or under [tone], not both")
+        tone_raw = dict(tone_raw)
+        glossary_packs_val = tone_raw.pop("glossary_packs")
+    raw_sections = {**raw, **({"tone": tone_raw} if "tone" in raw else {})}
+    sections = {name: cls(**_table(raw_sections.get(name, {}), {item.name for item in fields(cls)}, name))
                 for name, cls in _SECTIONS.items()}
-    return StyleProfile(**{key: raw[key] for key in ("name", "version", "description") if key in raw},
-                        **sections, source_path=source_path)
+    top_kwargs = {key: raw[key] for key in ("name", "version", "description") if key in raw}
+    if glossary_packs_val is not None:
+        top_kwargs["glossary_packs"] = glossary_packs_val
+    return StyleProfile(**top_kwargs, **sections, source_path=source_path)
 
 
 def load_style_profile(path: str | Path) -> StyleProfile:
@@ -488,12 +504,38 @@ def list_available_profiles(
 _BUILTIN_PROFILE_DATA: dict[str, dict[str, Any]] = {
     "tech_walkthrough": {
         "name": "tech_walkthrough", "version": "1.0",
-        "description": "Matt Pocock 风格的技术演示与软件工程讲解。",
+        "description": "清晰自然的技术演示、代码实战与软件工程讲解。",
+        "glossary_packs": ["base", "ai_coding"],
         "tone": {"rules": ["代码、文件名与领域实体保持准确。", "用自然口语解释操作目的，不添原文没有的结论。"],
                  "few_shot_examples": [{"en": "Let's walk through this API.", "zh": "咱们来看这个 API 怎么用。"}]},
     },
+    "gaming_commentary": {
+        "name": "gaming_commentary", "version": "1.0",
+        "description": "面向游戏资讯、新游实机解析与独立游戏开发日志的解说风格。",
+        "glossary_packs": ["base", "gamedev_godot", "gaming_acg"],
+        "tts": {"provider": "edge", "voice": "lively", "rate": "+4%", "voice_sps": 4.75},
+        "sync": {"min_fill_ratio": 0.85, "comfort_tempo": 1.10, "min_tempo": 0.90, "max_tempo": 1.22,
+                 "max_slide_ms": 300, "pause_preserve_ms": 320},
+        "audio": {"preset": "balanced", "bgm_mode": "duck-original", "audio_consistency": "global"},
+        "subtitle": {"mode": "zh_single", "font_family": "Microsoft YaHei", "zh_fontsize": 58, "en_fontsize": 31,
+                     "max_zh_width": 17.5, "max_en_width": 60.0, "enable_term_notes": True,
+                     "note_anchor": "top_left", "note_margin_r": 540},
+        "tone": {"domain_hint": "游戏开发、新游解析与独立游戏实机演示",
+                 "persona": "懂机制、表达利落自然的中文游戏与开发解说者",
+                 "glossary_mode": "keep_domain_terms",
+                 "acronym_keep": ["FPS", "NPC", "UI", "PVE", "PVP", "RPG", "DLC", "GG"],
+                 "disfluency_policy": "dissolve",
+                 "rules": ["引擎节点、代码类名与硬核机制名保持准确。", "游戏行话按中文玩家自然习惯表达，不生硬直译。", "保留帧率、数值与版本信息，不凭空夸大效果。"],
+                 "few_shot_examples": [{"en": "We wired a custom shader onto the TileMapLayer.", "zh": "我们给 TileMapLayer 挂上了一套自定义着色器。"}]},
+        "cover": {"backend": "html_playwright", "template": "keyframe_gradient_banner", "badge_text": "中配精译",
+                  "safe_center_4_3": True, "keyframe_strategy": "peak_action"},
+        "publish_defaults": {"default_tid": 17, "default_human_type2": 1011,
+                             "title_angles": ["核心玩法机制", "开发巧思", "实机亮点"],
+                             "dynamic_hook_style": "curiosity", "chapter_strategy": "native10_plus_pinned_full"},
+    },
     "science_explainer": {
         "name": "science_explainer", "version": "1.0", "description": "以清晰因果关系和准确概念为主的科普讲解。",
+        "glossary_packs": ["base"],
         "tts": {"voice": "news", "voice_sps": 4.3},
         "sync": {"min_fill_ratio": 0.82, "comfort_tempo": 1.06, "min_tempo": 0.9, "max_tempo": 1.16},
         "audio": {"preset": "balanced", "bgm_mode": "separate-cpu"},
@@ -505,6 +547,7 @@ _BUILTIN_PROFILE_DATA: dict[str, dict[str, Any]] = {
     },
     "podcast_interview": {
         "name": "podcast_interview", "version": "1.0", "description": "保留对谈节奏与说话者差异的播客访谈。",
+        "glossary_packs": ["base"],
         "tts": {"voice": "tech", "voice_sps": 4.2, "speaker_voices": {"host": "tech", "guest": "female"}},
         "sync": {"min_fill_ratio": 0.75, "comfort_tempo": 1.04, "min_tempo": 0.9, "max_tempo": 1.12, "pause_preserve_ms": 700},
         "audio": {"preset": "subtle", "bgm_mode": "duck-original"},
@@ -518,6 +561,7 @@ _BUILTIN_PROFILE_DATA: dict[str, dict[str, Any]] = {
     },
     "vlog_lifestyle": {
         "name": "vlog_lifestyle", "version": "1.0", "description": "轻松亲近、字幕低干扰的生活记录。",
+        "glossary_packs": ["base"],
         "tts": {"voice": "female", "voice_sps": 4.5},
         "audio": {"preset": "balanced", "bgm_mode": "auto"},
         "subtitle": {"zh_fontsize": 50, "outline": 3, "shadow": 1, "enable_term_notes": False, "note_anchor": "off"},
@@ -529,6 +573,7 @@ _BUILTIN_PROFILE_DATA: dict[str, dict[str, Any]] = {
     },
     "fast_entertainment": {
         "name": "fast_entertainment", "version": "1.0", "description": "节奏明快、短句有力的娱乐视频。",
+        "glossary_packs": ["base"],
         "tts": {"voice": "lively", "rate": "+6%", "voice_sps": 4.9},
         "sync": {"min_fill_ratio": 0.88, "min_tempo": 0.92, "comfort_tempo": 1.12, "max_tempo": 1.25,
                  "max_slide_ms": 250, "pause_preserve_ms": 250},

@@ -1,6 +1,7 @@
 name = "vlog_lifestyle"
 version = "1.0"
 description = "轻松亲近、字幕低干扰的生活记录。"
+glossary_packs = ["base"]
 
 [tts]
 provider = "edge"

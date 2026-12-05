@@ -18,6 +18,10 @@ _Avoid_: Account, publish profile, target config
 The structured editorial identity within a Style Profile—domain, persona, glossary stance, kept acronyms, and style rules—that steers localization without altering structural translation invariants.
 _Avoid_: System prompt, translation prompt
 
+**Glossary Pack**:
+A reusable, Job-independent collection of curated terminology rules—kept terms, canonical localizations, visual notes, and aliases—composed by domain to seed a Job's Glossary before automatic discovery.
+_Avoid_: Custom dictionary, seed list, global glossary
+
 ### Production & Timeline
 
 **Job**:

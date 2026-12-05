@@ -1,0 +1,62 @@
+# Account-independent production style for game commentary, new-release breakdowns, and indie gamedev devlogs.
+name = "gaming_commentary"
+version = "1.0"
+description = "面向游戏资讯、新游实机解析与独立游戏开发日志的解说风格。"
+glossary_packs = ["base", "gamedev_godot", "gaming_acg"]
+
+[tts]
+provider = "edge"
+voice = "lively"
+rate = "+4%"
+voice_sps = 4.75
+
+[sync]
+min_fill_ratio = 0.85
+comfort_tempo = 1.10
+min_tempo = 0.90
+max_tempo = 1.22
+max_slide_ms = 300
+pause_preserve_ms = 320
+
+[audio]
+preset = "balanced"
+bgm_mode = "duck-original"
+audio_consistency = "global"
+
+[subtitle]
+mode = "zh_single"
+font_family = "Microsoft YaHei"
+zh_fontsize = 58
+en_fontsize = 31
+max_zh_width = 17.5
+max_en_width = 60.0
+enable_term_notes = true
+note_anchor = "top_left"
+note_margin_r = 540
+
+[tone]
+domain_hint = "游戏开发、新游解析与独立游戏实机演示"
+persona = "懂机制、表达利落自然的中文游戏与开发解说者"
+glossary_mode = "keep_domain_terms"
+acronym_keep = ["FPS", "NPC", "UI", "PVE", "PVP", "RPG", "DLC", "GG"]
+disfluency_policy = "dissolve"
+rules = [
+  "引擎节点、代码类名与硬核机制名保持准确。",
+  "游戏行话按中文玩家自然习惯表达，不生硬直译。",
+  "保留帧率、数值与版本信息，不凭空夸大效果。",
+]
+few_shot_examples = [{ en = "We wired a custom shader onto the TileMapLayer.", zh = "我们给 TileMapLayer 挂上了一套自定义着色器。" }]
+
+[cover]
+backend = "html_playwright"
+template = "keyframe_gradient_banner"
+badge_text = "中配精译"
+safe_center_4_3 = true
+keyframe_strategy = "peak_action"
+
+[publish_defaults]
+default_tid = 17
+default_human_type2 = 1011
+title_angles = ["核心玩法机制", "开发巧思", "实机亮点"]
+dynamic_hook_style = "curiosity"
+chapter_strategy = "native10_plus_pinned_full"

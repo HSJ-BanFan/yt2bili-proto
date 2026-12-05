@@ -24,6 +24,7 @@ from yt2bili_proto.config import (
     resolve_thinking_payload,
     sanitize_llm_config_for_report,
 )
+from yt2bili_proto.llm import LLMTransport, UrllibLLMClient
 from yt2bili_proto.translator import (
     LLMCallTracker,
     LLMOutputTruncatedError,
@@ -748,6 +749,58 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
                 llm_config=cfg,
             )
         self.assertFalse(out_path.exists())
+
+
+class TestExplicitLLMTransportInjection(ThinkingTestCase):
+    """Verify explicit LLMTransport protocol injection works without monkeypatching urllib or translator."""
+
+    def test_urllib_client_satisfies_protocol_and_custom_transport_injects_cleanly(self) -> None:
+        self.assertIsInstance(UrllibLLMClient(), LLMTransport)
+        seen_stages: list[tuple[str, bool]] = []
+
+        class MemoryTransport:
+            def complete(self, prompt: str, **kwargs: object) -> str:
+                stage = str(kwargs.get("stage", ""))
+                sys_p = kwargs.get("system_prompt")
+                seen_stages.append((stage, isinstance(sys_p, str) and "STAGE JSON SCHEMA:" in sys_p))
+                if stage == "translate_budgeted":
+                    return '{"new_terms": {}, "cues": [{"id": 1, "en": "Hello.", "zh": "你好。"}]}'
+                return '[{"id": 1, "zh": "你好。"}]'
+
+        transport = MemoryTransport()
+        self.assertIsInstance(transport, LLMTransport)
+        cfg = LLMConfig(base_url="https://api.openai.com/v1/chat/completions", model="gpt-5", thinking_level="low")
+        cues = [{"id": 1, "text_en": "Hello.", "start_ms": 0, "end_ms": 1500, "sentence_id": 1}]
+        translated = translate_cues_in_blocks(
+            cues,
+            meta={"title": "Demo"},
+            chunk={"chunk_id": "chunk_000", "title": "Demo"},
+            glossary_data={"glossary": {}, "term_entries": {}, "style": "demo"},
+            out_path=self.root / "injected_trans.json",
+            llm_config=cfg,
+            llm_client=transport,
+        )
+        polished = reflect_polish_cues(
+            translated,
+            meta={"title": "Demo"},
+            chunk={"chunk_id": "chunk_000", "title": "Demo"},
+            glossary_data={"glossary": {}, "term_entries": {}, "style": "demo"},
+            out_path=self.root / "injected_polish.json",
+            llm_config=cfg,
+            llm_client=transport,
+        )
+        rewritten = batch_rewrite_groups_tier2(
+            flagged_groups=[{"sentence_id": 1, "cues": [{"id": 1, "text_en": "Hello.", "zh_initial": "你好呀。", "target_syl": 3}]}],
+            glossary={},
+            tier2_config=cfg,
+            llm_client=transport,
+        )
+        self.assertEqual(polished[0]["zh_initial"], "你好。")
+        self.assertEqual(rewritten, {1: "你好。"})
+        self.assertEqual(
+            seen_stages,
+            [("translate_budgeted", True), ("reflect_polish", True), ("batch_group_rewrite", True)],
+        )
 
 
 if __name__ == "__main__":
