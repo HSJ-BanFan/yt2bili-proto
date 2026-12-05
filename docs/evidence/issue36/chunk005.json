@@ -1,0 +1,45 @@
+{
+  "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_005\\polished_cues.json",
+  "source_sha256": "94b78eb1251c92a39038f6e040ab36bc5bc7b640b30f3b45be5cbb091108ba1a",
+  "cues": 33,
+  "groups": 24,
+  "failed_group_ids": [
+    "9"
+  ],
+  "calls": [
+    [
+      "1:2",
+      "3",
+      "4:5",
+      "6:7",
+      "8",
+      "9"
+    ],
+    [
+      "10",
+      "11",
+      "12",
+      "13:14",
+      "15",
+      "16"
+    ],
+    [
+      "17",
+      "18",
+      "19:20",
+      "21",
+      "22",
+      "23"
+    ],
+    [
+      "24",
+      "25:26:27",
+      "28",
+      "29",
+      "30",
+      "31:32:33"
+    ]
+  ],
+  "repeat_added_calls": 0,
+  "judgment": "Injected responses only; original live parse cause remains unverified."
+}

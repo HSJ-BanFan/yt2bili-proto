@@ -1,0 +1,49 @@
+FF                                                                       [100%]
+================================== FAILURES ===================================
+__________ test_one_stale_group_does_not_poison_five_healthy_groups ___________
+
+    def test_one_stale_group_does_not_poison_five_healthy_groups():
+        calls = []
+    
+        def client(prompt, **kwargs):
+            calls.append(prompt)
+            obj = passing(prompt)
+            obj["groups"][-1]["draft_hash"] = "stale"
+            return json.dumps(obj)
+    
+        result = run(six_groups(), client)
+>       assert [o.status for o in result.outcomes] == ["pass"] * 5 + ["request_failure"]
+E       AssertionError: assert ['request_fai...uest_failure'] == ['pass', 'pas...uest_failure']
+E         
+E         At index 0 diff: 'request_failure' != 'pass'
+E         Use -v to get more diff
+
+tests\test_semantic_recovery_36.py:37: AssertionError
+____________ test_one_candidate_change_reuses_healthy_group_cache _____________
+
+tmp_path = WindowsPath('D:/99_Temp/yt2bili-issue36-offline-totq2qj5/fixtures/test_one_candidate_change_reus0')
+
+    def test_one_candidate_change_reuses_healthy_group_cache(tmp_path):
+        calls = []
+    
+        def client(prompt, **kwargs):
+            calls.append([g["group_id"] for g in json.loads(prompt)["groups"]])
+            return json.dumps(passing(prompt))
+    
+        cache_path = tmp_path / "cache.json"
+        source = six_groups()
+        assert run(source, client, cache_path=cache_path).accepted
+        candidate = deepcopy(source)
+        candidate[2]["zh_initial"] = "请打开文件3。"
+        assert run(candidate, client, cache_path=cache_path).accepted
+>       assert calls == [["1", "2", "3", "4", "5", "6"], ["2", "3", "4"]]
+E       AssertionError: assert [['1', '2', '...4', '5', '6']] == [['1', '2', '...2', '3', '4']]
+E         
+E         At index 1 diff: ['1', '2', '3', '4', '5', '6'] != ['2', '3', '4']
+E         Use -v to get more diff
+
+tests\test_semantic_recovery_36.py:55: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_semantic_recovery_36.py::test_one_stale_group_does_not_poison_five_healthy_groups
+FAILED tests/test_semantic_recovery_36.py::test_one_candidate_change_reuses_healthy_group_cache
+2 failed in 0.26s
