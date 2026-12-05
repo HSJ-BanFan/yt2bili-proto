@@ -2253,6 +2253,7 @@ def _execute_chunk_stage(
             voice_sps=voice_sps,
             llm_config=cfg,
             tracker=tracker,
+            tier2_config=tier2_config,
             **tone_kwargs,
         )
         tier1_term_repairs: list[dict[str, Any]] = []

@@ -299,6 +299,9 @@ def batch_rewrite_groups_tier2(
         term_block = _format_glossary_lines(projected)
 
         locked_verbatim: dict[int, str] = {}
+        current_targets: dict[int, str] = {}
+        guarded_ids: set[int] = set()
+        frozen_ids: set[int] = set()
         payload_groups: list[dict[str, Any]] = []
         for g in sub_groups:
             g_cues_payload: list[dict[str, Any]] = []
@@ -307,6 +310,14 @@ def batch_rewrite_groups_tier2(
                 locked = bool(c.get("locked") or c.get("manual_override"))
                 zh_cur = str(c.get("zh_current") or "")
                 direction = str(c.get("direction") or "ok")
+                current_targets[cid] = zh_cur
+                if "original_target" in c:
+                    if c["original_target"] != zh_cur:
+                        return {}
+                    guarded_ids.add(cid)
+                mutable = bool(c.get("mutable", "direction" not in c or direction != "ok")) and not locked
+                if not mutable:
+                    frozen_ids.add(cid)
                 t_syl = int(c.get("target_syl") or count_spoken_syllables(zh_cur))
                 if locked:
                     locked_verbatim[cid] = zh_cur
@@ -317,6 +328,8 @@ def batch_rewrite_groups_tier2(
                     "locked": locked,
                     "direction": direction,
                     "target_syl": t_syl,
+                    "original_target": zh_cur,
+                    "mutable": mutable,
                 }
                 if c.get("measured_ms") is not None:
                     cue_entry["measured_ms"] = c["measured_ms"]
@@ -390,10 +403,16 @@ def batch_rewrite_groups_tier2(
                         seen_ids.add(cid)
                         if cid in locked_verbatim:
                             sub_out[cid] = locked_verbatim[cid]
-                        else:
-                            zh = _clean_spoken_zh(str(it.get("zh") or it.get("zh_new")))
-                            if zh:
-                                sub_out[cid] = zh
+                            continue
+                        if (cid in guarded_ids or "original_target" in it) and it.get("original_target") != current_targets[cid]:
+                            return {}
+                        if cid in frozen_ids:
+                            if str(it.get("zh") or it.get("zh_new")) != current_targets[cid]:
+                                return {}
+                            continue
+                        zh = _clean_spoken_zh(str(it.get("zh") or it.get("zh_new")))
+                        if zh:
+                            sub_out[cid] = zh
         except Exception:
             sub_out = {}
 
@@ -411,11 +430,14 @@ def batch_rewrite_groups_tier2(
         for group in sub_groups:
             group_cues = group.get("cues") or []
             ids = [int(c["id"]) for c in group_cues]
-            if not all(cid in sub_out for cid in ids):
+            if not any(cid in guarded_ids for cid in ids) and not all(cid in sub_out for cid in ids):
+                continue
+            if not any(cid in sub_out for cid in ids):
                 continue
             en_list = [str(c.get("en_clean") or c.get("text_en") or "") for c in group_cues]
-            zhs = [sub_out[cid] for cid in ids]
-            ok, _ = check_group_coherence(en_list, zhs, glossary_data=eff_glossary_src)
+            zhs = [sub_out.get(cid, current_targets[cid]) for cid in ids]
+            windows = [int(c.get("base_ms") or 0) for c in group_cues]
+            ok, _ = check_group_coherence(en_list, zhs, glossary_data=eff_glossary_src, tone=tone, source_windows_ms=windows)
             if not ok:
                 continue
             boundary_en, boundary_zh = list(en_list), list(zhs)
@@ -426,7 +448,8 @@ def batch_rewrite_groups_tier2(
                 boundary_en.append(str(group.get("next_group_en") or ""))
                 boundary_zh.append(str(group["next_group_zh"]))
             if check_adjacent_cue_coherence(boundary_en, boundary_zh)[0]:
-                accepted.update(zip(ids, zhs))
+                accepted.update((cid, zh) for cid, zh in zip(ids, zhs)
+                                if cid in sub_out and (cid not in guarded_ids or zh != current_targets[cid]))
         return accepted
 
     def _run_batch(

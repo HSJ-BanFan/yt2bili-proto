@@ -814,6 +814,7 @@ def repair_tier1_group_terminology(
     next_neighbor: tuple[str, str] | None = None,
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
+    tier: str = "tier1",
 ) -> dict[str, Any]:
     """Run one lightweight targeted single-group pre-TTS repair for terminology, coherence, or gross length blowups."""
     gid = _cue_group_id(group[0])
@@ -823,8 +824,32 @@ def repair_tier1_group_terminology(
     scoped_txt = format_glossary_for_text(" ".join(g_en), glossary_data)
 
     payload_cues: list[dict[str, Any]] = []
-    for cid, en_c, cur_zh in zip(cue_ids, g_en, g_zh):
+    mutable_ids: set[int] = set()
+    boundary_positions: set[int] = set()
+    if tier == "tier2":
+        _, group_issues = check_group_coherence(g_en, g_zh, glossary_data=glossary_data, tone=tone,
+            source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group])
+        for issue in group_issues:
+            pair = re.match(r"(?:boundary_duplicate|adjacent_duplicate|dangling_modifier):(\d+)->(\d+)", issue)
+            if pair:
+                boundary_positions.update(int(i) for i in pair.groups())
+        for neighbor, pos, before in ((prev_neighbor, 0, True), (next_neighbor, len(group) - 1, False)):
+            if neighbor is not None:
+                edge_en = [neighbor[0], g_en[pos]] if before else [g_en[pos], neighbor[0]]
+                edge_zh = [neighbor[1], g_zh[pos]] if before else [g_zh[pos], neighbor[1]]
+                if not check_adjacent_cue_coherence(edge_en, edge_zh, check_single_cues=False)[0]:
+                    boundary_positions.add(pos)
+    for pos, (cue, cid, en_c, cur_zh) in enumerate(zip(group, cue_ids, g_en, g_zh)):
         item: dict[str, Any] = {"id": cid, "en": en_c, "zh_bad": cur_zh}
+        if tier == "tier2":
+            item["original_target"] = cur_zh
+            _, local_issues = check_group_coherence(
+                [en_c], [cur_zh], glossary_data=glossary_data, tone=tone,
+                source_windows_ms=[int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0))],
+            )
+            if local_issues or pos in boundary_positions:
+                mutable_ids.add(cid)
+            item["mutable"] = cid in mutable_ids
         if use_duration_budget and cid in budgets:
             lo_s, hi_s = budgets[cid]
             item["syl"] = f"{lo_s}-{hi_s}"
@@ -844,7 +869,10 @@ def repair_tier1_group_terminology(
         payload_cues=payload_cues,
         prev_neighbor=eff_prev,
     )
-    sys_prompt = prompts.build_tier1_repair_system_prompt(tone)
+    sys_prompt = prompts.build_tier1_repair_system_prompt(tone, tier2=(tier == "tier2"))
+    stage = "tier1_term_repair" if tier == "tier1" else "batch_group_rewrite"
+    call_kwargs = stage_call_kwargs(llm_config, stage, len(group))
+    call_kwargs["retries"] = 1
 
     record: dict[str, Any] = {
         "sentence_id": gid,
@@ -860,11 +888,11 @@ def repair_tier1_group_terminology(
             prompt,
             system_prompt=sys_prompt,
             llm_config=llm_config,
-            **stage_call_kwargs(llm_config, "tier1_term_repair", len(group)),
-            retry_on_timeout=True,
+            **call_kwargs,
+            retry_on_timeout=False,
             tracker=tracker,
-            tier="tier1",
-            stage="tier1_term_repair",
+            tier=tier,
+            stage=stage,
             cue_count=len(group),
         )
         obj = _parse_json_lenient(raw)
@@ -884,7 +912,11 @@ def repair_tier1_group_terminology(
             if val is not None:
                 try:
                     cid = int(it["id"])
+                    if cid not in cue_ids or cid in repaired_map or (tier == "tier2" and it.get("original_target") != block_out[cid][1]):
+                        return record
                     cleaned = _clean_spoken_zh(str(val))
+                    if tier == "tier2" and cid not in mutable_ids and cleaned != block_out[cid][1]:
+                        return record
                     if cleaned:
                         repaired_map[cid] = cleaned
                 except (ValueError, TypeError):
@@ -908,6 +940,8 @@ def repair_tier1_group_terminology(
         min_syl_per_cue=min_syls,
         ref_zh_list=g_zh,
         glossary_data=glossary_data,
+        tone=tone,
+        source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group],
     )
     blocking_coh = [
         iss
@@ -920,6 +954,9 @@ def repair_tier1_group_terminology(
                 "term_",
                 "continuation_ellipsis:",
                 "boundary_duplicate:",
+                "adjacent_duplicate:",
+                "source_identity_missing:",
+                "generic_english:",
             )
         )
     ]
@@ -979,6 +1016,7 @@ def translate_cues_in_blocks(
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
     repair_fn: Callable[..., dict[str, Any]] | None = None,
+    tier2_config: LLMConfig | None = None,
     semantic_config: LLMConfig | None = None,
     semantic_client: LLMTransport | Callable[..., str] | None = None,
 ) -> list[dict[str, Any]]:
@@ -1016,7 +1054,7 @@ def translate_cues_in_blocks(
     }
     cache_key = sha256_obj(
         {
-            "schema_v": 8,
+            "schema_v": 9,
             "base_url": sanitize_llm_config_for_report(cfg)["base_url"],
             **_llm_cache_settings(cfg),
             "model": cfg.model,
@@ -1054,7 +1092,7 @@ def translate_cues_in_blocks(
         cached = read_json(out_path)
         if cached.get("cache_key") == cache_key and len(cached.get("cues") or []) == len(cues):
             cached_cues = cached["cues"]
-            validate_translation_cues(cached_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None)
+            validate_translation_cues(cached_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None, tone=tone)
             if story_state_out is not None:
                 update_story_state(
                     story_state_out,
@@ -1272,7 +1310,10 @@ def translate_cues_in_blocks(
             g_en = [block_out[cid][0] for cid in g_ids]
             g_zh = [block_out[cid][1] for cid in g_ids]
             _, term_issues = check_group_terminology(g_en, g_zh, glossary_data)
-            _, coh_issues = check_group_coherence(g_en, g_zh, glossary_data=glossary_data)
+            _, coh_issues = check_group_coherence(
+                g_en, g_zh, glossary_data=glossary_data, tone=tone,
+                source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group],
+            )
             pre_tts_coh = [
                 iss
                 for iss in coh_issues
@@ -1300,7 +1341,7 @@ def translate_cues_in_blocks(
                         overrun_issues.append(f"gross_syllable_overrun:{cid}({cur_s}>{hi_s})")
 
             gate_issues = list(dict.fromkeys([*term_issues, *pre_tts_coh, *adj_issues, *overrun_issues]))
-            if gate_issues:
+            if gate_issues and not all(i.startswith("gross_syllable_overrun:") for i in gate_issues):
                 next_gate_neighbor: tuple[str, str] | None = None
                 if g_idx_in_block + 1 < len(groups_in_block):
                     nxt_cid = int(groups_in_block[g_idx_in_block + 1][0]["id"])
@@ -1339,6 +1380,14 @@ def translate_cues_in_blocks(
                         **repair_extra_kwargs,
                     )
                 tier1_term_repairs.append(rep_rec)
+                if not rep_rec.get("accepted") and tier2_config is not None:
+                    rep_rec = repair_tier1_group_terminology(
+                        group, block_out=block_out, budgets=budgets, glossary_data=glossary_data,
+                        term_issues=gate_issues, style=style, use_duration_budget=use_duration_budget,
+                        llm_config=tier2_config, tracker=tracker, prev_neighbor=prev_gate_neighbor,
+                        tone=tone, llm_client=llm_client, tier="tier2", **repair_extra_kwargs,
+                    )
+                    tier1_term_repairs.append({**rep_rec, "tier": "tier2"})
                 if isinstance(rep_rec, dict) and rep_rec.get("accepted"):
                     for rcid in rep_rec["cue_ids"]:
                         repaired_cue_ids.add(int(rcid))
@@ -1373,7 +1422,7 @@ def translate_cues_in_blocks(
             item["tier1_term_repaired"] = True
         out_cues.append(item)
 
-    validate_translation_cues(out_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None)
+    validate_translation_cues(out_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None, tone=tone)
     write_json(
         out_path,
         {
@@ -1542,7 +1591,8 @@ def reflect_polish_cues(
             cand = block_out.get(cid)
             final_p = (
                 cand
-                if (cand and _reflection_candidate_ok(en_clean, zh_draft, cand, glossary_data=glossary_data))
+                if (cand and _reflection_candidate_ok(en_clean, zh_draft, cand, glossary_data=glossary_data,
+                    tone=tone, source_window_ms=int(c.get("end_ms", 0)) - int(c.get("start_ms", 0))))
                 else zh_draft
             )
             polished_map[cid] = final_p
@@ -1562,7 +1612,7 @@ def reflect_polish_cues(
             item["zh_initial"] = str(c.get("zh_initial") or c.get("zh_draft") or "")
         out_cues.append(item)
 
-    validate_translation_cues(out_cues, glossary_data)
+    validate_translation_cues(out_cues, glossary_data, tone=tone)
     write_json(
         out_path,
         {

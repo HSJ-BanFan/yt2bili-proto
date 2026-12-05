@@ -594,7 +594,7 @@ class TestStageDefaultsAndReporting(ConfigTestCase):
             with self.subTest(stage=stage):
                 actual = stage_call_kwargs(cfg, stage, 2)
                 self.assertEqual((actual["max_tokens"], actual["temperature"], actual["retries"]), values)
-        self.assertEqual(stage_call_kwargs(cfg, "translate_block", 24), dict(max_tokens=4440, temperature=0.15, retries=2))
+        self.assertEqual(stage_call_kwargs(cfg, "translate_block", 24), dict(max_tokens=4440, temperature=0.15, retries=2, timeout=60))
         self.assertEqual(stage_call_kwargs(cfg, "translate_block", 100)["max_tokens"], 6144)
         self.assertEqual(stage_call_kwargs(cfg, "translate_block", 1)["retries"], 3)
         self.assertEqual(stage_call_kwargs(cfg, "reflect_polish", 1)["retries"], 3)
@@ -610,7 +610,7 @@ class TestStageDefaultsAndReporting(ConfigTestCase):
                         stage_overrides={"translate_block": StageLLMParams(
                             max_tokens=100, max_tokens_offset=0, max_tokens_cap=150, temperature=0.0, retries=1,
                         )})
-        self.assertEqual(stage_call_kwargs(cfg, "translate_block", 20), dict(max_tokens=150, temperature=0.0, retries=1))
+        self.assertEqual(stage_call_kwargs(cfg, "translate_block", 20), dict(max_tokens=150, temperature=0.0, retries=1, timeout=60))
         params = resolve_stage_params(cfg, "translate_block")
         self.assertEqual((params.max_batch_size, params.max_cues_per_batch, params.max_tokens_offset), (3, 4, 0))
 

@@ -10,7 +10,7 @@ from typing import Any
 
 from ..glossary.audit import check_group_terminology, check_untranslated_generic_concepts
 from ..glossary.matcher import match_terms_in_text
-from ..glossary.packs import base_keep_acronyms
+from ..profiles import ToneCardConfig
 from ..glossary.recall import _canonical_sing_word
 from ..llm.client import _strip_thought_tags
 from ..utils import count_spoken_syllables, extract_numbers_and_codes
@@ -27,6 +27,38 @@ _CN_DIGIT_MAP = {
     "8": "八",
     "9": "九",
 }
+
+_ACRONYM_EQUIVALENTS = {
+    "UI": ("界面",), "UX": ("交互", "体验"), "OS": ("系统", "操作系统"),
+    "DB": ("数据库",), "URL": ("链接", "网址"), "FPS": ("帧",), "QA": ("质检", "测试"),
+}
+_SHORT_RESPONSES = {"yeah", "yep", "yes", "right", "sure", "no", "nope", "ok", "okay", "oh"}
+
+
+def _short_response_ok(en: str, zh: str, window_ms: int | None) -> bool:
+    words = re.findall(r"[a-z]+", en.lower())
+    return bool(
+        window_ms is not None and 0 < window_ms <= 1200
+        and 1 <= len(words) <= 2 and all(w in _SHORT_RESPONSES for w in words)
+        and _normalized_intent(zh) in set("对行好嗯不哦是")
+    )
+
+
+def _discount_equivalent(number: str, source: str, zh: str) -> bool:
+    matches = list(re.finditer(r"\b(\d{1,2})%\s*off\b", source, re.IGNORECASE))
+    for match in matches:
+        if match.group(1) != number:
+            continue
+        # A second non-discount occurrence still needs ordinary number conservation.
+        if any(not (match.start(1) <= m.start() < match.end(1))
+               for m in re.finditer(rf"(?<![\w.]){re.escape(number)}(?![\w.])", source)):
+            continue
+        remaining = 100 - int(number)
+        digits = str(remaining).rstrip("0")
+        folded = "".join(_CN_DIGIT_MAP[d][0] for d in digits) + "折"
+        if re.search(rf"(?<![零一二三四五六七八九十百]){folded}", zh) or (remaining == 50 and "半价" in zh):
+            return True
+    return bool(number == "50" and re.search(r"\b50%", source) and not matches and any(s in zh for s in ("一半", "半数", "二分之一")))
 
 _MATCH_EN_STOPWORDS = frozenset(
     {
@@ -154,31 +186,38 @@ def _clean_en_text(candidate: str | None, fallback: str) -> str:
     return s
 
 
+def _chinese_integer(value: int) -> str:
+    if value == 0:
+        return "零"
+    for unit, name in ((100000000, "亿"), (10000, "万")):
+        if value >= unit:
+            head, tail = divmod(value, unit)
+            return _chinese_integer(head) + name + (("零" if tail < unit // 10 else "") + _chinese_integer(tail) if tail else "")
+    result = ""
+    remainder = value
+    for unit, name in ((1000, "千"), (100, "百"), (10, "十"), (1, "")):
+        digit, remainder = divmod(remainder, unit)
+        if digit:
+            result += _CN_DIGIT_MAP[str(digit)][0] + name
+        elif remainder and result and not result.endswith("零"):
+            result += "零"
+    return result[1:] if result.startswith("一十") else result
+
+
 def _number_present_in_zh(num_str: str, zh: str) -> bool:
     clean = num_str.replace(",", "")
-    if clean in zh or num_str in zh:
+    if re.search(rf"(?<![\d.]){re.escape(num_str)}(?![\d.])", zh) or re.search(rf"(?<![\d.]){re.escape(clean)}(?![\d.])", zh):
         return True
+    forms: set[str] = set()
     if clean.isdigit():
-        val = int(clean)
-        if val >= 10000 and ("万" in zh):
-            return True
-        if val >= 1000 and ("千" in zh):
-            return True
-        if 100 <= val < 1000 and ("百" in zh) and any(ch in zh for ch in _CN_DIGIT_MAP.get(clean[0], "")):
-            return True
-        if 10 <= val < 100 and ("十" in zh):
-            if clean[0] == "1" or any(ch in zh for ch in _CN_DIGIT_MAP.get(clean[0], "")):
-                return True
-        if len(clean) == 1 and any(ch in zh for ch in _CN_DIGIT_MAP.get(clean, "")):
-            return True
-    elif "." in clean:
-        head, tail = clean.split(".", 1)
-        if "点" in zh and head.isdigit() and tail.isdigit():
-            head_ok = _number_present_in_zh(head, zh)
-            tail_ok = any(ch in zh for ch in _CN_DIGIT_MAP.get(tail[0], "")) if tail else True
-            if head_ok and tail_ok:
-                return True
-    return False
+        forms.add(_chinese_integer(int(clean)))
+        forms.add("".join(_CN_DIGIT_MAP[d][0] for d in clean))
+    elif re.fullmatch(r"\d+\.\d+", clean):
+        head, tail = clean.split(".")
+        forms.add(_chinese_integer(int(head)) + "点" + "".join(_CN_DIGIT_MAP[d][0] for d in tail))
+    numeral_chars = "零〇一二两三四五六七八九十百千万亿点"
+    normalized = zh.replace("两", "二").replace("〇", "零")
+    return any(re.search(rf"(?<![{numeral_chars}]){re.escape(form)}(?![{numeral_chars}])", normalized) for form in forms)
 
 
 def _normalized_intent(text: str) -> str:
@@ -254,6 +293,7 @@ def validate_translation_cues(
     glossary_data: dict[str, Any] | None = None,
     *,
     previous_cue: dict[str, Any] | None = None,
+    tone: ToneCardConfig | None = None,
 ) -> None:
     """Fail closed on unsafe automatic text without changing protected cues or timing."""
     en = [str(c.get("text_en") or c.get("en_clean") or "") for c in cues]
@@ -270,11 +310,21 @@ def validate_translation_cues(
             check_single_cues=False,
         )
         issues.extend("previous_chunk:" + issue for issue in boundary_issues)
-    for cue, text in zip(cues, zh):
-        if cue.get("locked") or cue.get("manual_override"):
+    groups: list[list[dict[str, Any]]] = []
+    for cue in cues:
+        if not groups or cue.get("sentence_id", cue["id"]) != groups[-1][0].get("sentence_id", groups[-1][0]["id"]):
+            groups.append([])
+        groups[-1].append(cue)
+    for group in groups:
+        if any(c.get("locked") or c.get("manual_override") for c in group):
             continue
-        _, term_issues = check_group_terminology([str(cue.get("text_en") or "")], [text], glossary_data)
-        issues.extend(f"cue:{cue['id']}:{i}" for i in term_issues if not i.startswith("term_missing:"))
+        _, group_issues = check_group_coherence(
+            [str(c.get("text_en") or c.get("en_clean") or "") for c in group],
+            [str(c.get("zh_initial") or c.get("zh_draft") or "") for c in group],
+            glossary_data=glossary_data, tone=tone,
+            source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group],
+        )
+        issues.extend(f"sentence:{group[0].get('sentence_id', group[0]['id'])}:{i}" for i in group_issues)
     if issues:
         raise TranslationCoherenceError(issues)
 
@@ -284,9 +334,12 @@ def _is_valid_spoken_candidate(
     en_text: str,
     glossary_data: dict[str, Any] | None = None,
     ref_zh: str | None = None,
+    source_window_ms: int | None = None,
 ) -> bool:
     """Allow normal Chinese text, or pure kept-English glossary terms / acronyms / numbers without stray untranslated English."""
     z = (zh_text or "").strip()
+    if _short_response_ok(en_text, z, source_window_ms):
+        return True
     if len(z) < 2:
         return False
     if re.search(r"[\u4e00-\u9fff]", z):
@@ -341,6 +394,8 @@ def check_group_coherence(
     min_syl_per_cue: list[int] | None = None,
     ref_zh_list: list[str] | None = None,
     glossary_data: dict[str, Any] | None = None,
+    tone: ToneCardConfig | None = None,
+    source_windows_ms: list[int] | None = None,
 ) -> tuple[bool, list[str]]:
     """Deterministic whole-group coherence, fact-conservation, and terminology validator for a sentence_id group."""
     issues: list[str] = []
@@ -352,14 +407,16 @@ def check_group_coherence(
     for idx, raw_z in enumerate(group_zh_list):
         z = (raw_z or "").strip()
         ref_z = ref_zh_list[idx] if ref_zh_list and idx < len(ref_zh_list) else None
-        if not _is_valid_spoken_candidate(z, group_en_list[idx], glossary_data, ref_z):
+        window = source_windows_ms[idx] if source_windows_ms is not None else None
+        short_ok = _short_response_ok(group_en_list[idx], z, window)
+        if not _is_valid_spoken_candidate(z, group_en_list[idx], glossary_data, ref_z, window):
             issues.append(f"empty_sibling:{idx}")
             continue
         req_min = 2
         if min_syl_per_cue is not None and idx < len(min_syl_per_cue):
             req_min = max(2, int(min_syl_per_cue[idx]))
         syl = count_spoken_syllables(z)
-        if syl < req_min:
+        if syl < req_min and not short_ok:
             issues.append(f"short_sibling:{idx}:{syl}<{req_min}")
         if idx < n_cues - 1 and _CONTINUATION_ELLIPSIS_RE.search(z):
             issues.append(f"continuation_ellipsis:{idx}")
@@ -396,22 +453,24 @@ def check_group_coherence(
 
     combined_en = " ".join(str(x or "") for x in group_en_list)
     combined_zh = " ".join(str(x or "") for x in group_zh_list)
-    ref_combined_zh = " ".join(str(x or "") for x in ref_zh_list) if ref_zh_list is not None else None
 
     for num in dict.fromkeys(extract_numbers_and_codes(combined_en)):
-        if ref_combined_zh is None or _number_present_in_zh(num, ref_combined_zh):
-            if not _number_present_in_zh(num, combined_zh):
-                issues.append(f"group_dropped_number:{num}")
+        if not _number_present_in_zh(num, combined_zh) and not _discount_equivalent(num, combined_en, combined_zh):
+            issues.append(f"group_dropped_number:{num}")
+    if re.search(r"\bhalf\b(?!-)", combined_en, re.IGNORECASE) and not any(
+        s in combined_zh for s in ("一半", "半数", "二分之一", "半价", "半个", "半小时", "半天")
+    ):
+        issues.append("group_dropped_number:half")
 
-    keep_acronyms = base_keep_acronyms()
-    combined_zh_upper = combined_zh.upper()
-    ref_upper = ref_combined_zh.upper() if ref_combined_zh is not None else None
+    keep_acronyms = set((tone or ToneCardConfig()).acronym_keep)
+    for ent in match_terms_in_text(combined_en, glossary_data, include_proposed=False):
+        if ent.get("policy") in ("keep", "keep_with_note"):
+            keep_acronyms.update(re.findall(r"\b[A-Z]{2,5}\b", str(ent.get("source") or "")))
     for acr in sorted(set(re.findall(r"\b[A-Z]{2,5}\b", combined_en))):
-        must_keep = (
-            (acr in keep_acronyms and (ref_upper is None or acr in ref_upper))
-            or (ref_upper is not None and acr in ref_upper)
-        )
-        if must_keep and acr not in combined_zh_upper:
+        must_keep = acr in keep_acronyms
+        present = bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(acr)}(?![A-Za-z0-9_])", combined_zh))
+        equivalent = not must_keep and any(z in combined_zh for z in _ACRONYM_EQUIVALENTS.get(acr, ()))
+        if (must_keep or acr in _ACRONYM_EQUIVALENTS) and not present and not equivalent:
             issues.append(f"group_dropped_acronym:{acr}")
 
     _, term_issues = check_group_terminology(
@@ -433,13 +492,15 @@ def check_semantic_integrity(
     target_syllables: int | None = None,
     direction: str = "shorten",
     glossary_data: dict[str, Any] | None = None,
+    tone: ToneCardConfig | None = None,
+    source_window_ms: int | None = None,
 ) -> tuple[bool, list[str]]:
     """Deterministic guard for both shortening and expansion rewrites."""
     issues: list[str] = []
     cand = zh_candidate.strip()
-    if len(cand) < 2:
+    if len(cand) < 2 and not _short_response_ok(text_en, cand, source_window_ms):
         return False, ["empty_candidate"]
-    if not _is_valid_spoken_candidate(cand, text_en, glossary_data, zh_initial):
+    if not _is_valid_spoken_candidate(cand, text_en, glossary_data, zh_initial, source_window_ms):
         return False, ["no_chinese_chars"]
     issues.extend(check_untranslated_generic_concepts(cand, glossary_data))
 
@@ -466,14 +527,13 @@ def check_semantic_integrity(
         if not init_clean.endswith(("，", "、", ",")):
             issues.append("dangling_comma")
 
-    en_nums = extract_numbers_and_codes(text_en)
-    for n in en_nums:
-        if _number_present_in_zh(n, zh_initial) and not _number_present_in_zh(n, cand):
-            issues.append(f"dropped_number:{n}")
-
-    for acr in set(re.findall(r"\b[A-Z]{2,5}\b", text_en)):
-        if acr in zh_initial.upper() and acr not in cand.upper():
-            issues.append(f"dropped_acronym:{acr}")
+    _, facts = check_group_coherence([text_en], [cand], glossary_data=glossary_data, tone=tone,
+                                    source_windows_ms=[source_window_ms] if source_window_ms is not None else None)
+    for fact in facts:
+        if fact.startswith("group_dropped_number:"):
+            issues.append(fact.replace("group_dropped_number:", "dropped_number:", 1))
+        elif fact.startswith("group_dropped_acronym:"):
+            issues.append(fact.replace("group_dropped_acronym:", "dropped_acronym:", 1))
 
     if glossary_data:
         _, term_issues = check_group_terminology(
@@ -493,9 +553,11 @@ def _reflection_candidate_ok(
     zh_polished: str,
     *,
     glossary_data: dict[str, Any] | None = None,
+    tone: ToneCardConfig | None = None,
+    source_window_ms: int | None = None,
 ) -> bool:
     cand = zh_polished.strip()
-    if not _is_valid_spoken_candidate(cand, en_clean, glossary_data, zh_draft):
+    if not _is_valid_spoken_candidate(cand, en_clean, glossary_data, zh_draft, source_window_ms):
         return False
     if check_untranslated_generic_concepts(cand, glossary_data):
         return False
@@ -503,12 +565,10 @@ def _reflection_candidate_ok(
     cand_syl = count_spoken_syllables(cand)
     if draft_syl >= 8 and (cand_syl < max(4, int(draft_syl * 0.45)) or cand_syl > int(draft_syl * 1.85)):
         return False
-    for n in extract_numbers_and_codes(en_clean):
-        if _number_present_in_zh(n, zh_draft) and not _number_present_in_zh(n, cand):
-            return False
-    for acr in set(re.findall(r"\b[A-Z]{2,5}\b", en_clean)):
-        if acr in zh_draft.upper() and acr not in cand.upper():
-            return False
+    _, facts = check_group_coherence([en_clean], [cand], glossary_data=glossary_data, tone=tone,
+                                    source_windows_ms=[source_window_ms] if source_window_ms is not None else None)
+    if any(i.startswith(("group_dropped_number:", "group_dropped_acronym:")) for i in facts):
+        return False
     if glossary_data:
         term_ok, _ = check_group_terminology([en_clean], [cand], glossary_data, ref_zh_list=[zh_draft])
         if not term_ok:

@@ -226,12 +226,13 @@ def review_cues(
                 else:
                     raw_sources = [str(c.get("text_en") or c.get("en_clean") or "") for c in proposed]
                     targets = [_target(c, target_field) for c in proposed]
-                    ok, issues = check_group_coherence(raw_sources, targets, glossary_data=glossary_data)
+                    ok, issues = check_group_coherence(raw_sources, targets, glossary_data=glossary_data, tone=tone,
+                        source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in proposed])
                     if not ok:
                         raise ValueError("Deterministic group gate: " + ",".join(issues))
                     all_candidates = [dict(c, zh_initial=_target(c, target_field)) for group in proposed_groups for c in group]
                     previous = (context or {}).get("prev_context_cues") or []
-                    validate_translation_cues(all_candidates, glossary_data, previous_cue=previous[-1] if previous else None)
+                    validate_translation_cues(all_candidates, glossary_data, previous_cue=previous[-1] if previous else None, tone=tone)
                     for original, changed in zip(groups[i], proposed):
                         original[target_field] = changed[target_field]
                     responses[gid].append(raw)
