@@ -7,10 +7,15 @@ from pathlib import Path
 from typing import Any
 
 from ..config import AudioMixConfig
-from ..utils import ensure_dir, run_cmd
+from ..utils import ensure_dir, ffmpeg_seek_window_args, run_cmd
 
 
-def build_audio_mix_filtergraph(effective_mode: str, audio_config: AudioMixConfig) -> str:
+def build_audio_mix_filtergraph(
+    effective_mode: str,
+    audio_config: AudioMixConfig,
+    *,
+    trim_duration_s: float | None = None,
+) -> str:
     """Build an FFmpeg audio filter graph without filesystem or process effects.
 
     Dub-only graphs are used with -af and a single dub input. Mixed graphs use
@@ -26,13 +31,18 @@ def build_audio_mix_filtergraph(effective_mode: str, audio_config: AudioMixConfi
     original = effective_mode == "duck-original"
     label = "orig" if original else "bgm"
     weight = cfg.orig_weight if original else cfg.bgm_weight
+    trim_chain = (
+        f"atrim=0:{trim_duration_s:.6f},asetpts=PTS-STARTPTS,"
+        if (original and trim_duration_s is not None and trim_duration_s > 0)
+        else ""
+    )
     vocal_eq = (
         f"equalizer=f=1800:t=q:w=1.2:g={cfg.orig_vocal_cut_db},"
         if original and cfg.orig_vocal_cut_db < 0
         else ""
     )
     return (
-        f"[0:a]aresample=48000,aformat=channel_layouts=stereo,{vocal_eq}volume={weight}[{label}];"
+        f"[0:a]aresample=48000,{trim_chain}aformat=channel_layouts=stereo,{vocal_eq}volume={weight}[{label}];"
         f"[1:a]{dub_gain}asplit=2[dub_main][dub_det];"
         f"[{label}][dub_det]sidechaincompress=threshold={cfg.duck_threshold}:"
         f"ratio={cfg.duck_ratio}:attack={cfg.duck_attack_ms}:release={cfg.duck_release_ms}:"
@@ -63,7 +73,13 @@ def mix_audio(
     if effective_mode == "auto":
         effective_mode = str((bgm_profile or {}).get("recommended_mode") or "none")
 
-    filtergraph = build_audio_mix_filtergraph(effective_mode, cfg)
+    direct_seek = (
+        effective_mode == "duck-original"
+        and source_start_ms is not None
+        and source_duration_ms is not None
+    )
+    trim_dur_s = (max(1, int(source_duration_ms)) / 1000.0) if direct_seek else None
+    filtergraph = build_audio_mix_filtergraph(effective_mode, cfg, trim_duration_s=trim_dur_s)
     if effective_mode == "none" or (effective_mode == "duck-original" and cfg.orig_weight <= 0):
         cmd_runner(
             [
@@ -91,27 +107,16 @@ def mix_audio(
                 "bgm_mode='separate-cpu' requires a pre-separated instrumental stem (bgm_stem.wav) "
                 "produced by an isolated CPU MDX separator; refusing to silently fake separation."
             )
-    input0_args = ["-i", str(stem_wav if effective_mode == "separate-cpu" else source_video)]
-    if (
-        effective_mode == "duck-original"
-        and source_start_ms is not None
-        and source_duration_ms is not None
-    ):
-        dur_s = max(1, int(source_duration_ms)) / 1000.0
-        input0_args = [
-            "-ss",
-            f"{max(0, int(source_start_ms)) / 1000.0:.3f}",
-            "-t",
-            f"{dur_s:.3f}",
+    input0_args = (
+        [
+            *ffmpeg_seek_window_args(source_start_ms, source_duration_ms),
             "-vn",
             "-i",
             str(source_video),
         ]
-        filtergraph = filtergraph.replace(
-            "[0:a]aresample=48000,",
-            f"[0:a]aresample=48000,atrim=0:{dur_s:.6f},asetpts=PTS-STARTPTS,",
-            1,
-        )
+        if direct_seek
+        else ["-i", str(stem_wav if effective_mode == "separate-cpu" else source_video)]
+    )
     cmd_runner(
         [
             "ffmpeg",

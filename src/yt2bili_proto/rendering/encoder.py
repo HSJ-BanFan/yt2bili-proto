@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..utils import ensure_dir, escape_ffmpeg_filter_path, run_cmd
+from ..utils import ensure_dir, escape_ffmpeg_filter_path, ffmpeg_seek_window_args, run_cmd
 
 VIDEO_ENCODER_PRESETS: dict[str, dict[str, Any]] = {
     "nvenc": {
@@ -193,21 +193,12 @@ def render_chunk_outputs(
 
     clean_mp4 = chunk_dir / "output_dub_clean.mp4"
     sub_mp4 = chunk_dir / sub_filename
-    direct_slice = source_start_ms is not None and source_duration_ms is not None
-    seek_args: list[str] = (
-        [
-            "-ss",
-            f"{max(0, int(source_start_ms)) / 1000.0:.3f}",
-            "-t",
-            f"{max(1, int(source_duration_ms)) / 1000.0:.3f}",
-        ]
-        if direct_slice
-        else []
-    )
+    direct_seek = source_start_ms is not None and source_duration_ms is not None
+    seek_args = ffmpeg_seek_window_args(source_start_ms, source_duration_ms)
     scale_filter = (
-        f"scale='if(gt(ih,{int(max_height)}),-2,iw)':'if(gt(ih,{int(max_height)}),{int(max_height)},ih)'"
-        if (direct_slice and max_height is not None and int(max_height) > 0)
-        else ""
+        f"scale='if(gt(ih,{int(max_height)}),-2,iw)':'if(gt(ih,{int(max_height)}),{int(max_height)},ih)',setsar=1"
+        if (direct_seek and max_height is not None and int(max_height) > 0)
+        else ("setsar=1" if direct_seek else "")
     )
 
     def _run_encoded_video_cmd(out_mp4: Path, vf_chain: str) -> None:
@@ -250,47 +241,48 @@ def render_chunk_outputs(
                 raise
 
     # 1. Clean dubbed video (zero re-encoding when pre-sliced; single-stage encode on direct source)
-    if not skip_clean:
-        if direct_slice:
-            clean_vf = ",".join(p for p in (scale_filter, "setpts=PTS-STARTPTS") if p)
-            _run_encoded_video_cmd(clean_mp4, clean_vf)
-        else:
-            cmd_runner(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-hide_banner",
-                    "-i",
-                    str(source_video),
-                    "-i",
-                    str(mix_wav),
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-c:v",
-                    "copy",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "192k",
-                    "-movflags",
-                    "+faststart",
-                    str(clean_mp4),
-                ]
-            )
+    if skip_clean:
+        clean_mp4.unlink(missing_ok=True)
+    elif direct_seek:
+        clean_vf = ",".join(p for p in (scale_filter, "setpts=PTS-STARTPTS") if p)
+        _run_encoded_video_cmd(clean_mp4, clean_vf)
+    else:
+        cmd_runner(
+            [
+                "ffmpeg",
+                "-y",
+                "-hide_banner",
+                "-i",
+                str(source_video),
+                "-i",
+                str(mix_wav),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "+faststart",
+                str(clean_mp4),
+            ]
+        )
 
     if ass_path is None:
         return clean_mp4, clean_mp4
 
-    # 2. Single-pass hardsubbed MP4 with uniform 90kHz timescale for zero-drift stitch
+    # 2. Single-pass hardsubbed MP4 with PTS normalized to 0 before libass and uniform 90kHz timescale
     escaped_ass = escape_ffmpeg_filter_path(ass_path)
     vf_parts = [
         p
         for p in (
             scale_filter,
+            "setpts=PTS-STARTPTS" if direct_seek else "",
             f"ass='{escaped_ass}'",
-            "setpts=PTS-STARTPTS" if direct_slice else "",
         )
         if p
     ]

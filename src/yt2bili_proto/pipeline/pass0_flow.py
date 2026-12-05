@@ -333,6 +333,7 @@ def run_pass0_global_blueprint(
                 fallback_config=fallback_cfg,
                 audio_config=audio_cfg,
                 effective_mode=effective_bgm_mode_override,
+                full_source_path=full_source_path,
             ),
             expected_glossary_fingerprint=active_glossary_fp,
             expected_bgm_mode=effective_bgm_mode_override,

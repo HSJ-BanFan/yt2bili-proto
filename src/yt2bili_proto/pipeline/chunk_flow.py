@@ -218,6 +218,41 @@ def _compute_scaled_chunk_src_info(
     return scoped, start_ms, dur_ms
 
 
+def _resolve_direct_media_source(
+    job_dir: Path,
+    meta: dict[str, Any],
+    full_source_path: Path | None = None,
+    *,
+    deps: PipelineDependencies | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Resolve cached/explicit full_source.mp4 and direct seekable source path."""
+    d = resolve_deps(deps)
+    resolved_full_source = (d.resolve_full_source_path or _resolve_full_source_path)(
+        job_dir, full_source_path
+    )
+    local_source_path = (
+        Path(meta["source"])
+        if meta.get("source_type") == "local" and meta.get("source")
+        else None
+    )
+    direct_media_source = resolved_full_source or (
+        local_source_path if local_source_path and local_source_path.exists() else None
+    )
+    return resolved_full_source, direct_media_source
+
+
+def _audio_asr_stage_spec(
+    cid: str, wav_16k: Path, asr_words_path: Path, asr_cfg: dict[str, Any]
+) -> StageSpec:
+    """Build StageSpec for Pass-0 audio-first ASR so deferred video prep reuses it."""
+    return StageSpec(
+        f"{cid}:S4_audio",
+        (wav_16k,),
+        (asr_words_path,),
+        asr_cfg,
+    )
+
+
 def chunk_stage_specs(
     job_dir: Path,
     chunk_dir: Path,
@@ -397,19 +432,34 @@ def _cli_stage_config(
     fallback_config: LLMConfig | None,
     audio_config: AudioMixConfig,
     effective_mode: str | None,
+    full_source_path: Path | None = None,
     deps: PipelineDependencies | None = None,
 ) -> dict[str, Any]:
     d = resolve_deps(deps)
+    job_dir = Path(args.jobs_dir) / args.job
     if effective_mode is None:
         report_path = (
-            Path(args.jobs_dir)
-            / args.job
+            job_dir
             / "chunks"
             / chunk["chunk_id"]
             / "sync_report.json"
         )
         report = d.read_json(report_path) if report_path.exists() else {}
         effective_mode = report.get("config", {}).get("bgm_mode", audio_config.bgm_mode)
+    meta_path = job_dir / "meta.json"
+    meta_raw = d.read_json(meta_path) if meta_path.is_file() else {}
+    resolve_full_fn = d.resolve_full_source_path or _resolve_full_source_path
+    resolved_full = (
+        resolve_full_fn(job_dir, full_source_path)
+        if not getattr(args, "no_full_source", False)
+        else full_source_path
+    )
+    media_fp = d.compute_chunk_media_fingerprint(
+        meta_raw if isinstance(meta_raw, dict) else {},
+        chunk,
+        full_source_path=resolved_full,
+        max_height=args.max_height,
+    )["fingerprint"]
     runtime = getattr(args, "_runtime_config", None)
     extra_packs = tuple(getattr(args, "glossary_packs", None) or ())
     config = _production_stage_config(
@@ -434,7 +484,7 @@ def _cli_stage_config(
         deps=d,
     )
     config.update(
-        media={"max_height": args.max_height, "chunk": chunk},
+        media={"max_height": args.max_height, "chunk": chunk, "media_fp": media_fp},
         extract={"detect_scene_cuts": not args.no_scene_detect},
         asr={
             "engine": args.asr_engine,
@@ -1399,66 +1449,9 @@ def _prepare_chunk_stage(
     t0 = time.perf_counter()
     cid = chunk["chunk_id"]
     chunk_dir = d.ensure_dir(job_dir / "chunks" / cid)
-    resolved_full_source = (d.resolve_full_source_path or _resolve_full_source_path)(
-        job_dir, full_source_path
+    resolved_full_source, direct_media_source = _resolve_direct_media_source(
+        job_dir, meta, full_source_path, deps=d
     )
-    local_source_path = (
-        Path(meta["source"])
-        if meta.get("source_type") == "local" and meta.get("source")
-        else None
-    )
-    direct_media_source = resolved_full_source or (
-        local_source_path if local_source_path and local_source_path.exists() else None
-    )
-
-    manifest = JobManifest.load(job_dir)
-    prep_config = {
-        "media": {"max_height": max_height, "chunk": chunk},
-        "extract": {"detect_scene_cuts": detect_scene_cuts},
-        "asr": {"engine": asr_engine, "model": asr_model, "device": asr_device},
-        "cues": {"detect_scene_cuts": detect_scene_cuts, "diarizer": diarizer},
-    }
-    prep_specs = chunk_stage_specs(job_dir, chunk_dir, config=prep_config)[:4]
-    if all(manifest.is_fresh(spec) for spec in prep_specs):
-        if (chunk_dir / "source.mp4").exists():
-            source_video = chunk_dir / "source.mp4"
-            return {
-                "chunk_dir": chunk_dir,
-                "source_video": source_video,
-                "src_info": d.ffprobe_media(source_video),
-                "wav_16k": chunk_dir / "audio_16k.wav",
-                "scenes": d.read_json(chunk_dir / "scenes.json")
-                if (chunk_dir / "scenes.json").exists()
-                else [],
-                "asr_data": d.read_json(chunk_dir / "asr_words.json"),
-                "cues": d.read_json(chunk_dir / "cues.json"),
-                "bgm_profile": d.read_json(chunk_dir / "bgm_profile.json"),
-                "used_full_source": resolved_full_source is not None,
-                "prep_elapsed_s": 0.0,
-            }
-        source_video = direct_media_source or (chunk_dir / "source.mp4")
-        src_info, start_ms, dur_ms = _compute_scaled_chunk_src_info(
-            d.ffprobe_media(source_video),
-            chunk,
-            max_height=max_height,
-        )
-        return {
-            "chunk_dir": chunk_dir,
-            "source_video": source_video,
-            "src_info": src_info,
-            "source_start_ms": start_ms,
-            "source_duration_ms": dur_ms,
-            "max_height": max_height,
-            "wav_16k": chunk_dir / "audio_16k.wav",
-            "scenes": d.read_json(chunk_dir / "scenes.json")
-            if (chunk_dir / "scenes.json").exists()
-            else [],
-            "asr_data": d.read_json(chunk_dir / "asr_words.json"),
-            "cues": d.read_json(chunk_dir / "cues.json"),
-            "bgm_profile": d.read_json(chunk_dir / "bgm_profile.json"),
-            "used_full_source": resolved_full_source is not None,
-            "prep_elapsed_s": 0.0,
-        }
 
     existing_source = chunk_dir / "source.mp4"
     existing_meta = chunk_dir / "source_meta.json"
@@ -1469,21 +1462,38 @@ def _prepare_chunk_stage(
         max_height=max_height,
     )
 
-    def _invalidate_if_boundary_shifted() -> bool:
+    def _invalidate_if_boundary_shifted() -> tuple[bool, bool]:
         stale_media = False
+        stale_audio = False
         stale_reason = ""
         if existing_meta.exists():
             try:
                 saved_fp = d.read_json(existing_meta)
                 if saved_fp.get("fingerprint") != expected_fp["fingerprint"]:
                     stale_media = True
+                    audio_boundary_same = all(
+                        saved_fp.get(k) == expected_fp.get(k)
+                        for k in (
+                            "source_start_ms",
+                            "source_end_ms",
+                            "duration_ms",
+                            "boundary_policy_version",
+                            "source_stat",
+                        )
+                    )
+                    stale_audio = not audio_boundary_same
                     stale_reason = (
-                        f"boundary/source fingerprint changed "
-                        f"({saved_fp.get('source_start_ms')}..{saved_fp.get('source_end_ms')} -> "
-                        f"{expected_fp['source_start_ms']}..{expected_fp['source_end_ms']})"
+                        f"max_height changed ({saved_fp.get('max_height')} -> {expected_fp.get('max_height')})"
+                        if audio_boundary_same
+                        else (
+                            f"boundary/source fingerprint changed "
+                            f"({saved_fp.get('source_start_ms')}..{saved_fp.get('source_end_ms')} -> "
+                            f"{expected_fp['source_start_ms']}..{expected_fp['source_end_ms']})"
+                        )
                     )
             except Exception:
                 stale_media = True
+                stale_audio = True
                 stale_reason = "corrupted source_meta.json"
         elif existing_source.exists():
             try:
@@ -1493,32 +1503,95 @@ def _prepare_chunk_stage(
                 planned_dur = int(chunk.get("duration_ms") or 0)
                 if planned_dur > 0 and abs(old_dur - planned_dur) > 250:
                     stale_media = True
+                    stale_audio = True
                     stale_reason = f"legacy source.mp4 duration mismatch ({old_dur}ms vs planned {planned_dur}ms)"
             except Exception:
                 stale_media = True
+                stale_audio = True
                 stale_reason = "unreadable legacy source.mp4"
         if stale_media:
             d.log(
                 f"[{cid}]     Stale chunk media detected ({stale_reason}); "
-                "invalidating old source/audio/ASR/scene/translation artifacts ..."
+                f"invalidating {'video/scene' if not stale_audio else 'old source/audio/ASR/scene/translation'} artifacts ..."
             )
-            for name in (
-                "source.mp4",
-                "source_meta.json",
-                "audio_16k.wav",
-                "asr_words.json",
-                "scenes.json",
-                "cues.json",
-                "bgm_profile.json",
-                "translated_cues.json",
-                "polished_cues.json",
-                "synced_cues.json",
-                "synced_cues_auto.json",
-            ):
+            unlink_names = (
+                ("source.mp4", "source_meta.json", "scenes.json")
+                if not stale_audio
+                else (
+                    "source.mp4",
+                    "source_meta.json",
+                    "audio_16k.wav",
+                    "asr_words.json",
+                    "scenes.json",
+                    "cues.json",
+                    "bgm_profile.json",
+                    "translated_cues.json",
+                    "polished_cues.json",
+                    "synced_cues.json",
+                    "synced_cues_auto.json",
+                )
+            )
+            for name in unlink_names:
                 (chunk_dir / name).unlink(missing_ok=True)
-        return stale_media
+        return stale_media, stale_audio
 
-    boundary_invalidated = _invalidate_if_boundary_shifted()
+    boundary_invalidated, audio_invalidated = _invalidate_if_boundary_shifted()
+
+    manifest = JobManifest.load(job_dir)
+    prep_config = {
+        "media": {
+            "max_height": max_height,
+            "chunk": chunk,
+            "media_fp": expected_fp["fingerprint"],
+        },
+        "extract": {"detect_scene_cuts": detect_scene_cuts},
+        "asr": {"engine": asr_engine, "model": asr_model, "device": asr_device},
+        "cues": {"detect_scene_cuts": detect_scene_cuts, "diarizer": diarizer},
+    }
+    prep_specs = chunk_stage_specs(job_dir, chunk_dir, config=prep_config)[:4]
+    if (
+        not audio_only
+        and not boundary_invalidated
+        and all(manifest.is_fresh(spec) for spec in prep_specs)
+    ):
+        if existing_source.is_file():
+            return {
+                "chunk_dir": chunk_dir,
+                "source_video": existing_source,
+                "src_info": d.ffprobe_media(existing_source),
+                "wav_16k": chunk_dir / "audio_16k.wav",
+                "scenes": d.read_json(chunk_dir / "scenes.json")
+                if (chunk_dir / "scenes.json").exists()
+                else [],
+                "asr_data": d.read_json(chunk_dir / "asr_words.json"),
+                "cues": d.read_json(chunk_dir / "cues.json"),
+                "bgm_profile": d.read_json(chunk_dir / "bgm_profile.json"),
+                "used_full_source": resolved_full_source is not None,
+                "prep_elapsed_s": 0.0,
+            }
+        if direct_media_source is not None and direct_media_source.is_file():
+            src_info, start_ms, dur_ms = _compute_scaled_chunk_src_info(
+                d.ffprobe_media(direct_media_source),
+                chunk,
+                max_height=max_height,
+            )
+            return {
+                "chunk_dir": chunk_dir,
+                "source_video": direct_media_source,
+                "src_info": src_info,
+                "source_start_ms": start_ms,
+                "source_duration_ms": dur_ms,
+                "max_height": max_height,
+                "wav_16k": chunk_dir / "audio_16k.wav",
+                "scenes": d.read_json(chunk_dir / "scenes.json")
+                if (chunk_dir / "scenes.json").exists()
+                else [],
+                "asr_data": d.read_json(chunk_dir / "asr_words.json"),
+                "cues": d.read_json(chunk_dir / "cues.json"),
+                "bgm_profile": d.read_json(chunk_dir / "bgm_profile.json"),
+                "used_full_source": resolved_full_source is not None,
+                "prep_elapsed_s": 0.0,
+            }
 
     if audio_only:
         wav_out = chunk_dir / "audio_16k.wav"
@@ -1565,14 +1638,19 @@ def _prepare_chunk_stage(
             except Exception:
                 existing_glossary = None
         asr_words_path = chunk_dir / "asr_words.json"
-        audio_asr_spec = StageSpec(
-            f"{cid}:S4_audio",
-            (wav_16k,),
-            (asr_words_path,),
-            prep_config["asr"],
+        audio_asr_spec = _audio_asr_stage_spec(
+            cid, wav_16k, asr_words_path, prep_config["asr"]
         )
-        if manifest.is_fresh(audio_asr_spec) or manifest.is_fresh(prep_specs[2]):
+        cues_path = chunk_dir / "cues.json"
+        bgm_path = chunk_dir / "bgm_profile.json"
+        asr_fresh_p0 = (not audio_invalidated) and (
+            manifest.is_fresh(audio_asr_spec) or manifest.is_fresh(prep_specs[2])
+        )
+        if asr_fresh_p0:
             asr_data = d.read_json(asr_words_path)
+            if not manifest.is_fresh(audio_asr_spec):
+                manifest.record_success(audio_asr_spec)
+                manifest.save()
         else:
             init_prompt = d.build_asr_initial_prompt(
                 meta, chunk, existing_glossary
@@ -1589,6 +1667,8 @@ def _prepare_chunk_stage(
                 initial_prompt=init_prompt,
                 device=asr_device,
             )
+            cues_path.unlink(missing_ok=True)
+            bgm_path.unlink(missing_ok=True)
             manifest.record_success(audio_asr_spec)
             manifest.save()
 
@@ -1605,8 +1685,6 @@ def _prepare_chunk_stage(
             if (detect_scene_cuts and scenes_path.exists())
             else []
         )
-        cues_path = chunk_dir / "cues.json"
-        bgm_path = chunk_dir / "bgm_profile.json"
         if cues_path.exists() and bgm_path.exists():
             cues = d.read_json(cues_path)
             bgm_profile = d.read_json(bgm_path)
@@ -1635,6 +1713,19 @@ def _prepare_chunk_stage(
             "audio_only": True,
         }
 
+    audio_asr_spec = _audio_asr_stage_spec(
+        cid,
+        chunk_dir / "audio_16k.wav",
+        chunk_dir / "asr_words.json",
+        prep_config["asr"],
+    )
+    pass0_asr_fresh = (not audio_invalidated) and manifest.is_fresh(audio_asr_spec)
+    protected_pass0_outputs = (
+        {chunk_dir / "audio_16k.wav", chunk_dir / "asr_words.json"}
+        if pass0_asr_fresh
+        else set()
+    )
+
     stale = set(manifest.stale_stages(prep_specs))
     fresh = [spec.key not in stale for spec in prep_specs]
     if boundary_invalidated:
@@ -1643,6 +1734,8 @@ def _prepare_chunk_stage(
         previous = manifest.data["stages"].get(spec.key, {})
         if spec.key in stale and previous.get("input_fp") is not None:
             for path in spec.outputs:
+                if path in protected_pass0_outputs:
+                    continue
                 path.unlink(missing_ok=True)
     manifest.set_state(
         prep_specs[0].key, "running", input_fp=prep_specs[0].fingerprint()
@@ -1725,7 +1818,7 @@ def _prepare_chunk_stage(
     # 2. Extract 16k WAV (reusing Pass-0 audio_16k.wav when already sliced) + scene cuts
     d.log(f"[{cid}] 2/8 Extracting audio & detecting scene cuts ...")
     wav_out = chunk_dir / "audio_16k.wav"
-    if fresh[1] or (wav_out.exists() and wav_out.stat().st_size > 1000):
+    if fresh[1] or pass0_asr_fresh or (wav_out.exists() and wav_out.stat().st_size > 1000):
         wav_16k = wav_out
     elif use_direct_source and meta.get("full_audio_path") and Path(meta["full_audio_path"]).exists():
         wav_16k = d.extract_chunk_audio_from_full(
@@ -1778,13 +1871,10 @@ def _prepare_chunk_stage(
         except Exception:
             existing_glossary = None
     asr_words_path = chunk_dir / "asr_words.json"
-    audio_asr_spec = StageSpec(
-        f"{cid}:S4_audio",
-        (wav_16k,),
-        (asr_words_path,),
-        prep_config["asr"],
+    audio_asr_spec = _audio_asr_stage_spec(
+        cid, wav_16k, asr_words_path, prep_config["asr"]
     )
-    asr_already_fresh = fresh[2] or manifest.is_fresh(audio_asr_spec)
+    asr_already_fresh = fresh[2] or pass0_asr_fresh or manifest.is_fresh(audio_asr_spec)
     had_cached_asr = asr_words_path.exists()
     init_prompt = d.build_asr_initial_prompt(meta, chunk, existing_glossary)
     d.log(
@@ -2521,7 +2611,16 @@ def cmd_run_all(
             resolve_full_fn = d.resolve_full_source_path or _resolve_full_source_path
             full_source_path = resolve_full_fn(job_dir, None)
 
-    if audio_consistency == "global" and effective_bgm_mode_override is None:
+    pass0_will_run = (
+        prelim.use_global_pass0
+        and not (prelim.existing_frozen_covers and prelim.existing_gd is not None)
+        and (any_pending or bool(args.force_glossary))
+    )
+    if (
+        audio_consistency == "global"
+        and effective_bgm_mode_override is None
+        and not pass0_will_run
+    ):
         mode = d.resolve_job_bgm_mode(
             job_dir,
             bgm_mode=requested_bgm_mode,
@@ -2551,6 +2650,7 @@ def cmd_run_all(
                         fallback_config=fallback_cfg,
                         audio_config=audio_cfg,
                         effective_mode=effective_bgm_mode_override,
+                        full_source_path=full_source_path,
                     ),
                     expected_bgm_mode=effective_bgm_mode_override,
                     expected_glossary_fingerprint=prelim.prelim_fp,
@@ -2811,15 +2911,7 @@ def cmd_re_render(
         if saved_meta.get("source_path") and Path(saved_meta["source_path"]).exists():
             direct_cand = Path(saved_meta["source_path"])
         if direct_cand is None:
-            resolve_full_fn = d.resolve_full_source_path or _resolve_full_source_path
-            direct_cand = resolve_full_fn(job_dir, None)
-        if (
-            direct_cand is None
-            and meta.get("source_type") == "local"
-            and meta.get("source")
-            and Path(meta["source"]).exists()
-        ):
-            direct_cand = Path(meta["source"])
+            _, direct_cand = _resolve_direct_media_source(job_dir, meta, deps=d)
         if direct_cand is None or not direct_cand.exists():
             raise FileNotFoundError(
                 f"Chunk source video not found for re-render: {source_video}"

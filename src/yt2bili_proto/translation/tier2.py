@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from dataclasses import replace
 from threading import Event
 from typing import Any
 
@@ -16,9 +16,7 @@ from ..config import (
     LLMConfig,
     LLMRequestRejectedError,
     _is_index_endpoint,
-    detect_thinking_protocol,
     resolve_stage_params,
-    resolve_thinking_payload,
     stage_call_kwargs,
 )
 from ..glossary.matcher import match_terms_in_text, project_glossary_for_text
@@ -192,11 +190,19 @@ def _pack_groups_for_tier2(
     return batches
 
 
+_HIGH_RISK_EN_TOKEN_RE = re.compile(
+    r"\b(?:not|no|never|without|cannot|can't|don't|doesn't|didn't|won't|isn't|aren't|wasn't|weren't|"
+    r"it|its|this|that|these|those|they|them|their|he|him|his|she|her|which)\b",
+    re.IGNORECASE,
+)
+
+
 def batch_rewrite_groups_tier2(
     flagged_groups: list[dict[str, Any]],
     *,
     glossary: dict[str, str],
     tier2_config: LLMConfig,
+    low_risk_config: LLMConfig | None = None,
     glossary_data: dict[str, Any] | None = None,
     tracker: LLMCallTracker | None = None,
     max_cues_per_batch: int | None = None,
@@ -216,10 +222,6 @@ def batch_rewrite_groups_tier2(
     last_leaf_err: Exception | None = None
     abort = Event()
     sys_prompt = prompts.build_tier2_rewrite_system_prompt(tone)
-    has_custom_stage_budget = (
-        tier2_config.max_tokens is not None
-        or "batch_group_rewrite" in (tier2_config.stage_overrides or {})
-    )
 
     def _is_high_risk_group(g: dict[str, Any]) -> bool:
         if g.get("coherence_issues"):
@@ -233,44 +235,31 @@ def batch_rewrite_groups_tier2(
             zh_cur = str(c.get("zh_current") or "")
             if "……" in zh_cur or "..." in zh_cur:
                 return True
+            en_txt = str(c.get("en_clean") or "")
+            if extract_numbers_and_codes(en_txt) or _HIGH_RISK_EN_TOKEN_RE.search(en_txt):
+                return True
             for ent in match_terms_in_text(
-                str(c.get("en_clean") or ""), eff_glossary_src, include_proposed=False
+                en_txt, eff_glossary_src, include_proposed=False
             ):
                 if ent.get("strictness") == "hard":
                     return True
         return False
 
     def _resolve_low_risk_call_config(cue_cnt: int) -> tuple[LLMConfig, dict[str, Any]]:
-        call_kwargs = stage_call_kwargs(tier2_config, "batch_group_rewrite", cue_cnt)
+        base_cfg = low_risk_config if low_risk_config is not None else tier2_config
+        has_custom_stage_budget = (
+            base_cfg.max_tokens is not None
+            or "batch_group_rewrite" in (base_cfg.stage_overrides or {})
+        )
+        call_kwargs = stage_call_kwargs(base_cfg, "batch_group_rewrite", cue_cnt)
         if has_custom_stage_budget:
-            return tier2_config, call_kwargs
+            return base_cfg, call_kwargs
         call_kwargs = dict(call_kwargs)
         call_kwargs["max_tokens"] = min(
             int(call_kwargs["max_tokens"]),
             max(1024, 320 * max(1, cue_cnt)),
         )
-        eff_cfg = tier2_config
-        if (
-            tier2_config.thinking_level in (None, "auto")
-            and not tier2_config.enable_thinking_false_explicit
-            and not tier2_config.extra_body
-        ):
-            proto = detect_thinking_protocol(
-                tier2_config.base_url, tier2_config.thinking_protocol
-            )
-            cand_level = (
-                "low"
-                if proto in ("openai_effort", "openrouter")
-                else ("off" if proto in ("deepseek_thinking", "chat_template") else None)
-            )
-            if cand_level is not None:
-                cand_cfg = replace(tier2_config, thinking_level=cand_level)
-                try:
-                    resolve_thinking_payload(cand_cfg, "batch_group_rewrite")
-                    eff_cfg = cand_cfg
-                except ConfigError:
-                    eff_cfg = tier2_config
-        return eff_cfg, call_kwargs
+        return base_cfg, call_kwargs
 
     def _run_group_subbatch(
         sub_groups: list[dict[str, Any]],

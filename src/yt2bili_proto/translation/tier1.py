@@ -719,6 +719,7 @@ def repair_tier1_group_terminology(
     llm_config: LLMConfig,
     tracker: LLMCallTracker | None,
     prev_neighbor: tuple[str, str] | None = None,
+    next_neighbor: tuple[str, str] | None = None,
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
 ) -> dict[str, Any]:
@@ -819,15 +820,36 @@ def repair_tier1_group_terminology(
     blocking_coh = [
         iss
         for iss in coh_issues
-        if iss.startswith(("empty_sibling:", "group_dropped_number:", "group_dropped_acronym:", "term_", "continuation_ellipsis:"))
+        if iss.startswith(
+            (
+                "empty_sibling:",
+                "group_dropped_number:",
+                "group_dropped_acronym:",
+                "term_",
+                "continuation_ellipsis:",
+                "boundary_duplicate:",
+            )
+        )
     ]
     if not ok_coh and blocking_coh:
         return record
 
-    adj_en = [prev_neighbor[0], *g_en] if prev_neighbor is not None else list(g_en)
-    adj_zh = [prev_neighbor[1], *repaired_zhs] if prev_neighbor is not None else list(repaired_zhs)
-    adj_prot = [True, *([False] * len(g_en))] if prev_neighbor is not None else None
-    ok_adj, _ = check_adjacent_cue_coherence(adj_en, adj_zh, protected_cues=adj_prot)
+    adj_en = list(g_en)
+    adj_zh = list(repaired_zhs)
+    adj_prot = [False] * len(g_en)
+    if prev_neighbor is not None:
+        adj_en.insert(0, prev_neighbor[0])
+        adj_zh.insert(0, prev_neighbor[1])
+        adj_prot.insert(0, True)
+    if next_neighbor is not None:
+        adj_en.append(next_neighbor[0])
+        adj_zh.append(next_neighbor[1])
+        adj_prot.append(True)
+    ok_adj, _ = check_adjacent_cue_coherence(
+        adj_en,
+        adj_zh,
+        protected_cues=adj_prot if (prev_neighbor is not None or next_neighbor is not None) else None,
+    )
     if not ok_adj:
         return record
 
@@ -1137,7 +1159,8 @@ def translate_cues_in_blocks(
         prev_gate_neighbor: tuple[str, str] | None = (
             (rolling_ctx[-1]["en"], rolling_ctx[-1]["zh"]) if rolling_ctx else None
         )
-        for group in _group_contiguous_cues(block):
+        groups_in_block = _group_contiguous_cues(block)
+        for g_idx_in_block, group in enumerate(groups_in_block):
             last_gid_cid = int(group[-1]["id"])
             if any(c.get("locked") or c.get("manual_override") for c in group):
                 prev_gate_neighbor = (block_out[last_gid_cid][0], block_out[last_gid_cid][1])
@@ -1175,6 +1198,13 @@ def translate_cues_in_blocks(
 
             gate_issues = list(dict.fromkeys([*term_issues, *pre_tts_coh, *adj_issues, *overrun_issues]))
             if gate_issues:
+                next_gate_neighbor: tuple[str, str] | None = None
+                if g_idx_in_block + 1 < len(groups_in_block):
+                    nxt_cid = int(groups_in_block[g_idx_in_block + 1][0]["id"])
+                    next_gate_neighbor = (block_out[nxt_cid][0], block_out[nxt_cid][1])
+                repair_extra_kwargs: dict[str, Any] = {}
+                if next_gate_neighbor is not None:
+                    repair_extra_kwargs["next_neighbor"] = next_gate_neighbor
                 if repair_fn is not None and repair_fn is not repair_tier1_group_terminology:
                     rep_rec = repair_fn(
                         group,
@@ -1187,6 +1217,7 @@ def translate_cues_in_blocks(
                         llm_config=cfg,
                         tracker=tracker,
                         prev_neighbor=prev_gate_neighbor,
+                        **repair_extra_kwargs,
                     )
                 else:
                     rep_rec = repair_tier1_group_terminology(
@@ -1202,6 +1233,7 @@ def translate_cues_in_blocks(
                         prev_neighbor=prev_gate_neighbor,
                         tone=tone,
                         llm_client=llm_client,
+                        **repair_extra_kwargs,
                     )
                 tier1_term_repairs.append(rep_rec)
                 if isinstance(rep_rec, dict) and rep_rec.get("accepted"):
