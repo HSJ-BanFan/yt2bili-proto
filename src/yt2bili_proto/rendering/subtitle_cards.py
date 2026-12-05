@@ -1008,6 +1008,7 @@ def split_cue_to_single_line_cards(
     max_en_width: float = 62.0,
     min_zh_width: float = 4.0,
     bilingual: bool = False,
+    preserve_speech: bool = False,
 ) -> list[dict[str, Any]]:
     """Split one synced cue into 1..N strictly single-line display cards with exact TTS timing & mouth-close hold."""
     raw_zh = str(cue.get("final_zh") or cue.get("zh_initial") or "").strip()
@@ -1087,6 +1088,8 @@ def split_cue_to_single_line_cards(
         if last_e > next_cue_start_ms:
             last_e = max(last_s + 60, next_cue_start_ms)
     card_windows[-1] = (last_s, last_e)
+    if preserve_speech:
+        card_windows[-1] = (last_s, max(last_e, actual_end_ms))
 
     cards: list[dict[str, Any]] = []
     part_count = len(segments)
@@ -1146,6 +1149,9 @@ def build_subtitle_cards(
     max_en_width: float = 62.0,
     min_zh_width: float = 4.0,
     bilingual: bool = False,
+    reading_cps: float = 0.0,
+    max_hold_ms: int = 800,
+    chunk_duration_ms: int | None = None,
 ) -> list[dict[str, Any]]:
     """Split all synced cues into globally non-overlapping, strictly single-line display cards."""
     all_cards: list[dict[str, Any]] = []
@@ -1161,6 +1167,7 @@ def build_subtitle_cards(
             max_en_width=max_en_width,
             min_zh_width=min_zh_width,
             bilingual=bilingual,
+            preserve_speech=bool(reading_cps and max_hold_ms),
         )
         # Strip accidental trailing continuation ellipsis (`……`/`...`) on non-final sibling cards
         if cue_cards and _is_non_final_group_cue(cue, nxt):
@@ -1176,6 +1183,10 @@ def build_subtitle_cards(
     for k in range(len(all_cards) - 1):
         cur = all_cards[k]
         nxt = all_cards[k + 1]
+        if reading_cps and max_hold_ms:
+            if cur["end_ms"] > nxt["start_ms"]:
+                raise ValueError("Overlapping speech/card timing cannot safely receive reading hold")
+            continue
         if nxt["start_ms"] < cur["start_ms"] + 80:
             nxt["start_ms"] = cur["start_ms"] + 80
             if nxt["end_ms"] < nxt["start_ms"] + 80:
@@ -1189,4 +1200,57 @@ def build_subtitle_cards(
 
     for idx, card in enumerate(all_cards, 1):
         card["card_index"] = idx
+    _apply_reading_hold(all_cards, synced_cues, reading_cps=reading_cps, max_hold_ms=max_hold_ms,
+                        chunk_duration_ms=chunk_duration_ms, bilingual=bilingual)
     return all_cards
+
+
+def effective_subtitle_read_length(text: str) -> float:
+    """Han/non-ASCII letters count 1, ASCII letters/digits 0.5; punctuation/space 0.
+
+    Bilingual cards add both displayed lines. This is a deterministic layout
+    policy, not a measured reading-speed claim.
+    """
+    return sum(0.5 if c.isascii() else 1.0 for c in text if c.isalnum())
+
+
+def _apply_reading_hold(cards, cues, *, reading_cps, max_hold_ms, chunk_duration_ms, bilingual):
+    if (isinstance(reading_cps, bool) or not isinstance(reading_cps, (int, float))
+            or not math.isfinite(reading_cps) or not (reading_cps == 0 or 1 <= reading_cps <= 60)):
+        raise ValueError("reading_cps must be 0 or finite in [1, 60]")
+    if type(max_hold_ms) is not int or not 0 <= max_hold_ms <= 800:
+        raise ValueError("max_hold_ms must be an integer in [0, 800]")
+    if chunk_duration_ms is not None and (type(chunk_duration_ms) is not int or chunk_duration_ms < 0):
+        raise ValueError("chunk_duration_ms must be a nonnegative integer")
+    if not reading_cps or not max_hold_ms:
+        return
+    # Without an actual Chunk cap the API cannot safely extend a display.
+    by_id = {int(c["id"]): c for c in cues}
+    if chunk_duration_ms is not None and any(int(c.get("actual_end_ms", c.get("end_ms", 0))) > chunk_duration_ms for c in cues):
+        raise ValueError("Speech exceeds actual Chunk duration; reading hold cannot truncate it")
+    next_start = {int(c["id"]): int(cues[i + 1].get("actual_start_ms", cues[i + 1].get("start_ms", 0)))
+                  for i, c in enumerate(cues[:-1])}
+    for i, card in enumerate(cards):
+        if chunk_duration_ms is not None and card["part_index"] == card["part_count"]:
+            card["end_ms"] = min(card["end_ms"], chunk_duration_ms)
+        length = effective_subtitle_read_length(card["zh"])
+        if bilingual:
+            length += effective_subtitle_read_length(card.get("en", ""))
+        required_ms = int(math.ceil(length / reading_cps * 1000))
+        base_end = int(card["end_ms"])
+        wanted = max(0, required_ms - (base_end - int(card["start_ms"])))
+        extra = 0
+        cue = by_id[card["cue_id"]]
+        speech_end = int(cue.get("actual_end_ms", cue.get("end_ms", base_end)))
+        if card["part_index"] == card["part_count"] and base_end >= speech_end and chunk_duration_ms is not None:
+            cap = chunk_duration_ms
+            if card["cue_id"] in next_start:
+                cap = min(cap, next_start[card["cue_id"]] - 40)
+            if i + 1 < len(cards):
+                cap = min(cap, cards[i + 1]["start_ms"] - 40)
+            extra = min(wanted, max_hold_ms, max(0, cap - base_end))
+            # ASS has centisecond precision. Round down only the added hold.
+            extra -= extra % 10
+            card["end_ms"] = base_end + extra
+        card["reading_hold_ms"] = extra
+        card["reading_shortfall_ms"] = max(0, wanted - extra)

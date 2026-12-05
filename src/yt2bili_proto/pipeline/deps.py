@@ -18,6 +18,7 @@ from ..config import (
     AudioMixConfig,
     LLMConfig,
     RuntimeConfig,
+    SourceCaptionConfig,
     StageLLMParams,
     load_app_config,
     resolve_app_llm_configs,
@@ -79,6 +80,8 @@ from .manifest import JobManifest, StageSpec
 from ..rendering.review_report import audit_final_cues, audit_policy_version, refresh_cached_review
 from ..translation.tier1 import repair_tier1_group_terminology
 from ..translation.semantic import review_cues
+from ..translation.memory import seed_story_premise
+from ..source_captions import SourceCaptionFetcher, DefaultSourceCaptionFetcher
 
 DEFAULT_JOBS_ROOT = Path(__file__).resolve().parents[3] / "jobs"
 
@@ -156,6 +159,7 @@ class PipelineDependencies:
 
     # Media planning, slicing & stitching
     fetch_source_metadata: Callable[..., dict[str, Any]] = fetch_source_metadata
+    source_caption_fetcher: SourceCaptionFetcher = field(default_factory=DefaultSourceCaptionFetcher)
     download_full_audio: Callable[..., Path] = download_full_audio
     download_full_source: Callable[..., Path] = download_full_source
     detect_silences: Callable[..., list[dict[str, int]]] = detect_silences
@@ -198,6 +202,8 @@ class PipelineDependencies:
     load_story_context: Callable[..., tuple[str, str, list[dict[str, Any]]]] = (
         load_story_context
     )
+    seed_story_premise: Callable[..., dict[str, Any]] = seed_story_premise
+    llm_transport: Any = None
     translate_cues_in_blocks: Callable[..., list[dict[str, Any]]] = (
         translate_cues_in_blocks
     )
@@ -339,6 +345,7 @@ def _resolve_cli_runtime(
 ) -> RuntimeConfig:
     d = resolve_deps(deps)
     app = d.load_app_config(getattr(args, "config", None))
+    args._source_caption_config = resolve_caption_config(args, app=app)
     overrides = {
         f.name: getattr(args, "audio_preset" if f.name == "preset" else f.name, None)
         for f in fields(AudioMixConfig)
@@ -385,6 +392,23 @@ def _resolve_cli_runtime(
     )
     args._runtime_config = runtime
     return runtime
+
+
+def resolve_caption_config(args: argparse.Namespace, *, app: AppConfig | None = None) -> SourceCaptionConfig:
+    """Explicit CLI > TOML > saved Job configuration; omitted local provenance is auto."""
+    values = dict(vars(app.source_caption)) if app else {}
+    sidecar = getattr(args, "source_caption", None)
+    provenance = getattr(args, "caption_provenance", None)
+    if sidecar is not None:
+        values["sidecar"] = sidecar
+        values["provenance"] = provenance or "auto"
+    elif provenance is not None:
+        values["provenance"] = provenance
+    if getattr(args, "no_source_caption", False):
+        values["enabled"] = False
+    if values.get("sidecar") and app and app.project_root and not Path(values["sidecar"]).is_absolute():
+        values["sidecar"] = str(app.project_root / values["sidecar"])
+    return SourceCaptionConfig(**values)
 
 
 def _resolve_cli_audio_config(

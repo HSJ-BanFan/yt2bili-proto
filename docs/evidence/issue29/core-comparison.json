@@ -1,0 +1,10 @@
+{
+  "before": {
+    "chunk_zero_premise": false,
+    "reading_profile_contract": false
+  },
+  "after": {
+    "chunk_zero_premise": true,
+    "reading_profile_contract": true
+  }
+}
