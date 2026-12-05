@@ -273,7 +273,8 @@ class TestGlobalPass0AndProjection(unittest.TestCase):
                             }
                         )
                 return json.dumps(
-                    {"domain": "软件工程", "style": "自然技术分享", "decisions": decs},
+                    {"domain": "软件工程", "style": "自然技术分享", "decisions": [
+                        {**dec, "candidate_id": candidate["candidate_id"]} for dec, candidate in zip(decs, raw_cands)]},
                     ensure_ascii=False,
                 )
 
@@ -289,7 +290,8 @@ class TestGlobalPass0AndProjection(unittest.TestCase):
                 self.assertTrue(gd["frozen"])
                 self.assertEqual(gd["frozen_range"]["from_chunk"], 0)
                 self.assertEqual(gd["frozen_range"]["to_chunk"], 2)
-                self.assertTrue(translator.is_glossary_frozen_for_range(gd, [c[0] for c in chunks_cues]))
+                self.assertTrue(translator.is_glossary_frozen_for_range(gd, [c[0] for c in chunks_cues],
+                                                                      build_identity=gd["build_identity"]))
 
                 # Subsequent per-chunk enrichment & living glossary merge MUST be no-ops while frozen
                 added = translator.enrich_chunk_glossary_before_translate(
@@ -311,6 +313,7 @@ class TestGlobalPass0AndProjection(unittest.TestCase):
                     chunks_cues,
                     meta={"video_id": "vid1", "title": "Test", "chapters": []},
                     glossary_path=gpath,
+                    llm_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="test-m"),
                 )
                 self.assertEqual(mock_llm.call_count, 1)
                 self.assertTrue(gd_reused["frozen"])
@@ -928,6 +931,7 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
                                 "style": "自然口语",
                                 "decisions": [
                                     {
+                                        "candidate_id": c["candidate_id"],
                                         "source": c["term"],
                                         "action": "keep" if idx == 0 else "ignore",
                                         "strictness": "hard",
@@ -957,7 +961,7 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
                         to_chunk=1,
                     )
 
-                self.assertIn("batch 2/2", str(ctx.exception))
+                self.assertIn("batch 2/", str(ctx.exception))
                 self.assertEqual(gpath.read_text(encoding="utf-8"), initial_raw)
                 saved = json.loads(gpath.read_text(encoding="utf-8"))
                 self.assertFalse(saved.get("frozen", False))
@@ -981,7 +985,7 @@ class TestPass0BatchFailureProtection(unittest.TestCase):
                 {
                     "domain": "Software",
                     "style": "自然口语",
-                    "decisions": [{"source": c["term"], "action": "ignore"} for c in raw_cands],
+                    "decisions": [{"candidate_id": c["candidate_id"], "source": c["term"], "action": "ignore"} for c in raw_cands],
                 }
             )
 

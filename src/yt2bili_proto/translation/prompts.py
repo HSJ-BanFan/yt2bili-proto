@@ -30,6 +30,7 @@ def _object(properties: dict[str, Any], *, required: tuple[str, ...] | None = No
 
 _STRING: Final = {"type": "string"}
 _STRING_MAP: Final = {"type": "object", "additionalProperties": _STRING}
+PASS0_PROMPT_VERSION: Final = 2
 
 _DECISION_ITEM_SCHEMA: Final = _object(
     {
@@ -82,7 +83,11 @@ _PASS0_CLASSIFY_TASK: Final = (
     "- keep：观众熟知的通用缩写、平台、产品或语言品牌名，target 保留英文原词，strictness 填 hard，note 留空 \"\"；\n"
     "- translate：适合自然中文口语表达的领域或普通概念词，target 采用 2~3 字精炼核心中文词素（避免冗长名词化后缀，无括号或斜杠），note 留空 \"\"，2 词及以上固定短语 strictness 填 hard，单词概念默认填 soft；\n"
     "- ignore：日常泛化动词/形容词或无需锁定的普通词。\n"
-    "decisions 数组必须完整覆盖输入中的每一个候选词（无需锁定的显式填 ignore，严禁遗漏）；若用户数据标注需输出领域与口吻，同时给出简短 domain 与 style。"
+    "decisions 数组按 candidate_id 精确覆盖每个请求候选一次，source 必须与请求 term 完全相同，禁止额外词、重复决策或用 aliases 代替另一候选。"
+    "受保护的文件名、路径、命令、完整专名只能 keep 或 keep_with_note，完整字面身份不得翻译或截短。"
+    "multiple_senses 为真的普通单词必须 ignore，锁定已有复合短语而不绑定无条件单字译法；其他 translate 词的 note 可填写词义范围。"
+    "evidence_ids 引用共享证据表，第一条为定义优先证据，第二条提供跨章节语境。别名不得属于任何其他候选或已确认实体。"
+    "若用户数据标注需输出领域与口吻，同时给出简短 domain 与 style。"
 )
 
 _PASS0: Final = _kernel(
@@ -91,7 +96,9 @@ _PASS0: Final = _kernel(
         {
             "domain": _STRING,
             "style": _STRING,
-            "decisions": {"type": "array", "items": _DECISION_ITEM_SCHEMA},
+            "decisions": {"type": "array", "items": _object(
+                {**_DECISION_ITEM_SCHEMA["properties"], "candidate_id": _STRING},
+                required=(*_DECISION_ITEM_SCHEMA["required"], "candidate_id"))},
         },
         required=("decisions",),
     ),
@@ -273,6 +280,7 @@ def build_pass0_glossary_user_prompt(
     batch_index: int,
     total_batches: int,
     need_domain_style: bool,
+    evidence_payload: list[dict[str, Any]] | None = None,
 ) -> str:
     lines = [
         f"批次：{batch_index + 1}/{total_batches}",
@@ -284,6 +292,8 @@ def build_pass0_glossary_user_prompt(
         f"简介：{desc}",
         "已有术语表：",
         existing_glossary_lines,
+        "共享证据：",
+        json.dumps(evidence_payload or [], ensure_ascii=False, separators=(",", ":")),
         "",
         "全片候选词：",
         json.dumps(cand_payload, ensure_ascii=False, indent=2),

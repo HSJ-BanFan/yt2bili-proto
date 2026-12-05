@@ -11,6 +11,8 @@ from .matcher import (
     _target_present_in_zh,
     literal_text_spans,
     match_terms_in_text,
+    source_entities,
+    literal_identity_present,
 )
 from .schema import (
     GENERIC_CONCEPT_TARGETS,
@@ -53,6 +55,10 @@ def audit_group_terminology(
     combined_en = " ".join(str(x or "") for x in group_en_list)
     combined_zh = " ".join(str(x or "") for x in group_zh_list)
     hard_issues: list[str] = list(check_untranslated_generic_concepts(combined_zh, glossary_or_data))
+    for entity in source_entities(combined_en):
+        literal = entity["term"]
+        if not literal_identity_present(literal, combined_zh):
+            hard_issues.append(f"source_identity_missing:{literal}")
     soft_warnings: list[str] = []
     soft_warning_details: list[dict[str, Any]] = []
 
@@ -63,7 +69,17 @@ def audit_group_terminology(
             tgt = ent["target"]
             policy = ent.get("policy", "translate")
             strictness = str(ent.get("strictness") or _infer_term_strictness(src, policy))
-            if not _target_present_in_zh(tgt, combined_zh):
+            target_present = (
+                any(literal_identity_present(form, combined_zh, ignore_case=True)
+                    for form in (tgt, src, *ent.get("aliases", [])))
+                if policy in ("keep", "keep_with_note") else _target_present_in_zh(tgt, combined_zh)
+            )
+            if policy in ("keep", "keep_with_note") and not target_present:
+                reason = f"term_missing:{src}->{tgt}"
+                if f"source_identity_missing:{src}" not in hard_issues:
+                    hard_issues.append(reason)
+                continue
+            if not target_present:
                 if strictness == "hard":
                     hard_issues.append(f"term_missing:{src}->{tgt}")
                 else:
@@ -89,7 +105,13 @@ def audit_group_terminology(
 
         from ..publish import align_publish_text, build_publish_expression_table
 
-        alignment = align_publish_text(combined_zh, build_publish_expression_table(glossary_or_data), normalize=False)
+        table = build_publish_expression_table(glossary_or_data)
+        for entity in source_entities(combined_en):
+            if entity["kind"] == "proper_name":
+                table["expressions"].append({"source": entity["term"], "target": entity["term"],
+                                             "policy": "keep", "strictness": "hard", "kind": "identifier",
+                                             "aliases": [], "zh_aliases": []})
+        alignment = align_publish_text(combined_zh, table, normalize=False)
         for issue in alignment["issues"]:
             if issue["type"] == "expression_drift":
                 hard_issues.append(f"term_drift:{issue['source']}:{issue['surface']}->{issue['target']}")

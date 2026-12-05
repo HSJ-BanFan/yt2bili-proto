@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -15,14 +16,16 @@ from ..config import (
     LLMConfig,
     LLMRequestRejectedError,
     resolve_llm_config,
+    resolve_tier2_config,
     resolve_stage_params,
     sanitize_llm_config_for_report,
     stage_call_kwargs,
 )
 from ..glossary.audit import check_group_terminology
-from ..glossary.matcher import format_glossary_for_text
-from ..glossary.packs import seed_glossary_from_packs
+from ..glossary.matcher import format_glossary_for_text, source_entities
+from ..glossary.packs import _is_manual_job_entry, glossary_source_text, seed_glossary_from_packs
 from ..glossary.recall import (
+    RECALL_STRATEGY_VERSION,
     _apply_term_classification_decisions,
     _canonical_phrase_key,
     _normalize_chunks_cues_input,
@@ -42,6 +45,7 @@ from ..glossary.schema import (
     ensure_glossary_schema,
     filter_atomic_glossary,
     is_glossary_frozen_for_range,
+    compute_pass0_build_identity,
 )
 from ..llm.client import (
     LLMOutputTruncatedError,
@@ -176,6 +180,7 @@ def build_global_pass0_glossary(
     glossary_path: Path | None = None,
     force: bool = False,
     llm_config: LLMConfig | None = None,
+    tier2_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
     max_candidates: int = 48,
     batch_size: int = 24,
@@ -190,8 +195,11 @@ def build_global_pass0_glossary(
     llm_client: LLMTransport | Callable[..., str] | None = None,
     recall_fn: Callable[..., list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
-    """Pass-0 Phase 2: Global statistical recall + 1-2 batched LLM 4-way classifications -> frozen glossary.json."""
-    cfg = llm_config or resolve_llm_config()
+    """Classify every selected candidate and atomically freeze a verified build."""
+    tier1_cfg = llm_config or resolve_llm_config()
+    if llm_config is None and tier2_config is None:
+        tier2_config = resolve_tier2_config(fallback_base_url=tier1_cfg.base_url)
+    cfg = tier2_config if tier2_config and tier2_config.model.strip() else tier1_cfg
     chunk_pairs = _normalize_chunks_cues_input(chunks_cues)
     target_chunk_objs: list[dict[str, Any]] = []
     if isinstance(chunks_cues, list):
@@ -199,25 +207,16 @@ def build_global_pass0_glossary(
             if isinstance(item, tuple) and isinstance(item[0], dict):
                 target_chunk_objs.append(item[0])
 
-    if glossary_path is not None and glossary_path.exists() and not force:
+    loaded: dict[str, Any] | None = None
+    if glossary_path is not None and glossary_path.exists():
         loaded = ensure_glossary_schema(read_json(glossary_path))
-        if is_glossary_frozen_for_range(loaded, target_chunk_objs or None):
-            if glossary_packs is not None or extra_glossary_packs is not None:
-                before = json.dumps(loaded, sort_keys=True, ensure_ascii=False)
-                seed_glossary_from_packs(
-                    loaded,
-                    glossary_packs or (),
-                    extra_packs=extra_glossary_packs or (),
-                    project_root=project_root,
-                    user_config_dir=user_config_dir,
-                    hermetic=hermetic,
-                )
-                if json.dumps(loaded, sort_keys=True, ensure_ascii=False) != before:
-                    loaded["revision"] = int(loaded.get("revision") or 1) + 1
-                    ensure_glossary_schema(loaded)
-                    write_json(glossary_path, loaded)
-            return loaded
-        glossary_data = loaded
+        glossary_data = deepcopy(loaded)
+        preserved = {key: entry for key, entry in glossary_data["term_entries"].items()
+                     if entry.get("pack_locked") or _is_manual_job_entry(entry)}
+        glossary_data["term_entries"] = preserved
+        glossary_data["glossary"] = {key: entry["target"] for key, entry in preserved.items()
+                                      if entry.get("status", "confirmed") == "confirmed" and entry.get("target")}
+        glossary_data["term_conflicts"] = []
     else:
         glossary_data = ensure_glossary_schema(
             {
@@ -243,31 +242,86 @@ def build_global_pass0_glossary(
             project_root=project_root,
             user_config_dir=user_config_dir,
             hermetic=hermetic,
+            source_text=glossary_source_text(meta, [c for _, cues in chunk_pairs for c in cues]),
         )
+
+    build_identity = compute_pass0_build_identity(
+        chunk_pairs, target_chunks=target_chunk_objs, meta=meta,
+        model_identity=sanitize_llm_config_for_report(cfg), tone=asdict(tone) if tone else None,
+        glossary_data=glossary_data, recall_version=RECALL_STRATEGY_VERSION,
+        prompt_version=prompts.PASS0_PROMPT_VERSION, max_candidates=max_candidates,
+        batch_size=batch_size, from_chunk=from_chunk, to_chunk=to_chunk,
+    )
+    if not force and loaded is not None and is_glossary_frozen_for_range(
+        loaded, target_chunk_objs or None, build_identity=build_identity,
+    ):
+        from ..publish import build_publish_expression_table
+
+        if not build_publish_expression_table(loaded)["ambiguous_aliases"]:
+            return loaded
 
     eff_recall = recall_fn or recall_global_term_candidates
     candidates = eff_recall(chunk_pairs, glossary_data, max_candidates=max_candidates)
+    title = str(meta.get("title") or "")
+    title_entities = source_entities(title)
+    source_text = " ".join(str(c.get("text_en") or "") for _, cues in chunk_pairs for c in cues)
+    if re.fullmatch(r"[A-Z][\w.-]*(?:\s+(?:(?:with|of|for|and|the|to)\s+)?[A-Z][\w.-]*){1,4}", title) and title in source_text:
+        title_entities.append({"term": title, "kind": "proper_name"})
+    known_keys = {_norm_term_key(form) for key, entry in glossary_data["term_entries"].items()
+                  for form in (key, *entry.get("aliases", []))}
+    selected_by_key = {_norm_term_key(c["term"]): c for c in candidates}
+    for entity in reversed(title_entities):
+        key = _norm_term_key(entity["term"])
+        if key in known_keys:
+            continue
+        if key in selected_by_key:
+            selected_by_key[key]["signals"].insert(0, "title_seed")
+        else:
+            candidates.insert(0, {"term": entity["term"], "freq": 1, "signals": ["title_seed"],
+                                  "examples": [title], "protected": True, "kind": entity["kind"]})
+    for candidate in candidates:
+        candidate["candidate_id"] = sha256_obj(["candidate", _norm_term_key(candidate["term"])])
     chapters_txt = " | ".join(c["title"] for c in (meta.get("chapters") or [])[:25])
     desc = (meta.get("description") or "")[:800]
 
     batches: list[list[dict[str, Any]]] = []
-    eff_bs = max(1, int(batch_size))
+    params = resolve_stage_params(cfg, "glossary_pass0_global")
+    output_budget = stage_call_kwargs(cfg, "glossary_pass0_global", max(1, batch_size))["max_tokens"]
+    eff_bs = max(1, min(int(batch_size), params.max_batch_size or int(batch_size), output_budget // 180))
     if candidates:
-        for i in range(0, len(candidates), eff_bs):
-            batches.append(candidates[i : i + eff_bs])
-    batches = batches[:2]
+        current: list[dict[str, Any]] = []
+        input_chars = 0
+        for candidate in candidates:
+            size = len(json.dumps(candidate, ensure_ascii=False))
+            if size > 12000:
+                raise RuntimeError("Pass-0 candidate exceeds input budget")
+            if current and (len(current) >= eff_bs or input_chars + size > 12000):
+                batches.append(current)
+                current, input_chars = [], 0
+            current.append(candidate)
+            input_chars += size
+        if current:
+            batches.append(current)
 
     sys_prompt = prompts.build_pass0_glossary_system_prompt(tone)
-    any_changed = False
+    any_changed = bool(loaded or glossary_data["term_entries"])
     for b_idx, batch in enumerate(batches):
         existing_txt = _format_glossary_lines(glossary_data)
+        shared_evidence: dict[str, dict[str, Any]] = {}
+        for c in batch:
+            for evidence in c.get("evidence", []):
+                shared_evidence[evidence["evidence_id"]] = evidence
         cand_payload = [
             {
+                "candidate_id": c["candidate_id"],
                 "term": c["term"],
                 "freq": c["freq"],
                 "doc_freq": c.get("doc_freq", 1),
                 "signals": c["signals"],
-                "examples": c["examples"],
+                "evidence_ids": [e["evidence_id"] for e in c.get("evidence", [])],
+                **({"examples": c["examples"]} if not c.get("evidence") else {}),
+                "protected": bool(c.get("protected")),
+                "multiple_senses": bool(c.get("multiple_senses")),
             }
             for c in batch
         ]
@@ -281,7 +335,10 @@ def build_global_pass0_glossary(
             batch_index=b_idx,
             total_batches=len(batches),
             need_domain_style=need_domain_style,
+            evidence_payload=list(shared_evidence.values()),
         )
+        if len(prompt) > 24000:
+            raise RuntimeError("Pass-0 prompt exceeds input budget; no glossary was frozen")
 
         try:
             raw = invoke_llm_transport(
@@ -291,7 +348,7 @@ def build_global_pass0_glossary(
                 llm_config=cfg,
                 **stage_call_kwargs(cfg, "glossary_pass0_global", len(batch)),
                 tracker=tracker,
-                tier="tier1",
+                tier="tier2" if cfg is tier2_config else "tier1",
                 stage="glossary_pass0_global",
                 cue_count=len(batch),
             )
@@ -318,7 +375,11 @@ def build_global_pass0_glossary(
             )
 
         valid_actions = {"keep_with_note", "keep", "translate", "ignore"}
-        covered_keys: set[str] = set()
+        requested = {c["candidate_id"]: c for c in batch}
+        all_candidate_keys = {_canonical_phrase_key(c["term"]) for c in candidates}
+        existing_keys = {_canonical_phrase_key(form) for k, ent in glossary_data["term_entries"].items()
+                         for form in (k, *ent.get("aliases", []))}
+        covered_ids: set[str] = set()
         for d_idx, dec in enumerate(decisions):
             if not isinstance(dec, dict):
                 raise RuntimeError(
@@ -330,36 +391,53 @@ def build_global_pass0_glossary(
                 raise RuntimeError(
                     f"Pass-0 global glossary classification returned decision[{d_idx}] with missing/empty 'source' on batch {b_idx + 1}/{len(batches)}"
                 )
+            candidate_id = dec.get("candidate_id")
+            if not isinstance(candidate_id, str) or candidate_id not in requested or candidate_id in covered_ids:
+                raise RuntimeError(f"Pass-0 invalid/duplicate candidate_id on batch {b_idx + 1}/{len(batches)}")
+            candidate = requested[candidate_id]
+            if src_raw != candidate["term"]:
+                raise RuntimeError(f"Pass-0 candidate source mismatch on batch {b_idx + 1}/{len(batches)}")
+            covered_ids.add(candidate_id)
             act_raw = dec.get("action")
             act = act_raw.strip().lower() if isinstance(act_raw, str) else ""
             if act not in valid_actions:
                 raise RuntimeError(
                     f"Pass-0 global glossary classification returned invalid action {act_raw!r} for source {src_clean!r} on batch {b_idx + 1}/{len(batches)}"
                 )
+            if act != "ignore" and not isinstance(dec.get("target"), str):
+                raise RuntimeError("Pass-0 non-ignore decision requires a string target")
+            if act != "ignore" and not candidate.get("protected") and (len(src_clean.split()) > 4 or len(src_clean) > 48):
+                raise RuntimeError("Pass-0 decision exceeds supported term shape")
             if act == "translate" and not _clean_glossary_value(str(dec.get("target") or "")):
                 raise RuntimeError(
                     f"Pass-0 global glossary classification returned empty 'target' for translate decision {src_clean!r} on batch {b_idx + 1}/{len(batches)}"
                 )
-            names_for_dec = [src_clean]
-            if isinstance(dec.get("aliases"), list):
-                names_for_dec.extend(str(a).strip() for a in dec["aliases"] if isinstance(a, str) and a.strip())
-            for nm in names_for_dec:
-                nk = _norm_term_key(nm)
-                ck = _canonical_phrase_key(nm)
-                if nk:
-                    covered_keys.add(nk)
-                    if nk.endswith("s") and len(nk) > 4:
-                        covered_keys.add(nk[:-1])
-                    else:
-                        covered_keys.add(nk + "s")
-                if ck:
-                    covered_keys.add(ck)
+            if act in ("keep", "keep_with_note") and _norm_term_key(str(dec.get("target") or src_clean)) != _norm_term_key(src_clean):
+                raise RuntimeError("Pass-0 kept entity target must preserve source identity")
+            aliases = dec.get("aliases", [])
+            if not isinstance(aliases, list) or any(not isinstance(a, str) or not a.strip() for a in aliases):
+                raise RuntimeError("Pass-0 invalid aliases")
+            for alias in aliases:
+                if _canonical_phrase_key(alias) != _canonical_phrase_key(src_clean) and _canonical_phrase_key(alias) in (all_candidate_keys | existing_keys):
+                    raise RuntimeError("Pass-0 alias belongs to another candidate or confirmed entity")
+            if dec.get("strictness", "hard") not in ("hard", "soft"):
+                raise RuntimeError("Pass-0 invalid strictness")
+            if candidate.get("protected"):
+                if act == "translate" or (act in ("keep", "keep_with_note") and dec.get("target", src_clean) != src_clean):
+                    raise RuntimeError("Pass-0 protected identity must remain literal")
+                dec["protected"] = True
+                dec["kind"] = candidate.get("kind", "identifier")
+            if candidate.get("multiple_senses") and act != "ignore":
+                raise RuntimeError("Pass-0 multi-sense ordinary word cannot bind a global target")
+            if act == "translate":
+                dec["sense_note"] = True
+            if act != "ignore" and dec.get("status", "confirmed") != "confirmed":
+                raise RuntimeError("Pass-0 unresolved proposed decision cannot freeze")
 
         missing_cands = [
             str(c.get("term") or "")
             for c in batch
-            if _norm_term_key(str(c.get("term") or "")) not in covered_keys
-            and _canonical_phrase_key(str(c.get("term") or "")) not in covered_keys
+            if c["candidate_id"] not in covered_ids
         ]
         if missing_cands:
             raise RuntimeError(
@@ -396,8 +474,20 @@ def build_global_pass0_glossary(
 
     glossary_data["video_id"] = meta.get("video_id", glossary_data.get("video_id", ""))
     glossary_data["model"] = cfg.model
+    from ..publish import build_publish_expression_table
+
+    if build_publish_expression_table(glossary_data)["ambiguous_aliases"]:
+        raise RuntimeError("Pass-0 ambiguous aliases prevent freeze")
+    owners: dict[str, str] = {}
+    for source, entry in glossary_data["term_entries"].items():
+        for form in (source, *entry.get("aliases", [])):
+            key = _norm_term_key(form)
+            if key in owners and owners[key] != source:
+                raise RuntimeError("Pass-0 alias has multiple entity owners")
+            owners[key] = source
     glossary_data["scope"] = "global_pass0"
     glossary_data["frozen"] = True
+    glossary_data["build_identity"] = build_identity
     glossary_data["frozen_range"] = {
         "from_chunk": int(eff_from),
         "to_chunk": int(eff_to),
@@ -523,6 +613,7 @@ def extract_or_load_glossary(
                 project_root=project_root,
                 user_config_dir=user_config_dir,
                 hermetic=hermetic,
+                source_text=glossary_source_text(meta, sample_cues),
             )
             if json.dumps(loaded, sort_keys=True, ensure_ascii=False) != before:
                 loaded["revision"] = int(loaded.get("revision") or 1) + 1
@@ -559,6 +650,7 @@ def extract_or_load_glossary(
             project_root=project_root,
             user_config_dir=user_config_dir,
             hermetic=hermetic,
+            source_text=glossary_source_text(meta, sample_cues),
         )
         existing_lines = _format_glossary_lines(base_gd)
 

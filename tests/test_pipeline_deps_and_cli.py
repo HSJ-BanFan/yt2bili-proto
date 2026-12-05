@@ -757,10 +757,10 @@ def test_cli_glossary_promote_dry_run_terms_write_conflicts_and_json(tmp_path: P
     assert "Glossary Promotion Plan" in out_txt
 
 
-def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
+def test_pass0_custom_pack_and_profile_switch_verify_inputs_before_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Frozen Pass-0 glossary seeds new TOML/profile packs without re-running Pass-0 ASR and reuses on resume."""
+    """Pass-0 verifies synthetic source input, activates packs and reuses exact builds."""
     jobs_dir, job_dir, _meta, chunks = _make_job(tmp_path, "frozen_pack_job", num_chunks=2)
     cfg_path = tmp_path / "hermetic.toml"
     cfg_path.write_text("", encoding="utf-8")
@@ -798,7 +798,9 @@ def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
     def fake_prepare(jdir: Path, ch: dict, *, audio_only: bool = False, **kw) -> dict:
         if audio_only:
             pass0_prep_calls.append(ch["chunk_id"])
-        return _fake_prep_dict(jdir / "chunks" / ch["chunk_id"], ch)
+        prep = _fake_prep_dict(jdir / "chunks" / ch["chunk_id"], ch)
+        prep["cues"][0]["text_en"] += " RenderGraph."
+        return prep
 
     def fake_execute(jdir: Path, ch: dict, *, prep: dict, **kw) -> dict:
         exec_calls.append(ch["chunk_id"])
@@ -816,8 +818,17 @@ def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
             and completed_fps[cid] == expected_glossary_fingerprint
         )
 
+    class OfflineTransport:
+        def complete(self, prompt, **kwargs):
+            requested = json.loads(prompt.split("全片候选词：\n", 1)[1])
+            return json.dumps({"decisions": [{"candidate_id": c["candidate_id"], "source": c["term"],
+                                              "action": "ignore"} for c in requested]})
+
+    from yt2bili_proto.translation.tier1 import build_global_pass0_glossary
+
     deps = PipelineDependencies(
         log=lambda _msg: None,
+        build_global_pass0_glossary=lambda *a, **k: build_global_pass0_glossary(*a, **k, llm_client=OfflineTransport()),
         resolve_cli_llm_configs=lambda _a: (LLMConfig(model="demo"), None, LLMConfig(model="fb")),
         resolve_job_bgm_mode=lambda *a, **k: "none",
         prepare_chunk_stage=fake_prepare,
@@ -838,7 +849,7 @@ def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
     )
     out1 = chunk_flow.cmd_run_all(args_custom, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
     assert out1["ok"] is True
-    assert pass0_prep_calls == []
+    assert pass0_prep_calls == ["chunk_000", "chunk_001"]
     assert out1["glossary_pass0"]["ran"] is True
     assert out1["glossary_pass0"]["reused_frozen"] is False
     seeded_gd = json.loads((job_dir / "glossary.json").read_text(encoding="utf-8"))
@@ -858,12 +869,12 @@ def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
         deps=deps,
     )
     assert prelim_resume.missing_extra_packs == ()
-    assert prelim_resume.existing_frozen_covers is True
+    assert prelim_resume.existing_frozen_covers is False
 
     exec_calls.clear()
     out2 = chunk_flow.cmd_run_all(args_custom, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
     assert out2["ok"] is True
-    assert pass0_prep_calls == []
+    assert pass0_prep_calls == ["chunk_000", "chunk_001"] * 2
     assert out2["glossary_pass0"]["ran"] is False
     assert out2["glossary_pass0"]["reused_frozen"] is True
     assert out2["skipped"] == 2
@@ -896,7 +907,7 @@ def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
     )
     out3 = chunk_flow.cmd_run_all(args_gaming, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
     assert out3["ok"] is True
-    assert pass0_prep_calls == []
+    assert pass0_prep_calls == ["chunk_000", "chunk_001"] * 3
     assert out3["glossary_pass0"]["ran"] is True
     assert out3["glossary_pass0"]["reused_frozen"] is False
     switched_gd = json.loads((job_dir / "glossary.json").read_text(encoding="utf-8"))
@@ -907,7 +918,7 @@ def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
     exec_calls.clear()
     out4 = chunk_flow.cmd_run_all(args_gaming, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
     assert out4["ok"] is True
-    assert pass0_prep_calls == []
+    assert pass0_prep_calls == ["chunk_000", "chunk_001"] * 4
     assert out4["glossary_pass0"]["ran"] is False
     assert out4["glossary_pass0"]["reused_frozen"] is True
     assert out4["skipped"] == 2
