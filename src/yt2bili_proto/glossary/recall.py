@@ -7,6 +7,8 @@ import unicodedata
 from collections import Counter
 from typing import Any
 
+from ..utils import sha256_obj
+from .matcher import _compile_phrase_matcher, source_entities
 from .schema import (
     GENERIC_CONCEPT_TARGETS,
     _clamp_term_note,
@@ -18,6 +20,78 @@ from .schema import (
     _strip_edge_punct,
     ensure_glossary_schema,
 )
+
+RECALL_STRATEGY_VERSION = 2
+
+
+def _sentence_records(chunk_pairs: list[tuple[str, list[dict[str, Any]]]]) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for chunk_id, cues in chunk_pairs:
+        groups: list[list[dict[str, Any]]] = []
+        for cue in cues:
+            if (groups and cue.get("sentence_id") is not None
+                    and groups[-1][0].get("sentence_id") == cue["sentence_id"]):
+                groups[-1].append(cue)
+            else:
+                groups.append([cue])
+        for group in groups:
+            text = " ".join(str(c.get("text_en") or "") for c in group).strip()
+            records.append({"text": text, "chunk_id": chunk_id,
+                            "sentence_id": group[0].get("sentence_id", group[0].get("id")),
+                            "evidence_id": sha256_obj([chunk_id, group[0].get("sentence_id"), text])[:20]})
+    return records
+
+
+def _complete_recall(
+    scored: list[dict[str, Any]], chunk_pairs: list[tuple[str, list[dict[str, Any]]]],
+    existing_keys: set[str], max_candidates: int,
+) -> list[dict[str, Any]]:
+    records = _sentence_records(chunk_pairs)
+    protected: dict[str, dict[str, Any]] = {}
+    for record in records:
+        for entity in source_entities(record["text"]):
+            term = entity["term"]
+            key = _norm_term_key(term)
+            if key not in existing_keys:
+                protected.setdefault(key, {"term": term, "key": key, "freq": 1, "score": 0,
+                                           "signals": ["protected_identity"], "protected": True,
+                                           "kind": entity["kind"]})
+    selected = [*protected.values(),
+                *[c for c in scored if _norm_term_key(c["term"]) not in protected][:max(0, max_candidates)]]
+    for candidate in selected:
+        term = candidate["term"]
+        matcher = _compile_phrase_matcher(term)
+        hits: list[dict[str, Any]] = []
+        for record in records:
+            match = matcher.search(record["text"])
+            if not match:
+                continue
+            before = record["text"][max(0, match.start() - 80):match.start()]
+            after = record["text"][match.end():match.end() + 80]
+            definition = bool(
+                re.search(r"\b(?:define|defines|definition of|called|named|term|word)\s+[`\"']?$", before, re.I)
+                or re.match(r"\s+(?:means|refers to|is defined as)\b", after, re.I))
+            start = max(0, ((match.start() - 90) // 120) * 120) if len(record["text"]) > 240 else 0
+            end = max(match.end(), min(len(record["text"]), start + 240))
+            excerpt = record["text"][start:end]
+            hits.append({**record, "text": excerpt, "definition": definition,
+                         "evidence_id": sha256_obj([record["evidence_id"], excerpt])[:20]})
+        hits.sort(key=lambda hit: not hit["definition"])
+        chosen = hits[:1]
+        if chosen:
+            second = next((hit for hit in reversed(hits) if hit["chunk_id"] != chosen[0]["chunk_id"]), None)
+            if second is None:
+                second = next((hit for hit in reversed(hits) if hit["evidence_id"] != chosen[0]["evidence_id"]), None)
+            if second:
+                chosen.append(second)
+        candidate["examples"] = [hit["text"] for hit in chosen]
+        candidate["evidence"] = chosen
+        candidate["candidate_id"] = sha256_obj(["candidate", _norm_term_key(term)])
+        if _canonical_sing_word(term) == "comment" and not candidate.get("protected"):
+            texts = " ".join(hit["text"] for hit in hits).lower()
+            candidate["multiple_senses"] = bool(
+                re.search(r"\bcode\s+comments?\b", texts) and re.search(r"\breview\s+comments?\b", texts))
+    return selected
 
 _TERM_RECALL_STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "then", "else", "when", "while", "where", "which",
@@ -131,7 +205,7 @@ def _collect_cue_term_signals(
         arr = examples_by_key.setdefault(key, [])
         clean_s = sent.strip()
         if clean_s and clean_s not in arr and len(arr) < 3:
-            arr.append(clean_s[:160])
+            arr.append(clean_s)
 
     token_re = re.compile(r"[A-Za-z][A-Za-z0-9_.\-']*")
     for cue in cues:
@@ -285,7 +359,8 @@ def recall_chunk_term_candidates(
         if not (cnt >= 3 or d_cnt >= 1 or (is_file_or_ident and c_cnt >= 1) or c_cnt >= 2):
             continue
         standalone_est = max(0, cnt - phrase_freq_by_word.get(uk, 0))
-        if phrase_freq_by_word.get(uk, 0) >= 2 and standalone_est < 2 and d_cnt == 0 and not is_file_or_ident:
+        multi_sense = uk == "comment" and "code comment" in ngram_counts and "review comment" in ngram_counts
+        if phrase_freq_by_word.get(uk, 0) >= 2 and standalone_est < 2 and d_cnt == 0 and not is_file_or_ident and not multi_sense:
             continue
         signals = [f"freq={max(cnt, c_cnt)}"]
         if d_cnt > 0:
@@ -306,7 +381,7 @@ def recall_chunk_term_candidates(
         seen_out.add(uk)
 
     scored.sort(key=lambda x: (-x["score"], -x["freq"], x["term"]))
-    return scored[:max_candidates]
+    return _complete_recall(scored, [("chunk", cues)], existing_keys, max_candidates)
 
 
 def _normalize_chunks_cues_input(
@@ -457,7 +532,8 @@ def recall_global_term_candidates(
         ):
             continue
         standalone_est = max(0, tot - phrase_freq_by_word.get(uk, 0))
-        if phrase_freq_by_word.get(uk, 0) >= 2 and standalone_est < 2 and d_cnt == 0 and not is_file_or_ident:
+        multi_sense = uk == "comment" and "code comment" in ng_total and "review comment" in ng_total
+        if phrase_freq_by_word.get(uk, 0) >= 2 and standalone_est < 2 and d_cnt == 0 and not is_file_or_ident and not multi_sense:
             continue
         eff_tot = max(tot, c_cnt)
         signals = [f"freq={eff_tot}", f"chunks={df}", f"burst={burst}"]
@@ -481,7 +557,7 @@ def recall_global_term_candidates(
         seen_out.add(uk)
 
     scored.sort(key=lambda x: (-x["score"], -x["doc_freq"], -x["freq"], x["term"]))
-    return scored[:max_candidates]
+    return _complete_recall(scored, chunk_pairs, existing_keys, max_candidates)
 
 
 def _apply_term_classification_decisions(
@@ -515,7 +591,7 @@ def _apply_term_classification_decisions(
         if action not in ("keep_with_note", "keep", "translate"):
             continue
         src = re.sub(r"\s+", " ", _strip_edge_punct(str(dec.get("source") or "")))
-        if not src or len(src.split()) > 4 or len(src) > 48:
+        if not src or (not dec.get("protected") and (len(src.split()) > 4 or len(src) > 48)):
             continue
         src_words = src.split()
         if len(src_words) >= 2 and src_words[0].lower() in _META_PREFIX_WORDS:
@@ -542,7 +618,7 @@ def _apply_term_classification_decisions(
                 tgt = GENERIC_CONCEPT_TARGETS[src_key]
 
         note = _clamp_term_note(str(dec.get("note") or ""))
-        if action != "keep_with_note":
+        if action != "keep_with_note" and not dec.get("sense_note"):
             note = ""
 
         status = str(dec.get("status") or "confirmed").strip().lower()

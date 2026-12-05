@@ -475,8 +475,9 @@ def test_frozen_pass0_glossary_persists_newly_seeded_packs_to_disk(tmp_path: Pat
     assert transport.calls == []
     persisted = json.loads(gpath.read_text(encoding="utf-8"))
     assert persisted["glossary"]["TileMapLayer"] == "TileMapLayer"
-    assert persisted["glossary"]["shader"] == "着色器"
-    assert persisted["glossary"]["coyote time"] == "土狼时间"
+    assert "shader" not in persisted["glossary"]
+    assert "coyote time" not in persisted["glossary"]
+    assert persisted["build_identity"]
     assert persisted["revision"] == 2
     assert persisted["glossary_packs"] == ["base", "gamedev_godot"]
     assert compute_glossary_fingerprint(persisted) == compute_glossary_fingerprint(loaded)
@@ -514,6 +515,7 @@ def test_all_ten_llm_stages_send_chinese_system_prompt_and_pure_data_user_prompt
                     "decisions": [
                         {
                             "source": "TileMapLayer",
+                            "candidate_id": json.loads(_prompt.split("全片候选词：\n", 1)[1])[0]["candidate_id"],
                             "action": "keep_with_note",
                             "strictness": "hard",
                             "target": "TileMapLayer",

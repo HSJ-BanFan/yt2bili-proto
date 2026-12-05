@@ -88,12 +88,8 @@ def resolve_pass0_prelim_state(
             and name not in existing_packs
         )
     )
-    existing_frozen_covers = (
-        existing_gd is not None
-        and d.is_glossary_frozen_for_range(existing_gd, target_chunks)
-        and not force_glossary
-        and not missing_extra_packs
-    )
+    # Range metadata alone cannot certify current ASR, model, tone and pack inputs.
+    existing_frozen_covers = False
 
     if use_global_pass0 and existing_frozen_covers:
         prelim_fp: str | None = prev_glossary_fp
@@ -176,102 +172,51 @@ def run_pass0_global_blueprint(
             skip_flags,
         )
 
-    if prelim.existing_frozen_covers and prelim.existing_gd is not None:
-        pass0_active = True
-        active_glossary_fp = prelim.prev_glossary_fp
-        d.log(
-            f"[Pass-0] Reusing frozen global glossary ({len(prelim.existing_gd.get('glossary') or {})} terms, "
-            f"scope={prelim.existing_gd.get('scope')}, fp={active_glossary_fp})"
-        )
-        pass0_summary = {
-            "ran": False,
-            "reused_frozen": True,
-            "scope": prelim.existing_gd.get("scope"),
-            "frozen": bool(prelim.existing_gd.get("frozen")),
-            "term_count": len(prelim.existing_gd.get("glossary") or {}),
-            "frozen_range": prelim.existing_gd.get("frozen_range"),
-            "glossary_fingerprint": active_glossary_fp,
-        }
-        return (
-            prepped_by_pos,
-            pass0_summary,
-            pass0_active,
-            active_glossary_fp,
-            effective_bgm_mode_override,
-            skip_flags,
-        )
-
-    if not (any_pending or args.force_glossary or prelim.missing_extra_packs):
-        return (
-            prepped_by_pos,
-            pass0_summary,
-            pass0_active,
-            active_glossary_fp,
-            effective_bgm_mode_override,
-            skip_flags,
-        )
-
-    frozen_pack_seed_only = (
-        prelim.existing_gd is not None
-        and d.is_glossary_frozen_for_range(prelim.existing_gd, target_chunks)
-        and not args.force_glossary
-        and bool(prelim.missing_extra_packs)
+    d.log(
+        f"[Pass-0 Phase 1/2] Preparing audio-first slice & local ASR across {len(target_chunks)} target chunk(s) "
+        f"(chunks {start}..{end}) ..."
     )
+    pass0_cues_by_pos: dict[int, list[dict[str, Any]]] = {}
+    for pos, ch in enumerate(target_chunks):
+        prep_p0 = prepare_chunk_fn(
+            job_dir,
+            ch,
+            meta=meta,
+            asr_engine=args.asr_engine,
+            asr_model=args.asr_model,
+            asr_device=args.asr_device,
+            diarizer=getattr(args, "diarizer", None),
+            max_height=args.max_height,
+            detect_scene_cuts=not args.no_scene_detect,
+            force_glossary=bool(args.force_glossary),
+            full_source_path=full_source_path,
+            audio_only=True,
+        )
+        pass0_cues_by_pos[pos] = prep_p0["cues"]
+        if not prep_p0.get("audio_only", False):
+            prepped_by_pos[pos] = prep_p0
 
-    if frozen_pack_seed_only:
-        d.log(
-            f"[Pass-0] Seeding missing Glossary Pack(s) {list(prelim.missing_extra_packs)} "
-            f"into frozen glossary.json without re-running ASR ..."
+    if audio_consistency == "global" and effective_bgm_mode_override is None:
+        mode_after_p0 = d.resolve_job_bgm_mode(
+            job_dir,
+            bgm_mode=requested_bgm_mode,
+            audio_consistency=audio_consistency,
+            full_source_path=full_source_path
+            or (Path(meta["source"]) if meta.get("source_type") == "local" else None),
         )
-        pass0_chunks_input: list[tuple[dict[str, Any], list[dict[str, Any]]]] = [
-            (ch, []) for ch in target_chunks
-        ]
-    else:
-        d.log(
-            f"[Pass-0 Phase 1/2] Preparing audio-first slice & local ASR across {len(target_chunks)} target chunk(s) "
-            f"(chunks {start}..{end}) ..."
-        )
-        pass0_cues_by_pos: dict[int, list[dict[str, Any]]] = {}
-        for pos, ch in enumerate(target_chunks):
-            prep_p0 = prepare_chunk_fn(
-                job_dir,
-                ch,
-                meta=meta,
-                asr_engine=args.asr_engine,
-                asr_model=args.asr_model,
-                asr_device=args.asr_device,
-                diarizer=getattr(args, "diarizer", None),
-                max_height=args.max_height,
-                detect_scene_cuts=not args.no_scene_detect,
-                force_glossary=bool(args.force_glossary),
-                full_source_path=full_source_path,
-                audio_only=True,
+        if (job_dir / "bgm_decision.json").exists():
+            effective_bgm_mode_override = (
+                "none"
+                if (mode_after_p0 == "duck-original" and audio_cfg.orig_weight <= 0)
+                else mode_after_p0
             )
-            pass0_cues_by_pos[pos] = prep_p0["cues"]
-            if not prep_p0.get("audio_only", False):
-                prepped_by_pos[pos] = prep_p0
 
-        if audio_consistency == "global" and effective_bgm_mode_override is None:
-            mode_after_p0 = d.resolve_job_bgm_mode(
-                job_dir,
-                bgm_mode=requested_bgm_mode,
-                audio_consistency=audio_consistency,
-                full_source_path=full_source_path
-                or (Path(meta["source"]) if meta.get("source_type") == "local" else None),
-            )
-            if (job_dir / "bgm_decision.json").exists():
-                effective_bgm_mode_override = (
-                    "none"
-                    if (mode_after_p0 == "duck-original" and audio_cfg.orig_weight <= 0)
-                    else mode_after_p0
-                )
-
-        d.log(
-            "[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ..."
-        )
-        pass0_chunks_input = [
-            (ch, pass0_cues_by_pos[pos]) for pos, ch in enumerate(target_chunks)
-        ]
+    d.log(
+        "[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ..."
+    )
+    pass0_chunks_input = [
+        (ch, pass0_cues_by_pos[pos]) for pos, ch in enumerate(target_chunks)
+    ]
 
     pass0_tracker = LLMCallTracker()
     tone_kwargs = (
@@ -293,6 +238,7 @@ def run_pass0_global_blueprint(
         glossary_path=prelim.glossary_path,
         force=bool(args.force_glossary),
         llm_config=llm_cfg,
+        **_supported_kwargs(d.build_global_pass0_glossary, {"tier2_config": tier2_cfg}),
         tracker=pass0_tracker,
         from_chunk=start,
         to_chunk=end,
@@ -306,9 +252,14 @@ def run_pass0_global_blueprint(
         f"[Pass-0] Froze glossary.json ({len(pass0_gd.get('glossary') or {})} terms, "
         f"scope={pass0_gd.get('scope')}, fp={active_glossary_fp}, calls={pass0_usage['total_calls']})"
     )
+    reused_frozen = bool(
+        not args.force_glossary and prelim.existing_gd
+        and prelim.existing_gd.get("build_identity")
+        and prelim.existing_gd["build_identity"] == pass0_gd.get("build_identity")
+    )
     pass0_summary = {
-        "ran": True,
-        "reused_frozen": False,
+        "ran": not reused_frozen,
+        "reused_frozen": reused_frozen,
         "scope": pass0_gd.get("scope"),
         "frozen": bool(pass0_gd.get("frozen")),
         "term_count": len(pass0_gd.get("glossary") or {}),

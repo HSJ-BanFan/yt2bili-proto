@@ -37,7 +37,7 @@ _PROTOCOL_SUPPORTED_LEVELS: dict[str, tuple[str, ...]] = {
 _ROLE_STAGES: dict[str, tuple[str, ...]] = {
     "tier1": ("glossary", "glossary_pass0_global", "enrich_glossary", "translate_block",
               "translate_fallback_single", "reflect_polish", "tier1_term_repair"),
-    "tier2": ("batch_surgical_rewrite", "batch_group_rewrite"),
+    "tier2": ("glossary_pass0_global", "batch_surgical_rewrite", "batch_group_rewrite"),
     "fallback": ("timing_fallback",),
 }
 _EXTRA_BODY_THINKING_KEYS = {"reasoning_effort", "reasoning", "thinking"}

@@ -20,6 +20,43 @@ _LITERAL_SPAN_RE = re.compile(
     r"|[A-Za-z][A-Za-z0-9_]*\.[A-Za-z0-9]+|[A-Za-z][A-Za-z0-9_]*\(\))(?![A-Za-z0-9_])"
 )
 
+_SOURCE_LITERAL_RE = re.compile(
+    r"(?<![\w])(?:[A-Za-z]:[\\/]|/|(?:[A-Za-z0-9_.-]+[\\/])+)[A-Za-z0-9_.\\/-]+"
+    r"|(?<![\w])(?:[A-Za-z][\w.-]*\.(?:md|json|ts|tsx|js|jsx|py|yaml|yml|toml|sql|sh|html|css|txt|csv)"
+    r"|[a-z]+_[a-z0-9_]+|[a-z]+[A-Z][A-Za-z0-9_]*|[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+|[A-Za-z][\w]*\(\))(?![\w])"
+    r"|(?<![\w])\w[\w.-]*\s+--[\w-]+(?:[ =][\w./-]+)?"
+)
+_NAMED_ENTITY_RE = re.compile(
+    r"\b(?:(?i:skill|tool|command|product|project|plugin|file)\s+(?:(?:is\s+)?(?:called|named)\s+|name\s+is\s+)|(?:called|named)\s+)"
+    r"(?:[`\"']([^`\"'\n]+)[`\"']|([A-Z][\w.-]*(?:\s+(?:(?:with|of|for|and|the|to)\s+)?[A-Z][\w.-]*){1,5}))"
+)
+_COMMAND_CONTEXT_RE = re.compile(
+    r"\b(?i:run|execute|command|symbol|identifier|variable|function|class)\s+(?:the\s+command\s+)?[`\"']([^`\"'\n]+)[`\"']"
+)
+
+
+def source_entities(text: str) -> list[dict[str, Any]]:
+    """Literal identities and full names with explicit naming evidence."""
+    entities = [{"term": m.group().rstrip(".,;:!?"), "span": m.span(), "kind": "identifier"}
+                for m in _SOURCE_LITERAL_RE.finditer(text)]
+    for m in _NAMED_ENTITY_RE.finditer(text):
+        group = 1 if m.group(1) else 2
+        term = m.group(group).rstrip(".,;:!?")
+        entities.append({"term": term, "span": (m.start(group), m.start(group) + len(term)), "kind": "proper_name"})
+    for m in _COMMAND_CONTEXT_RE.finditer(text):
+        entities.append({"term": m.group(1), "span": m.span(1), "kind": "identifier"})
+    claimed: list[dict[str, Any]] = []
+    for entity in sorted(entities, key=lambda ent: len(ent["term"]), reverse=True):
+        start, end = entity["span"]
+        if not any(start < e["span"][1] and end > e["span"][0] for e in claimed):
+            claimed.append(entity)
+    return sorted(claimed, key=lambda ent: ent["span"][0])
+
+
+def literal_identity_present(identity: str, text: str, *, ignore_case: bool = False) -> bool:
+    return bool(re.search(r"(?<![A-Za-z0-9_./\\-])" + re.escape(identity)
+                          + r"(?![A-Za-z0-9_./\\-])", text, re.I if ignore_case else 0))
+
 
 def literal_text_spans(text: str) -> list[tuple[int, int]]:
     """Spans of literal code/paths/commands, excluded from prose term lint/alignment."""
@@ -95,7 +132,7 @@ def match_terms_in_text(
     candidates.sort(key=lambda pair: (len(pair[0].split()), len(pair[0])), reverse=True)
 
     claimed_spans: list[tuple[int, int]] = []
-    literal_spans = literal_text_spans(norm_text)
+    literal_spans = [*literal_text_spans(norm_text), *(e["span"] for e in source_entities(norm_text))]
 
     def _overlaps(a: int, b: int) -> bool:
         for s, e in claimed_spans:

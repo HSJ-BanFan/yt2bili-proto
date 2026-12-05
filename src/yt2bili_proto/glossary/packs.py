@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import tomllib
 from collections.abc import Sequence
@@ -45,7 +46,7 @@ class GlossaryPack:
 
 
 _BUILTIN_GLOSSARIES_DIR = Path(__file__).resolve().parents[3] / "glossaries"
-_ALLOWED_TOP_KEYS = frozenset({"name", "version", "description", "keep", "keep_with_note", "translate"})
+_ALLOWED_TOP_KEYS = frozenset({"name", "version", "description", "keep", "keep_named", "keep_with_note", "translate"})
 _ALLOWED_KEEP_NOTE_KEYS = frozenset({"target", "note", "aliases", "kind"})
 _ALLOWED_TRANSLATE_KEYS = frozenset({"target", "strictness", "aliases", "zh_aliases", "kind"})
 
@@ -146,6 +147,16 @@ def _parse_pack_dict(raw: dict[str, Any], *, source_path: str | None = None) -> 
         )
 
     # 3. translate
+    raw_named = raw.get("keep_named", {})
+    if not isinstance(raw_named, dict):
+        raise GlossaryPackError("pack.keep_named: expected a TOML table")
+    for raw_src, spec in raw_named.items():
+        src = _expect_str(raw_src, "pack.keep_named.<source>")
+        if not isinstance(spec, dict) or set(spec) - {"aliases"}:
+            raise GlossaryPackError(f"pack.keep_named.{src}: expected aliases table")
+        aliases = _expect_str_list(spec.get("aliases", ()), f"pack.keep_named.{src}.aliases")
+        _register(GlossaryPackEntry(src, src, "keep", "hard", aliases=aliases), "keep_named")
+
     raw_trans = raw.get("translate", {})
     if not isinstance(raw_trans, dict):
         raise GlossaryPackError("pack.translate: expected a TOML table")
@@ -242,6 +253,19 @@ def resolve_glossary_pack(
         candidate = directory / f"{pack_ref}.toml"
         if candidate.exists():
             return load_glossary_pack(candidate)
+    if pack_ref == "ai_coding":
+        return _parse_pack_dict({
+            "name": "ai_coding",
+            "keep_named": {
+                "Claude Code": {"aliases": ["clawed code"]},
+                "VS Code": {"aliases": ["Visual Studio Code"]},
+            },
+            "translate": {
+                "code": {"target": "代码", "strictness": "hard"},
+                "code comments": {"target": "代码注释", "strictness": "hard"},
+                "review comments": {"target": "评审意见", "strictness": "hard"},
+            },
+        })
     raise GlossaryPackError(f"Glossary Pack not found: {pack_ref}")
 
 
@@ -293,15 +317,13 @@ def _is_manual_job_entry(ent: dict[str, Any]) -> bool:
     """Identify confirmed human/manual entries on a Job Glossary (highest merge precedence)."""
     if str(ent.get("status") or "confirmed") != "confirmed":
         return False
+    origin = str(ent.get("origin") or "").strip().lower()
+    if origin in ("manual", "human") or bool(ent.get("human_locked") or ent.get("manual_override")):
+        return True
     if bool(ent.get("pack_locked", False)):
         return False
-    origin = str(ent.get("origin") or "").strip().lower()
-    if origin in ("manual", "human"):
-        return True
     if origin == "llm" or origin.startswith("pack:"):
         return False
-    if bool(ent.get("human_locked") or ent.get("manual_override")):
-        return True
     first_chunk = str(ent.get("first_chunk") or "").strip().lower()
     if first_chunk in ("pass0", "initial", "pack") or first_chunk.startswith("chunk_"):
         return False
@@ -370,6 +392,7 @@ def seed_glossary_from_packs(
     user_config_dir: Path | None = None,
     hermetic: bool = False,
     include_base: bool = True,
+    source_text: str | None = None,
 ) -> dict[str, Any]:
     """Merge Glossary Packs into a Job Glossary honoring 5-layer precedence:
     Confirmed Job manual entries > local.toml (non-hermetic) > extra CLI/Profile domain packs
@@ -393,6 +416,11 @@ def seed_glossary_from_packs(
 
     changed = False
     for pack_name, p_ent in layered_entries:
+        if source_text is not None:
+            from .matcher import _compile_phrase_matcher
+
+            if not any(_compile_phrase_matcher(form).search(source_text) for form in (p_ent.source, *p_ent.aliases)):
+                continue
         k_norm = _norm_term_key(p_ent.source)
         cur_ent_key = existing_ent_by_norm.get(k_norm)
         if cur_ent_key is not None:
@@ -436,3 +464,9 @@ def seed_glossary_from_packs(
     if changed:
         ensure_glossary_schema(gd)
     return gd
+
+
+def glossary_source_text(meta: dict[str, Any], cues: Sequence[dict[str, Any]]) -> str:
+    """Activation evidence excludes job paths and configuration field names."""
+    content = {key: meta.get(key) for key in ("title", "uploader", "description", "chapters", "tags")}
+    return "\n".join([json.dumps(content, ensure_ascii=False), *(str(c.get("text_en") or "") for c in cues)])
