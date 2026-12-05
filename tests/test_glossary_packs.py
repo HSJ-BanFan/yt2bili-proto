@@ -69,7 +69,8 @@ def test_builtin_packs_load_and_have_zero_private_leftovers() -> None:
     assert names == ["ai_coding", "base", "gamedev_godot", "gaming_acg"]
 
     packs = {name: resolve_glossary_pack(name, project_root=ROOT / "__nonexistent__", user_config_dir=ROOT / "__user__") for name in names}
-    assert {"AI", "API", "CLI", "LLM", "FPS"}.issubset(base_keep_acronyms())
+    assert {"AI", "API", "CLI", "LLM"}.issubset(base_keep_acronyms())
+    assert not {"UI", "UX", "URL", "OS", "DB", "FPS", "QA"} & base_keep_acronyms()
     assert {"youtube", "bilibili", "github", "python", "typescript"}.issubset(base_keep_terms())
 
     godot_sources = {ent.source: ent for ent in packs["gamedev_godot"].entries}

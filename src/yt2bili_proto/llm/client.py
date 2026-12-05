@@ -117,6 +117,7 @@ class LLMTransport(Protocol):
         temperature: float | None = None,
         max_tokens: int | None = None,
         retries: int | None = None,
+        timeout: float | None = None,
         retry_on_timeout: bool = True,
         tracker: LLMCallTracker | None = None,
         tier: str = "tier1",
@@ -138,6 +139,7 @@ class UrllibLLMClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         retries: int | None = None,
+        timeout: float | None = None,
         retry_on_timeout: bool = True,
         tracker: LLMCallTracker | None = None,
         tier: str = "tier1",
@@ -155,6 +157,7 @@ class UrllibLLMClient:
         temperature = temperature if temperature is not None else params["temperature"]
         max_tokens = max_tokens if max_tokens is not None else params["max_tokens"]
         retries = retries if retries is not None else params["retries"]
+        timeout = timeout if timeout is not None else params["timeout"]
         validate_extra_body(cfg.extra_body)
         thinking_payload = resolve_thinking_payload(cfg, stage)
 
@@ -184,7 +187,7 @@ class UrllibLLMClient:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             try:
                 req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-                with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     choice = data["choices"][0]
                     finish_reason = str(choice.get("finish_reason") or "").strip().lower()
@@ -298,6 +301,7 @@ def call_llm_api(
     temperature: float | None = None,
     max_tokens: int | None = None,
     retries: int | None = None,
+    timeout: float | None = None,
     retry_on_timeout: bool = True,
     tracker: LLMCallTracker | None = None,
     tier: str = "tier1",
@@ -313,6 +317,7 @@ def call_llm_api(
         max_tokens=max_tokens,
         retries=retries,
         retry_on_timeout=retry_on_timeout,
+        timeout=timeout,
         tracker=tracker,
         tier=tier,
         stage=stage,

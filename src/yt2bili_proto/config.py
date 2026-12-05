@@ -144,6 +144,7 @@ class StageLLMParams:
     max_cues_per_batch: int | None = None
     thinking_level: str | None = None
     max_concurrency: int | None = None
+    timeout: float | None = None
 
 
 @dataclass(frozen=True)
@@ -151,7 +152,6 @@ class RoleConfig(StageLLMParams):
     base_url: str | None = None
     model: str | None = None
     api_key_env: str | None = None
-    timeout: float | None = None
     supports_temperature: bool | None = None
     enable_thinking_false: bool | None = None
     thinking_protocol: str | None = None
@@ -215,7 +215,7 @@ STAGE_DEFAULTS = {
     "glossary": StageLLMParams(max_tokens=1400, temperature=0.1, retries=3),
     "glossary_pass0_global": StageLLMParams(max_tokens=2600, temperature=0.1, retries=2),
     "tier1_term_repair": StageLLMParams(
-        max_tokens=480, max_tokens_per_cue=180, temperature=0.1, retries=1,
+        max_tokens=480, max_tokens_per_cue=180, temperature=0.1, retries=1, timeout=18.0,
     ),
     "enrich_glossary": StageLLMParams(max_tokens=1600, temperature=0.1, retries=2),
     "translate_block": StageLLMParams(
@@ -776,7 +776,7 @@ def _resolve_role(
     else:
         key = (inherited_key or "") if role == "tier2" else ""
     is_index = _is_index_endpoint(url)
-    params = {f.name: pick(f.name) for f in fields(StageLLMParams)}
+    params = {f.name: pick(f.name) for f in fields(StageLLMParams) if f.name != "timeout"}
     role_stages = _ROLE_STAGES[role]
     if filter_role_stages:
         stages = {name: stage_params for name, stage_params in app.stages.items() if name in role_stages}
@@ -896,6 +896,8 @@ def resolve_stage_params(cfg: LLMConfig, stage: str, cue_count: int = 1) -> Stag
     for source in (cfg, cfg.stage_overrides.get(canonical, StageLLMParams())):
         for name in values:
             value = getattr(source, name)
+            if name == "timeout" and source is cfg and values[name] is not None:
+                continue
             if value is not None:
                 values[name] = value
     return StageLLMParams(**values)
@@ -908,7 +910,7 @@ def stage_call_kwargs(cfg: LLMConfig, stage: str, cue_count: int = 1) -> dict[st
         budget = max(budget, cue_count * params.max_tokens_per_cue + (params.max_tokens_offset or 0))
     if params.max_tokens_cap is not None:
         budget = min(budget, params.max_tokens_cap)
-    return dict(max_tokens=budget, temperature=params.temperature, retries=params.retries)
+    return dict(max_tokens=budget, temperature=params.temperature, retries=params.retries, timeout=params.timeout)
 
 
 def sanitize_llm_config_for_report(cfg: LLMConfig) -> dict[str, Any]:

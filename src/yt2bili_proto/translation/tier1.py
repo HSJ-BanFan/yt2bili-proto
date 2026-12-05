@@ -814,6 +814,7 @@ def repair_tier1_group_terminology(
     next_neighbor: tuple[str, str] | None = None,
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
+    tier: str = "tier1",
 ) -> dict[str, Any]:
     """Run one lightweight targeted single-group pre-TTS repair for terminology, coherence, or gross length blowups."""
     gid = _cue_group_id(group[0])
@@ -825,6 +826,8 @@ def repair_tier1_group_terminology(
     payload_cues: list[dict[str, Any]] = []
     for cid, en_c, cur_zh in zip(cue_ids, g_en, g_zh):
         item: dict[str, Any] = {"id": cid, "en": en_c, "zh_bad": cur_zh}
+        if tier == "tier2":
+            item["original_target"] = cur_zh
         if use_duration_budget and cid in budgets:
             lo_s, hi_s = budgets[cid]
             item["syl"] = f"{lo_s}-{hi_s}"
@@ -845,6 +848,8 @@ def repair_tier1_group_terminology(
         prev_neighbor=eff_prev,
     )
     sys_prompt = prompts.build_tier1_repair_system_prompt(tone)
+    if tier == "tier2":
+        sys_prompt += "\n仅返回修改的 id、zh 与逐字复制的 original_target；不得改动其它健康子句。"
 
     record: dict[str, Any] = {
         "sentence_id": gid,
@@ -860,11 +865,11 @@ def repair_tier1_group_terminology(
             prompt,
             system_prompt=sys_prompt,
             llm_config=llm_config,
-            **stage_call_kwargs(llm_config, "tier1_term_repair", len(group)),
-            retry_on_timeout=True,
+            **{**stage_call_kwargs(llm_config, "tier1_term_repair" if tier == "tier1" else "batch_group_rewrite", len(group)), "retries": 1},
+            retry_on_timeout=False,
             tracker=tracker,
-            tier="tier1",
-            stage="tier1_term_repair",
+            tier=tier,
+            stage="tier1_term_repair" if tier == "tier1" else "batch_group_rewrite",
             cue_count=len(group),
         )
         obj = _parse_json_lenient(raw)
@@ -884,6 +889,8 @@ def repair_tier1_group_terminology(
             if val is not None:
                 try:
                     cid = int(it["id"])
+                    if cid not in cue_ids or (tier == "tier2" and it.get("original_target") != block_out[cid][1]):
+                        return record
                     cleaned = _clean_spoken_zh(str(val))
                     if cleaned:
                         repaired_map[cid] = cleaned
@@ -908,6 +915,8 @@ def repair_tier1_group_terminology(
         min_syl_per_cue=min_syls,
         ref_zh_list=g_zh,
         glossary_data=glossary_data,
+        tone=tone,
+        source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group],
     )
     blocking_coh = [
         iss
@@ -920,6 +929,9 @@ def repair_tier1_group_terminology(
                 "term_",
                 "continuation_ellipsis:",
                 "boundary_duplicate:",
+                "adjacent_duplicate:",
+                "source_identity_missing:",
+                "generic_english:",
             )
         )
     ]
@@ -979,6 +991,7 @@ def translate_cues_in_blocks(
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
     repair_fn: Callable[..., dict[str, Any]] | None = None,
+    tier2_config: LLMConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + scoped glossary + Tier-1 repair."""
     cfg = llm_config or resolve_llm_config()
@@ -1261,7 +1274,10 @@ def translate_cues_in_blocks(
             g_en = [block_out[cid][0] for cid in g_ids]
             g_zh = [block_out[cid][1] for cid in g_ids]
             _, term_issues = check_group_terminology(g_en, g_zh, glossary_data)
-            _, coh_issues = check_group_coherence(g_en, g_zh, glossary_data=glossary_data)
+            _, coh_issues = check_group_coherence(
+                g_en, g_zh, glossary_data=glossary_data, tone=tone,
+                source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group],
+            )
             pre_tts_coh = [
                 iss
                 for iss in coh_issues
@@ -1289,7 +1305,7 @@ def translate_cues_in_blocks(
                         overrun_issues.append(f"gross_syllable_overrun:{cid}({cur_s}>{hi_s})")
 
             gate_issues = list(dict.fromkeys([*term_issues, *pre_tts_coh, *adj_issues, *overrun_issues]))
-            if gate_issues:
+            if gate_issues and not all(i.startswith("gross_syllable_overrun:") for i in gate_issues):
                 next_gate_neighbor: tuple[str, str] | None = None
                 if g_idx_in_block + 1 < len(groups_in_block):
                     nxt_cid = int(groups_in_block[g_idx_in_block + 1][0]["id"])
@@ -1328,6 +1344,14 @@ def translate_cues_in_blocks(
                         **repair_extra_kwargs,
                     )
                 tier1_term_repairs.append(rep_rec)
+                if not rep_rec.get("accepted") and tier2_config is not None:
+                    rep_rec = repair_tier1_group_terminology(
+                        group, block_out=block_out, budgets=budgets, glossary_data=glossary_data,
+                        term_issues=gate_issues, style=style, use_duration_budget=use_duration_budget,
+                        llm_config=tier2_config, tracker=tracker, prev_neighbor=prev_gate_neighbor,
+                        tone=tone, llm_client=llm_client, tier="tier2", **repair_extra_kwargs,
+                    )
+                    tier1_term_repairs.append({**rep_rec, "tier": "tier2"})
                 if isinstance(rep_rec, dict) and rep_rec.get("accepted"):
                     for rcid in rep_rec["cue_ids"]:
                         repaired_cue_ids.add(int(rcid))
@@ -1362,7 +1386,7 @@ def translate_cues_in_blocks(
             item["tier1_term_repaired"] = True
         out_cues.append(item)
 
-    validate_translation_cues(out_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None)
+    validate_translation_cues(out_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None, tone=tone)
     write_json(
         out_path,
         {

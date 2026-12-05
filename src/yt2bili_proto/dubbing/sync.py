@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,7 @@ import numpy as np
 
 from ..config import ConfigError, HOMURA_MODEL, INDEX_API_URL, LLMConfig, LLMRequestRejectedError
 from ..pipeline.registries import TimingRewriter
+from ..profiles import ToneCardConfig
 from ..utils import count_spoken_syllables, ensure_dir, write_json
 from .adapters import TTSAdapter, get_tts_adapter, resolve_voice
 from .audio_ops import (
@@ -37,12 +39,13 @@ if TYPE_CHECKING:
 class SyncRewriteHooks:
     """Explicit dependency seam for translation rewrite, coherence, and Glossary audit callbacks."""
 
-    rewrite_groups: Callable[..., dict[int, str]] | None = None
+    rewrite_groups: Callable[..., dict[int, str | dict[str, str]]] | None = None
     rewrite_single: Callable[..., str] | None = None
     check_group_coherence: Callable[..., tuple[bool, list[str]]] | None = None
     check_adjacent_cue_coherence: Callable[..., tuple[bool, list[str]]] | None = None
     check_semantic_integrity: Callable[..., tuple[bool, list[str]]] | None = None
     audit_group_terminology: Callable[..., dict[str, Any]] | None = None
+    tone: ToneCardConfig | None = None
 
     @classmethod
     def default(cls) -> SyncRewriteHooks:
@@ -79,6 +82,7 @@ class SyncRewriteHooks:
             ),
             check_semantic_integrity=self.check_semantic_integrity or defaults.check_semantic_integrity,
             audit_group_terminology=self.audit_group_terminology or defaults.audit_group_terminology,
+            tone=self.tone,
         )
 
 
@@ -323,20 +327,25 @@ def sync_cues_and_assemble(
             min_syl_per_cue=_group_min_syls(g_states),
             ref_zh_list=ref_list,
             glossary_data=eff_glossary_data,
+            source_windows_ms=[s["orig_end_ms"] - s["orig_start_ms"] for s in g_states],
+            tone=getattr(timing_rewriter, "tone", None) or eff_hooks.tone,
         )
         g_idx, _ = group_idx_by_cid[g_states[0]["cid"]]
-        adjacent_en = list(en_list)
-        adjacent_zh = list(zh_list)
         if g_idx > 0:
             neighbor = groups[g_idx - 1][-1]
-            adjacent_en.insert(0, neighbor["text_en"] or neighbor["en_clean"])
-            adjacent_zh.insert(0, neighbor["best_zh"])
+            _, edge_issues = check_adjacent_cue_coherence_fn(
+                [neighbor["text_en"] or neighbor["en_clean"], en_list[0]], [neighbor["best_zh"], zh_list[0]],
+                check_single_cues=False,
+            )
+            issues.extend(f"external_boundary:0:{i}" for i in edge_issues)
         if g_idx + 1 < len(groups):
             neighbor = groups[g_idx + 1][0]
-            adjacent_en.append(neighbor["text_en"] or neighbor["en_clean"])
-            adjacent_zh.append(neighbor["best_zh"])
-        _, adjacent_issues = check_adjacent_cue_coherence_fn(adjacent_en, adjacent_zh)
-        issues = list(dict.fromkeys([*issues, *adjacent_issues]))
+            _, edge_issues = check_adjacent_cue_coherence_fn(
+                [en_list[-1], neighbor["text_en"] or neighbor["en_clean"]], [zh_list[-1], neighbor["best_zh"]],
+                check_single_cues=False,
+            )
+            issues.extend(f"external_boundary:{len(g_states)-1}:{i}" for i in edge_issues)
+        issues = list(dict.fromkeys(issues))
         ok = not issues
         # Guard against introducing a dangling trailing comma on the final cue of a group
         if zh_list and g_states:
@@ -346,6 +355,29 @@ def sync_cues_and_assemble(
                 ok = False
                 issues = list(issues) + ["dangling_group_tail_comma"]
         return ok, issues
+
+    def _cue_issues(g_states: list[dict[str, Any]], issues: list[str]) -> list[list[str]]:
+        attributed: list[list[str]] = [[] for _ in g_states]
+        for issue in issues:
+            indexed = re.match(r"(?:short_sibling|empty_sibling|continuation_ellipsis|compressed_modifier|boundary_duplicate|adjacent_duplicate|dangling_modifier|external_boundary):(\d+)(?:->(\d+))?", issue)
+            if indexed:
+                indices = [int(i) for i in indexed.groups() if i is not None]
+            elif issue == "dangling_group_tail_comma":
+                indices = [len(g_states) - 1]
+            else:
+                indices = []
+                for idx, st in enumerate(g_states):
+                    _, local = check_group_coherence_fn(
+                        [st["en_clean"]], [st["best_zh"]], glossary_data=eff_glossary_data,
+                        source_windows_ms=[st["orig_end_ms"] - st["orig_start_ms"]],
+                        tone=getattr(timing_rewriter, "tone", None) or eff_hooks.tone,
+                    )
+                    if issue in local:
+                        indices.append(idx)
+            for idx in indices:
+                if 0 <= idx < len(attributed):
+                    attributed[idx].append(issue)
+        return attributed
 
     def _group_fit_score(g_states: list[dict[str, Any]]) -> tuple[int, int, int, int, float]:
         """Lexicographic group fitness: coherence > fewest infeasible > worst cue tier > sum tiers > proximity."""
@@ -453,8 +485,9 @@ def sync_cues_and_assemble(
 
                 cue_payloads: list[dict[str, Any]] = []
                 group_needs_action = not coh_ok
+                local_issues = _cue_issues(g_states, coh_issues)
 
-                for st in g_states:
+                for pos, st in enumerate(g_states):
                     b_ms = st["best_ms"]
                     base_w = st["base_window_ms"]
                     allow_w = st["allowed_ms"]
@@ -467,7 +500,7 @@ def sync_cues_and_assemble(
                         elif _cue_needs_expand(st, b_ms, base_w, coh_ok, batch_round):
                             direction = "expand"
                             group_needs_action = True
-                        elif not coh_ok:
+                        elif local_issues[pos]:
                             direction = "coherence"
 
                     t_syl = _compute_cue_target_syl(
@@ -485,6 +518,7 @@ def sync_cues_and_assemble(
                             "id": st["cid"],
                             "en_clean": st["en_clean"],
                             "zh_current": st["best_zh"],
+                            "original_target": st["best_zh"],
                             "locked": bool(st["manual_override"]),
                             "direction": direction,
                             "measured_ms": b_ms,
@@ -493,6 +527,17 @@ def sync_cues_and_assemble(
                             "target_syl": t_syl,
                         }
                     )
+
+                cross_indices: set[int] = set()
+                for pos, (st, request) in enumerate(zip(g_states, cue_payloads)):
+                    seam = any(i.startswith(("boundary_duplicate:", "adjacent_duplicate:")) for i in local_issues[pos])
+                    at_floor = request["direction"] == "shorten" and count_spoken_syllables(st["best_zh"]) <= _min_shorten_syllables(st["allowed_ms"])
+                    if seam:
+                        cross_indices.add(pos)
+                    if at_floor:
+                        cross_indices.update(i for i in (pos - 1, pos, pos + 1) if 0 <= i < len(g_states))
+                for pos, request in enumerate(cue_payloads):
+                    request["mutable"] = not request["locked"] and (request["direction"] != "ok" or pos in cross_indices)
 
                 if not group_needs_action:
                     continue
@@ -557,9 +602,13 @@ def sync_cues_and_assemble(
             for g_req, g_states, orig_coh_ok in flagged_group_refs:
                 locked_violated = False
                 cand_zhs: list[str] = []
-                for st in g_states:
+                for st, c_req in zip(g_states, g_req["cues"]):
                     cid = st["cid"]
                     ret_zh = rewrites.get(cid)
+                    if isinstance(ret_zh, dict):
+                        ret_zh = ret_zh.get("zh") if ret_zh.get("original_target") == st["best_zh"] else None
+                    if c_req["original_target"] != st["best_zh"] or not c_req["mutable"]:
+                        ret_zh = None
                     if st["manual_override"]:
                         if ret_zh is not None and ret_zh != st["best_zh"]:
                             locked_violated = True
@@ -1016,6 +1065,7 @@ def sync_cues_and_assemble(
 
         g_idx, _ = group_idx_by_cid[st["cid"]]
         grp_coh_ok, grp_coh_issues = final_group_coherence[g_idx]
+        local_coh_issues = _cue_issues(groups[g_idx], grp_coh_issues)[group_idx_by_cid[st["cid"]][1]]
         grp_soft_warnings = list(final_group_soft_warnings.get(g_idx) or [])
 
         fill_ratio = round(final_ms / max(1, base_window_ms), 3)
@@ -1087,6 +1137,7 @@ def sync_cues_and_assemble(
                 "timing_overflow": timing_overflow,
                 "group_coherence_ok": grp_coh_ok,
                 "group_coherence_issues": list(grp_coh_issues),
+                "cue_coherence_issues": local_coh_issues,
                 "term_soft_warnings": grp_soft_warnings,
                 "needs_review": False,
                 "infeasible_reason": "",
@@ -1213,8 +1264,8 @@ def sync_cues_and_assemble(
             reasons.append(f"underflow:{cue['fill_ratio'] * 100:.0f}%(-{cue['underflow_ms']}ms)")
         if truncated_tail_ms > 0:
             reasons.append(f"truncated_tail:{truncated_tail_ms}ms")
-        if not cue["group_coherence_ok"]:
-            issues = cue.get("group_coherence_issues") or []
+        if cue["cue_coherence_issues"]:
+            issues = cue["cue_coherence_issues"]
             reasons.append(f"coherence:{','.join(issues[:3])}")
         needs_review = bool((not cue["manual_override"]) and len(reasons) > 0)
         cue["needs_review"] = needs_review

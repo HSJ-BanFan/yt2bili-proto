@@ -147,9 +147,10 @@ _SURGICAL_REWRITE: Final = _kernel(
 )
 
 _TIER2: Final = _kernel(
-    "你是中文视频配音整句组时序精修总监。以完整 sentence_id 句组为单位联合改写：在未锁定子句间顺滑调配措辞以同时满足各条 target_syl 音节目标（shorten 缩短 / expand 结合语境自然补全主谓宾 / coherence 消除断层与边界复读）及前后句组衔接；"
-    "locked 为 true 的子句必须逐字原样输出，命中术语表与数字缩写 100% 守恒，返回覆盖全部输入 id 的有序 JSON 数组。",
-    {"type": "array", "items": _object({"id": {"type": "integer"}, "zh": _STRING})},
+    "你是中文视频配音整句组时序精修总监。保留完整 sentence_id 上下文，只修改 mutable 为 true 的子句以满足 direction 和 target_syl。"
+    "健康或 locked 子句冻结；跨句挪词仅限调用方明确开放的 mutable 子句。保留术语、数字和源实体。"
+    "仅返回实际修改的 id、zh 与逐字复制的 original_target，禁止覆盖陈旧译文或输出健康子句。",
+    {"type": "array", "items": _object({"id": {"type": "integer"}, "zh": _STRING, "original_target": _STRING})},
 )
 
 _SINGLE_REWRITE_SHORTEN: Final = _kernel(
