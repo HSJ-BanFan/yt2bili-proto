@@ -825,6 +825,20 @@ def repair_tier1_group_terminology(
 
     payload_cues: list[dict[str, Any]] = []
     mutable_ids: set[int] = set()
+    boundary_positions: set[int] = set()
+    if tier == "tier2":
+        _, group_issues = check_group_coherence(g_en, g_zh, glossary_data=glossary_data, tone=tone,
+            source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in group])
+        for issue in group_issues:
+            pair = re.match(r"(?:boundary_duplicate|adjacent_duplicate|dangling_modifier):(\d+)->(\d+)", issue)
+            if pair:
+                boundary_positions.update(int(i) for i in pair.groups())
+        for neighbor, pos, before in ((prev_neighbor, 0, True), (next_neighbor, len(group) - 1, False)):
+            if neighbor is not None:
+                edge_en = [neighbor[0], g_en[pos]] if before else [g_en[pos], neighbor[0]]
+                edge_zh = [neighbor[1], g_zh[pos]] if before else [g_zh[pos], neighbor[1]]
+                if not check_adjacent_cue_coherence(edge_en, edge_zh, check_single_cues=False)[0]:
+                    boundary_positions.add(pos)
     for pos, (cue, cid, en_c, cur_zh) in enumerate(zip(group, cue_ids, g_en, g_zh)):
         item: dict[str, Any] = {"id": cid, "en": en_c, "zh_bad": cur_zh}
         if tier == "tier2":
@@ -833,8 +847,7 @@ def repair_tier1_group_terminology(
                 [en_c], [cur_zh], glossary_data=glossary_data, tone=tone,
                 source_windows_ms=[int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0))],
             )
-            indexed = any(re.match(rf"(?:boundary_duplicate|adjacent_duplicate|dangling_modifier):(?:{pos}->\d+|\d+->{pos}):?", i) for i in term_issues)
-            if local_issues or indexed:
+            if local_issues or pos in boundary_positions:
                 mutable_ids.add(cid)
             item["mutable"] = cid in mutable_ids
         if use_duration_budget and cid in budgets:

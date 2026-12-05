@@ -16,6 +16,7 @@ from yt2bili_proto.glossary.packs import base_keep_acronyms
 from yt2bili_proto.profiles import ToneCardConfig
 from yt2bili_proto.translation.coherence import check_group_coherence, TranslationCoherenceError
 from yt2bili_proto.translation.tier1 import translate_cues_in_blocks
+from yt2bili_proto.translation.tier1 import repair_tier1_group_terminology
 from yt2bili_proto.translation.tier2 import batch_rewrite_groups_tier2
 from test_dubbing_subpackage import InMemoryTTSAdapter, _pure_python_rubberband
 from semantic_fixtures import passing_semantic_review
@@ -255,3 +256,19 @@ def test_cross_cue_exceptions_only_open_affected_neighbors(tmp_path, exception):
     assert Counter(adapter.calls) == Counter(texts)
     if exception == "boundary":
         assert [c["needs_review"] for c in synced] == [True, True, False]
+
+
+def test_pre_tts_rescue_external_boundary_freezes_other_cue():
+    payloads = []
+
+    def transport(prompt, **kwargs):
+        payloads.append(json.loads(prompt[prompt.index("[\n"):]))
+        return "[]"
+
+    group = [dict(id=i+1, sentence_id=1, start_ms=i*1500, end_ms=i*1500+1200) for i in range(2)]
+    repair_tier1_group_terminology(group, block_out={1: ("This is pretty much the same.", "看起来差不多。"),
+        2: ("You can continue.", "继续工作。")}, budgets={1: (3, 8), 2: (3, 8)}, glossary_data={},
+        term_issues=["adjacent_duplicate:0->1:restart"], style="自然", use_duration_budget=True,
+        llm_config=LLMConfig(), tracker=None, tier="tier2", llm_client=transport,
+        prev_neighbor=("This is pretty", "看起来差不多。"))
+    assert [c["mutable"] for c in payloads[0]] == [True, False]
