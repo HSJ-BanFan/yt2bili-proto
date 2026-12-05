@@ -72,6 +72,8 @@ def _payload(groups, index, glossary_data, target_field, context):
                 "low_conf_words": deepcopy(c.get("low_conf_words") or []),
                 "exact_identifiers": deepcopy(c.get("exact_identifiers") or []),
                 "start_ms": c.get("start_ms", 0), "end_ms": c.get("end_ms", 0),
+                "source_caption_identity": sha256_obj({name: c.get(name) for name in (
+                    "source_caption_status", "source_caption_digest", "source_caption_references", "words")}),
                 "confirmed_source_evidence": confirmed_evidence(c)}
                for c in group]
     neighbors = []
@@ -158,16 +160,21 @@ def _validate_response(raw: str, batch: list[dict[str, Any]], stage: str = "revi
     items = _parse_response(raw)
     expected = {g["group_id"]: g for g in batch}
     by_group: dict[str, list[Any]] = {gid: [] for gid in expected}
+    unbound = False
     for item in items:
         gid = item.get("group_id") if isinstance(item, dict) else None
         if not isinstance(gid, str) or gid not in expected:
-            # An unbound row cannot be assigned safely to any requested group.
-            return {gid: _failure(gid, "unknown_group", stage) for gid in expected}
+            unbound = True
+            continue
         by_group[gid].append(item)
+    # Replaced IDs fail their missing slots. Extra unbound rows fail the envelope.
+    if unbound and all(by_group.values()):
+        return {gid: _failure(gid, "unknown_group", stage) for gid in expected}
     results = {}
     for gid, rows in by_group.items():
         if len(rows) != 1:
-            results[gid] = _failure(gid, "duplicate_group" if rows else "missing_group", stage)
+            category = "duplicate_group" if rows else "unknown_group" if unbound else "missing_group"
+            results[gid] = _failure(gid, category, stage)
             continue
         try:
             results[gid] = _validate_group(rows[0], expected[gid])
@@ -244,6 +251,7 @@ def review_cues(
         "endpoint": llm_config.base_url if llm_config else None,
         "extra_body": llm_config.extra_body if llm_config else None,
         "model": llm_config.model if llm_config else None,
+        "stage_params": asdict(resolve_stage_params(llm_config, "semantic_review")) if llm_config else None,
         "target_field": target_field, "system_prompt": system_prompt}
     key = sha256_obj({**identity, "groups": payloads})
     group_keys = {p["group_id"]: sha256_obj({**identity, "phase": "review", "group": p}) for p in payloads}
@@ -257,7 +265,7 @@ def review_cues(
                     raise ValueError("Invalid cache entries")
                 # Keep the previous responses field authoritative for the latest group identities.
                 for gid, entry_key in record["group_keys"].items():
-                    if entry_key in entries:
+                    if entry_key in entries and isinstance(entries[entry_key], dict):
                         entries[entry_key]["responses"] = record["responses"].get(gid, [])
         except (OSError, ValueError, AttributeError):
             entries = {}
@@ -276,11 +284,12 @@ def review_cues(
             continue
         try:
             if entry.get("failure_stage") == "review":
-                decisions[gid] = _failure(gid, "cached_failure", "review")
+                decisions[gid] = _failure(gid, "cached_failure", "cache_review")
             else:
                 decisions.update(_validate_response(entry["responses"][0], [payload], "cache_review"))
         except (_ReviewError, KeyError, IndexError, TypeError, AttributeError):
             decisions[gid] = _failure(gid, "invalid_cache", "cache_review")
+            entries[group_keys[gid]] = {"responses": [], "failure_stage": "review"}
     for offset in range(0, len(pending), cap):
         batch = pending[offset:offset + cap]
         decisions.update(_review_with_recovery(batch, llm_config=llm_config, llm_client=llm_client,
@@ -331,8 +340,12 @@ def review_cues(
                     _validate_proposal(proposed, groups, i, glossary_data, tone, target_field, context)
                     for original, changed in zip(groups[i], proposed):
                         original[target_field] = changed[target_field]
-            except (_ReviewError, ValueError, KeyError, IndexError, TypeError):
-                status, reason = "request_failure", _failure(gid, "deterministic_or_cache_gate", "correction_verification")["reason"]
+            except _ReviewError as exc:
+                status, reason = "request_failure", _failure(gid, exc.category, "correction_verification")["reason"]
+            except ValueError:
+                status, reason = "request_failure", _failure(gid, "deterministic_gate", "correction_verification")["reason"]
+            except (KeyError, IndexError, TypeError):
+                status, reason = "request_failure", _failure(gid, "invalid_cache", "cache_verification")["reason"]
         outcome = GroupReviewOutcome(gid, tuple(c["id"] for c in groups[i]), status,
                                      payload["draft_hash"], reason, tuple(corrections))
         outcomes.append(outcome)
