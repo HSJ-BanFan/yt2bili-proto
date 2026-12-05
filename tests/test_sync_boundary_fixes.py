@@ -54,6 +54,10 @@ def test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master(tmp_path, qu
     assert result["actual_end_sample"] - result["actual_start_sample"] == 49920
     assert result["silent_tail_trimmed_samples"] == result["truncated_tail_ms"] == 0
     assert not (tmp_path / "dub_master.wav").exists()
+    (tmp_path / "fixed-proof.json").write_text(json.dumps(dict(
+        quiet_value=quiet, input_frames=len(raw), final_frames=len(final),
+        one_lsb_samples=int(np.count_nonzero(final == quiet)), last_nonzero=int(np.flatnonzero(final)[-1]),
+        placement_status=result["placement_status"], master_exists=False), indent=2), encoding="utf-8")
 
 
 def passed(prompt):
@@ -62,7 +66,8 @@ def passed(prompt):
         for g in json.loads(prompt)["groups"]]}
 
 
-def test_nested_semantic_transports_obey_group_deadline(tmp_path, monkeypatch):
+@pytest.mark.parametrize("honor_timeout", [True, False])
+def test_nested_semantic_transports_obey_group_deadline(tmp_path, monkeypatch, honor_timeout):
     from yt2bili_proto.dubbing import sync
     clock, calls, counts = [100.0], [], Counter()
     monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
@@ -74,7 +79,7 @@ def test_nested_semantic_transports_obey_group_deadline(tmp_path, monkeypatch):
         response = passed(prompt)
         if index == 0:
             return json.dumps(response)
-        clock[0] += min(12, kwargs["timeout"])
+        clock[0] += min(12, kwargs["timeout"]) if honor_timeout else 12
         if index in (1, 3):
             return "invalid JSON"
         if index == 2:
@@ -104,7 +109,7 @@ def test_nested_semantic_transports_obey_group_deadline(tmp_path, monkeypatch):
     assert [c["timeout"] for c in candidate_calls] == [30, 18, 6]
     assert all(c["start"] < deadline and c["timeout"] <= deadline - c["start"] for c in candidate_calls)
     assert all(c["retries"] == 1 for c in candidate_calls)
-    assert clock[0] == deadline
+    assert clock[0] == (deadline if honor_timeout else 136)
     result = read_json(tmp_path / "synced_cues.json")[0]
     assert result["timing_adaptation"]["stop_reason"] == "rewrite_budget_exhausted"
     reviews = read_json(tmp_path / "semantic_review.json")["reviews"]
@@ -113,3 +118,88 @@ def test_nested_semantic_transports_obey_group_deadline(tmp_path, monkeypatch):
     assert result["final_zh"] == source["zh_initial"]
     assert counts["rewrite"] == 1 and adapter.calls == [source["zh_initial"]]
     assert not (tmp_path / "dub_master.wav").exists()
+    (tmp_path / "fixed-proof.json").write_text(json.dumps(dict(deadline=deadline,
+        honor_timeout=honor_timeout, finished=clock[0], transports=calls,
+        stop_reason=result["timing_adaptation"]["stop_reason"], master_exists=False,
+        candidate_status=reviews[-1]["groups"][0]["status"],
+        candidate_reason=reviews[-1]["groups"][0]["reason"]), indent=2), encoding="utf-8")
+
+
+def test_trim_round_trips_every_int16_value_and_endpoints(tmp_path):
+    values = np.arange(-32768, 32768, dtype=np.int16)
+    raw = np.concatenate([np.zeros(4800, np.int16), values, np.zeros(4800, np.int16)])
+
+    class ExactTTS(TTSAdapter):
+        def synthesize(self, text, cache_dir):
+            path = cache_dir / "all-values.wav"
+            with wave.open(str(path), "wb") as stream:
+                stream.setnchannels(1)
+                stream.setsampwidth(2)
+                stream.setframerate(48000)
+                stream.writeframes(raw.tobytes())
+            return TTSResult(path, round(len(raw) / 48), 0, [])
+
+    result, _ = sync_cues_and_assemble([cue(end_ms=2000)], chunk_dir=tmp_path,
+        chunk_duration_ms=2000, glossary={}, tts_adapter=ExactTTS(), rewrite_hooks=hooks_for(Counter()))
+    final = read_pcm(Path(result[0]["final_wav"]))
+    np.testing.assert_array_equal(final, np.concatenate([np.zeros(720, np.int16), values, np.zeros(1200, np.int16)]))
+    assert result[0]["applied_tempo"] == 1
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_runtime_deadline_is_not_persistent_semantic_identity(tmp_path, failure):
+    calls = []
+
+    def client(prompt, **kwargs):
+        calls.append(kwargs["timeout"])
+        response = passed(prompt)
+        if failure:
+            response["groups"][0]["draft_hash"] = "stale"
+        return json.dumps(response)
+
+    kwargs = dict(glossary_data={}, llm_config=LLMConfig(model="synthetic"), llm_client=client,
+        cache_path=tmp_path / "cache.json")
+    first = review_cues([cue()], **kwargs, remaining_seconds=lambda: 20)
+    repeat = review_cues([cue()], **kwargs, remaining_seconds=lambda: 0)
+    assert first.cache_key == repeat.cache_key
+    assert calls == [20]
+    assert [o.status for o in first.outcomes] == [o.status for o in repeat.outcomes]
+    assert first.accepted == (not failure)
+    changed = review_cues([cue(end_ms=1100)], **kwargs, remaining_seconds=lambda: 5)
+    assert changed.cache_key != first.cache_key
+    assert calls == [20, 5]
+
+
+def test_batch_recovery_stops_later_singletons_when_deadline_expires():
+    clock, calls = [100.0], []
+    source = [cue(), cue(id=2, sentence_id=2, start_ms=1000, end_ms=2000)]
+
+    def client(prompt, **kwargs):
+        calls.append(dict(start=clock[0], timeout=kwargs["timeout"], groups=len(json.loads(prompt)["groups"])))
+        clock[0] += 10
+        return "invalid JSON"
+
+    result = review_cues(source, glossary_data={}, llm_config=LLMConfig(model="synthetic"),
+        llm_client=client, remaining_seconds=lambda: max(0, 120 - clock[0]))
+    assert calls == [dict(start=100, timeout=20, groups=2), dict(start=110, timeout=10, groups=1)]
+    assert all(o.status == "request_failure" for o in result.outcomes)
+    assert "rewrite_budget_exhausted" in result.outcomes[1].reason
+
+
+def test_legacy_review_hook_without_remaining_keyword_still_works(tmp_path):
+    calls = []
+
+    def legacy(cues, *, glossary_data, llm_config, tracker, tone, context, cache_path, review_group_ids=None):
+        calls.append(llm_config.timeout)
+        return review_cues(cues, glossary_data=glossary_data, llm_config=llm_config,
+            tracker=tracker, tone=tone, context=context, cache_path=cache_path,
+            review_group_ids=review_group_ids, llm_client=lambda prompt, **kwargs: json.dumps(passed(prompt)))
+
+    source = cue()
+    adapter = InMemoryTTSAdapter({source["zh_initial"]: 1800, "检查注释。": 900})
+    result, master = sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=1000,
+        glossary={}, tts_adapter=adapter, rewrite_hooks=hooks_for(Counter(), review_cues=legacy,
+            rewrite_groups=lambda *a, **k: {1: "检查注释。"}), tier2_config=LLMConfig(model="synthetic"),
+        timing_rewrite_enabled=True, max_rewrites=1)
+    assert master.exists() and result[0]["final_zh"] == "检查注释。"
+    assert len(calls) == 2 and calls[1] <= 15

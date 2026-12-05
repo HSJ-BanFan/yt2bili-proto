@@ -85,7 +85,7 @@ def main():
         env["YT2BILI_ISSUE35_REPLAY_ROOT"] = str(replay_root)
         targets = ["tests/"] if args.suite == "full" else ["tests/test_sync_collision_35.py",
             "tests/test_semantic_recovery_36.py", "tests/test_fixed_text_timing_37.py",
-            "tests/test_sync_integration_35_37.py", "tests/test_quality_repair.py"]
+            "tests/test_sync_integration_35_37.py", "tests/test_sync_boundary_fixes.py", "tests/test_quality_repair.py"]
         command = [sys.executable, "-m", "pytest", *targets, "-q", "--tb=short",
                    "--basetemp=" + str(scratch / "fixtures")]
     with (scratch / "run.txt").open("w", encoding="utf-8") as log:

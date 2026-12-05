@@ -183,12 +183,21 @@ def _validate_response(raw: str, batch: list[dict[str, Any]], stage: str = "revi
     return results
 
 
-def _request_review(batch, *, llm_config, llm_client, tracker, system_prompt, stage):
+def _request_review(batch, *, llm_config, llm_client, tracker, system_prompt, stage,
+                    remaining_seconds=None):
     count = sum(len(p["cues"]) for p in batch)
     kwargs = stage_call_kwargs(llm_config, "semantic_review", count)
     kwargs["retries"] = min(3, max(1, kwargs["retries"]))
+    prompt = json.dumps({"groups": batch}, ensure_ascii=False)
+    if remaining_seconds is not None:
+        remaining = remaining_seconds()
+        if remaining <= 0:
+            return {p["group_id"]: _failure(p["group_id"], "rewrite_budget_exhausted", stage)
+                    for p in batch}, False
+        kwargs["timeout"] = min(kwargs["timeout"], remaining)
+        kwargs["retries"] = 1
     try:
-        raw = invoke_llm_transport(llm_client, json.dumps({"groups": batch}, ensure_ascii=False),
+        raw = invoke_llm_transport(llm_client, prompt,
             system_prompt=system_prompt, llm_config=llm_config, **kwargs,
             tier="tier2", stage="semantic_review", cue_count=count, tracker=tracker)
     except Exception:
@@ -230,12 +239,15 @@ def review_cues(
     tracker: LLMCallTracker | None = None, tone: ToneCardConfig | None = None,
     cache_path: Path | None = None, review_group_ids: set[str] | None = None,
     context: dict[str, Any] | None = None,
+    remaining_seconds: Callable[[], float] | None = None,
 ) -> SemanticReviewResult:
     """Review groups independently with one correction and bounded parse recovery.
 
     A batch gets one singleton recovery pass only if its envelope cannot be parsed.
     A correction gets one verification and one parse retry. Repeated identities,
     including failures, reuse cache entries; responses are rebound on every replay.
+    remaining_seconds is a runtime deadline query, checked before every new transport.
+    It does not participate in content identity or prevent reuse of bound cache entries.
     """
     output = deepcopy(cues)
     if any(type(c["id"]) is not int for c in output):
@@ -293,7 +305,8 @@ def review_cues(
     for offset in range(0, len(pending), cap):
         batch = pending[offset:offset + cap]
         decisions.update(_review_with_recovery(batch, llm_config=llm_config, llm_client=llm_client,
-            tracker=tracker, system_prompt=system_prompt, stage="review"))
+            tracker=tracker, system_prompt=system_prompt, stage="review",
+            remaining_seconds=remaining_seconds))
         for payload in batch:
             gid = payload["group_id"]
             decision = decisions[gid]
@@ -324,7 +337,8 @@ def review_cues(
                         verified = _validate_response(entry["responses"][1], [check], "cache_verification")[gid]
                 else:
                     verified = _review_with_recovery([check], llm_config=llm_config, llm_client=llm_client,
-                        tracker=tracker, system_prompt=system_prompt, stage="correction_verification")[gid]
+                        tracker=tracker, system_prompt=system_prompt, stage="correction_verification",
+                        remaining_seconds=remaining_seconds)[gid]
                     entry["verification_key"] = verification_key
                     entry.pop("failure_stage", None)
                     entry["responses"] = entry["responses"][:1]

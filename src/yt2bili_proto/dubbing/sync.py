@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+import inspect
 import os
 import re
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -25,7 +27,6 @@ from .audio_ops import (
     _read_mono_f32,
     _scale_word_boundaries,
     _write_stereo_s16,
-    _write_mono_s16,
     _trim_dead_air_numpy,
     apply_rubberband_tempo,
 )
@@ -39,7 +40,7 @@ if TYPE_CHECKING:
     from ..translator import LLMCallTracker
 
 
-FIXED_TEXT_TIMING_POLICY = "fixed-text-silence-tempo-v1"
+FIXED_TEXT_TIMING_POLICY = "fixed-text-silence-tempo-v2"
 
 
 @dataclass
@@ -66,7 +67,7 @@ class _RewriteBudget:
     def config(self, config: LLMConfig | None) -> LLMConfig | None:
         if config is None:
             return None
-        # One semantic hook can issue a correction verification as well as a review.
+        # Rewrite and legacy hooks get a bounded timeout; built-in review checks each request.
         timeout = max(0.001, min(config.timeout, math.floor(self.remaining() / 2)))
         stages = {name: replace(params, timeout=min(params.timeout or timeout, timeout), retries=1)
                   for name, params in config.stage_overrides.items()}
@@ -237,6 +238,12 @@ def sync_cues_and_assemble(
     audit_group_terminology_fn = eff_hooks.audit_group_terminology
     review_fn = eff_hooks.review_cues
     assert review_fn is not None
+    try:
+        review_signature = inspect.signature(review_fn)
+        review_supports_remaining = "remaining_seconds" in review_signature.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in review_signature.parameters.values())
+    except (TypeError, ValueError):
+        review_supports_remaining = False
     semantic_reports: list[dict[str, Any]] = []
     eff_rubberband = rubberband_fn or apply_rubberband_tempo
 
@@ -285,7 +292,12 @@ def sync_cues_and_assemble(
             trimmed, lead_ms = _trim_dead_air_numpy(samples, threshold=1 / 32768)
             if len(trimmed) < len(samples):
                 path = cache_dir / (sha256_obj([str(result.wav_path), key]) + "_silence.wav")
-                _write_mono_s16(path, trimmed)
+                # Trim changes positions only. The decoded int16 values round-trip exactly.
+                with wave.open(str(path), "wb") as stream:
+                    stream.setnchannels(1)
+                    stream.setsampwidth(2)
+                    stream.setframerate(SAMPLE_RATE)
+                    stream.writeframes((trimmed * 32768).astype(np.int16).tobytes())
                 duration = round(len(trimmed) * 1000 / SAMPLE_RATE)
                 boundaries = [dict(wb, start_ms=max(0, wb["start_ms"] - lead_ms),
                     end_ms=min(duration, max(0, wb["end_ms"] - lead_ms)),
@@ -465,10 +477,14 @@ def sync_cues_and_assemble(
                 "request_failure", key, budget.stop_reason)
             return None, outcome
         result = review_fn(candidate_cues, glossary_data=eff_glossary_data,
-            llm_config=budget.config(tier2_config), tracker=tracker, tone=semantic_tone,
+            llm_config=tier2_config if review_supports_remaining else budget.config(tier2_config),
+            **({"remaining_seconds": budget.remaining} if review_supports_remaining else {}),
+            tracker=tracker, tone=semantic_tone,
             context=semantic_context, review_group_ids={gid},
             cache_path=chunk_dir / "semantic_review_cache.json")
         semantic_reports.append(dict(result.report(), phase="timing_candidate", group_id=gid))
+        if budget.remaining() <= 0:
+            budget.stop_reason = "rewrite_budget_exhausted"
         outcome = next(o for o in result.outcomes if o.group_id == gid)
         if tier2_config is not None and not outcome.accepted:
             if outcome.status == "source_uncertain":
