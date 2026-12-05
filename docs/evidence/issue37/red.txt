@@ -11,11 +11,11 @@ duration = 1140
         source = cue()
         adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
         tempos = []
-    
+
         def rubberband(src, dst, tempo):
             tempos.append(tempo)
             return _pure_python_rubberband(src, dst, tempo)
-    
+
         synced, _ = sync_cues_and_assemble(
             [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
             tts_adapter=adapter, rubberband_fn=rubberband,
@@ -25,7 +25,7 @@ duration = 1140
 >       assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
 E       AssertionError: Ordinary timing must not translate or review candidates
 E       assert Counter({'rev...'rewrite': 1}) == Counter({'review': 1})
-E         
+E
 E         Omitting 1 identical items, use -vv to show
 E         Left contains 1 more item:
 E         {'rewrite': 1}
@@ -43,11 +43,11 @@ duration = 300
         source = cue()
         adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
         tempos = []
-    
+
         def rubberband(src, dst, tempo):
             tempos.append(tempo)
             return _pure_python_rubberband(src, dst, tempo)
-    
+
         synced, _ = sync_cues_and_assemble(
             [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
             tts_adapter=adapter, rubberband_fn=rubberband,
@@ -57,7 +57,7 @@ duration = 300
 >       assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
 E       AssertionError: Ordinary timing must not translate or review candidates
 E       assert Counter({'rew... 'review': 2}) == Counter({'review': 1})
-E         
+E
 E         Differing items:
 E         {'review': 2} != {'review': 1}
 E         Left contains 1 more item:
@@ -76,11 +76,11 @@ duration = 1800
         source = cue()
         adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
         tempos = []
-    
+
         def rubberband(src, dst, tempo):
             tempos.append(tempo)
             return _pure_python_rubberband(src, dst, tempo)
-    
+
         synced, _ = sync_cues_and_assemble(
             [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
             tts_adapter=adapter, rubberband_fn=rubberband,
@@ -90,7 +90,7 @@ duration = 1800
 >       assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
 E       AssertionError: Ordinary timing must not translate or review candidates
 E       assert Counter({'rew... 'review': 2}) == Counter({'review': 1})
-E         
+E
 E         Differing items:
 E         {'review': 2} != {'review': 1}
 E         Left contains 1 more item:

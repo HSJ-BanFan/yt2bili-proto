@@ -20,7 +20,7 @@ Base was `910f97ab14b9a7fca0ef9132f91baaf11898e86f`. The failing check was commi
 
 `tests/test_fixed_text_timing_37.py::test_ordinary_timing_keeps_text_and_synthesizes_once` failed for all 1140ms, 300ms and 1800ms inputs. The mismatch included `{'review': 2} != {'review': 1}` and extra `{'rewrite': 3}`. [Red log](issue37/red.txt) records the actual failures. Regression coverage now includes real FFmpeg output decode/duration, silence trimming, adjacent no-gap windows, scene restrictions, locked text, source uncertainty, independent coherence repair, duplicate rejection, budget exhaustion and cache identity.
 
-The private Python environment uses copied existing dependencies, not a shared mutable venv. Tests use external basetemp and a startup socket guard. Reproduce with an environment containing the project's existing dependencies:
+The final full suite passed 1152 tests and 505 subtests, with one strict Issue35 xfail, in 129.67s. The private Python environment uses copied existing dependencies, not a shared mutable venv. Tests use external basetemp and a startup socket guard. Reproduce with an environment containing the project's existing dependencies:
 
 ```powershell
 python scripts/verify_fixed_text_timing_37_offline.py --scratch C:/Users/33308/AppData/Local/Temp/issue37-check
