@@ -18,7 +18,9 @@ def audit_policy_version() -> str:
     from ..glossary.audit import AUDIT_POLICY_VERSION as terminology
     from ..translation.coherence import AUDIT_POLICY_VERSION as coherence
 
-    return f"{terminology}/{coherence}"
+    from ..source_captions import CAPTION_POLICY
+    from ..translation.semantic import SEMANTIC_REVIEW_POLICY
+    return f"{terminology}/{coherence}/{CAPTION_POLICY}/{SEMANTIC_REVIEW_POLICY}"
 
 
 def audit_final_cues(

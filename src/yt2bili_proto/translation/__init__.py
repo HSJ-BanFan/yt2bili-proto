@@ -13,7 +13,7 @@ from .coherence import (
     check_semantic_integrity,
     validate_translation_cues,
 )
-from .memory import _update_story_state, load_story_context, update_story_state
+from .memory import _update_story_state, load_story_context, update_story_state, seed_story_premise
 from .prompts import (
     build_chunk_glossary_system_prompt,
     build_chunk_glossary_user_prompt,
@@ -94,6 +94,7 @@ __all__ = [
     "estimate_cue_syllable_budget",
     "extract_or_load_glossary",
     "load_story_context",
+    "seed_story_premise",
     "merge_living_glossary",
     "reflect_polish_cues",
     "repair_tier1_group_terminology",

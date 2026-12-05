@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .deps import PipelineDependencies, resolve_deps
+from .deps import resolve_caption_config
+from dataclasses import asdict
 from .manifest import JobManifest, StageSpec
 
 
@@ -58,6 +60,9 @@ def cmd_plan(
     job_dir = d.ensure_dir(Path(args.jobs_dir) / args.job)
     d.log(f"Probing metadata for {args.source} ...")
     meta = d.fetch_source_metadata(args.source)
+    caption_config = resolve_caption_config(args)
+    if caption_config.sidecar or not caption_config.enabled:
+        meta["source_caption_config"] = asdict(caption_config)
     d.write_json(job_dir / "meta.json", meta)
 
     silences: list[dict[str, int]] | None = None
