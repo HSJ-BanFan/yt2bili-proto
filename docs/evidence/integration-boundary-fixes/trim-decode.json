@@ -1,0 +1,17 @@
+[
+  {
+    "file": "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\targeted-complete\\fixtures\\test_real_trim_preserves_one_l0\\tts_synced\\cue_0001.wav",
+    "exit_code": 0,
+    "stderr": ""
+  },
+  {
+    "file": "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\targeted-complete\\fixtures\\test_real_trim_preserves_one_l1\\tts_synced\\cue_0001.wav",
+    "exit_code": 0,
+    "stderr": ""
+  },
+  {
+    "file": "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\targeted-complete\\fixtures\\test_real_trim_preserves_one_lcurrent\\tts_synced\\cue_0001.wav",
+    "exit_code": 0,
+    "stderr": ""
+  }
+]

@@ -1,0 +1,82 @@
+[
+  {
+    "deadline": 130.0,
+    "honor_timeout": true,
+    "finished": 130.0,
+    "transports": [
+      {
+        "start": 100.0,
+        "timeout": 60,
+        "retries": 1
+      },
+      {
+        "start": 100.0,
+        "timeout": 30.0,
+        "retries": 1
+      },
+      {
+        "start": 112.0,
+        "timeout": 18.0,
+        "retries": 1
+      },
+      {
+        "start": 124.0,
+        "timeout": 6.0,
+        "retries": 1
+      }
+    ],
+    "stop_reason": "rewrite_budget_exhausted",
+    "master_exists": false,
+    "candidate_status": "request_failure",
+    "candidate_reason": "category=rewrite_budget_exhausted;stage=correction_verification_recovery;group_id=1"
+  },
+  {
+    "deadline": 130.0,
+    "honor_timeout": false,
+    "finished": 136.0,
+    "transports": [
+      {
+        "start": 100.0,
+        "timeout": 60,
+        "retries": 1
+      },
+      {
+        "start": 100.0,
+        "timeout": 30.0,
+        "retries": 1
+      },
+      {
+        "start": 112.0,
+        "timeout": 18.0,
+        "retries": 1
+      },
+      {
+        "start": 124.0,
+        "timeout": 6.0,
+        "retries": 1
+      }
+    ],
+    "stop_reason": "rewrite_budget_exhausted",
+    "master_exists": false,
+    "candidate_status": "request_failure",
+    "candidate_reason": "category=rewrite_budget_exhausted;stage=correction_verification_recovery;group_id=1"
+  },
+  {
+    "quiet_value": 1,
+    "input_frames": 57600,
+    "final_frames": 49920,
+    "one_lsb_samples": 4800,
+    "last_nonzero": 48719,
+    "placement_status": "failed",
+    "master_exists": false
+  },
+  {
+    "quiet_value": -1,
+    "input_frames": 57600,
+    "final_frames": 49920,
+    "one_lsb_samples": 4800,
+    "last_nonzero": 48719,
+    "placement_status": "failed",
+    "master_exists": false
+  }
+]

@@ -1,0 +1,131 @@
+FFF                                                                      [100%]
+================================== FAILURES ===================================
+_____ test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master[1] ______
+
+tmp_path = WindowsPath('C:/Users/33308/AppData/Local/Temp/yt2bili-integration-boundary-fixes-20261205/red/fixtures/test_real_trim_preserves_one_l0')
+quiet = 1
+
+    @pytest.mark.parametrize("quiet", [1, -1])
+    def test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master(tmp_path, quiet):
+        raw = np.concatenate([np.zeros(4800, np.int16), np.full(43200, 3276, np.int16),
+            np.full(4800, quiet, np.int16), np.zeros(4800, np.int16)])
+
+        class ExactTTS(TTSAdapter):
+            def synthesize(self, text, cache_dir):
+                path = cache_dir / "raw.wav"
+                with wave.open(str(path), "wb") as stream:
+                    stream.setnchannels(1)
+                    stream.setsampwidth(2)
+                    stream.setframerate(48000)
+                    stream.writeframes(raw.tobytes())
+                return TTSResult(path, 1200, 0, [])
+
+        (tmp_path / "dub_master.wav").write_bytes(b"stale derived master")
+        failed = False
+        try:
+            sync_cues_and_assemble([cue()], chunk_dir=tmp_path, chunk_duration_ms=1000,
+                glossary={}, tts_adapter=ExactTTS(), rewrite_hooks=hooks_for(Counter()),
+                max_rewrites=0, max_tempo=1, max_slide_ms=0)
+        except RuntimeError as exc:
+            assert "placement" in str(exc)
+            failed = True
+        result = read_json(tmp_path / "synced_cues.json")[0]
+        final = read_pcm(Path(result["final_wav"]))
+>       assert np.count_nonzero(final == quiet) == 4800
+E       assert np.int64(0) == 4800
+E        +  where np.int64(0) = <function count_nonzero at 0x000001C7C42ECEF0>(array([0, 0, 0, ..., 0, 0, 0], shape=(49920,), dtype=int16) == 1)
+E        +    where <function count_nonzero at 0x000001C7C42ECEF0> = np.count_nonzero
+
+tests\test_sync_boundary_fixes.py:50: AssertionError
+_____ test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master[-1] _____
+
+tmp_path = WindowsPath('C:/Users/33308/AppData/Local/Temp/yt2bili-integration-boundary-fixes-20261205/red/fixtures/test_real_trim_preserves_one_l1')
+quiet = -1
+
+    @pytest.mark.parametrize("quiet", [1, -1])
+    def test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master(tmp_path, quiet):
+        raw = np.concatenate([np.zeros(4800, np.int16), np.full(43200, 3276, np.int16),
+            np.full(4800, quiet, np.int16), np.zeros(4800, np.int16)])
+
+        class ExactTTS(TTSAdapter):
+            def synthesize(self, text, cache_dir):
+                path = cache_dir / "raw.wav"
+                with wave.open(str(path), "wb") as stream:
+                    stream.setnchannels(1)
+                    stream.setsampwidth(2)
+                    stream.setframerate(48000)
+                    stream.writeframes(raw.tobytes())
+                return TTSResult(path, 1200, 0, [])
+
+        (tmp_path / "dub_master.wav").write_bytes(b"stale derived master")
+        failed = False
+        try:
+            sync_cues_and_assemble([cue()], chunk_dir=tmp_path, chunk_duration_ms=1000,
+                glossary={}, tts_adapter=ExactTTS(), rewrite_hooks=hooks_for(Counter()),
+                max_rewrites=0, max_tempo=1, max_slide_ms=0)
+        except RuntimeError as exc:
+            assert "placement" in str(exc)
+            failed = True
+        result = read_json(tmp_path / "synced_cues.json")[0]
+        final = read_pcm(Path(result["final_wav"]))
+>       assert np.count_nonzero(final == quiet) == 4800
+E       assert np.int64(0) == 4800
+E        +  where np.int64(0) = <function count_nonzero at 0x000001C7C42ECEF0>(array([0, 0, 0, ..., 0, 0, 0], shape=(49920,), dtype=int16) == -1)
+E        +    where <function count_nonzero at 0x000001C7C42ECEF0> = np.count_nonzero
+
+tests\test_sync_boundary_fixes.py:50: AssertionError
+_____________ test_nested_semantic_transports_obey_group_deadline _____________
+
+tmp_path = WindowsPath('C:/Users/33308/AppData/Local/Temp/yt2bili-integration-boundary-fixes-20261205/red/fixtures/test_nested_semantic_transport0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x000001C7C5BEF5C0>
+
+    def test_nested_semantic_transports_obey_group_deadline(tmp_path, monkeypatch):
+        from yt2bili_proto.dubbing import sync
+        clock, calls, counts = [100.0], [], Counter()
+        monkeypatch.setattr(sync.time, "monotonic", lambda: clock[0])
+        deadline = 130.0
+
+        def transport(prompt, **kwargs):
+            index = len(calls)
+            calls.append(dict(start=clock[0], timeout=kwargs["timeout"], retries=kwargs["retries"]))
+            response = passed(prompt)
+            if index == 0:
+                return json.dumps(response)
+            clock[0] += min(12, kwargs["timeout"])
+            if index in (1, 3):
+                return "invalid JSON"
+            if index == 2:
+                group = json.loads(prompt)["groups"][0]
+                response["groups"][0].update(status="corrected", corrections=[dict(cue_id=1,
+                    original_target=group["cues"][0]["target"], target="请检查注释。",
+                    source_quote=group["raw_en"], error_category="meaning", reason="Bound correction")])
+            return json.dumps(response)
+
+        def review(*args, **kwargs):
+            return review_cues(*args, **kwargs, llm_client=transport)
+
+        def rewrite(*args, **kwargs):
+            counts["rewrite"] += 1
+            return {1: "检查注释。"} if args else "检查注释。"
+
+        source = cue()
+        adapter = InMemoryTTSAdapter({source["zh_initial"]: 1800})
+        with pytest.raises(RuntimeError, match="placement"):
+            sync_cues_and_assemble([source], chunk_dir=tmp_path, chunk_duration_ms=1000,
+                glossary={}, tts_adapter=adapter, rewrite_hooks=hooks_for(counts,
+                    review_cues=review, rewrite_groups=rewrite, rewrite_single=rewrite),
+                tier2_config=LLMConfig(model="synthetic"), timing_rewrite_enabled=True,
+                rewrite_call_budget=2, rewrite_budget_seconds=30, max_rewrites=1)
+        candidate_calls = calls[1:]
+>       assert [c["start"] for c in candidate_calls] == [100, 112, 124]
+E       assert [100.0, 112.0, 124.0, 136.0] == [100, 112, 124]
+E
+E         Left contains one more item: 136.0
+E         Use -v to get more diff
+
+tests\test_sync_boundary_fixes.py:103: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_sync_boundary_fixes.py::test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master[1]
+FAILED tests/test_sync_boundary_fixes.py::test_real_trim_preserves_one_lsb_tail_and_rejects_unsafe_master[-1]
+FAILED tests/test_sync_boundary_fixes.py::test_nested_semantic_transports_obey_group_deadline
+3 failed in 0.87s

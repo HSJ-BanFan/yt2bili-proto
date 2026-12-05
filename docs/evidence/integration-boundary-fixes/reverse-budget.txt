@@ -1,0 +1,5 @@
+Traceback (most recent call last):
+  File "C:\Users\33308\AppData\Local\Temp\yt2bili-integration-boundary-fixes-20261205\reverse-proofs\budget_proof.py", line 77, in <module>
+    assert len(calls)==5 and payload['started_after_deadline']==[calls[4]]
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError
