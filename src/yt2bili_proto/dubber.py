@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .config import LLMConfig
+from .profiles import ToneCardConfig
 from .dubbing.adapters import (
     VOICE_PRESETS,
     EdgeTTSAdapter,
@@ -83,6 +84,8 @@ def sync_cues_and_assemble(
     tier2_config: LLMConfig | None = None,
     fallback_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
+    semantic_tone: ToneCardConfig | None = None,
+    semantic_context: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], Path]:
     """Compatibility wrapper forwarding ``dubber``-scoped overrides into ``dubbing.sync``."""
     resolved_voice = resolve_voice(voice)
@@ -100,13 +103,15 @@ def sync_cues_and_assemble(
             )
         )
     )
-    eff_hooks = rewrite_hooks or SyncRewriteHooks(
-        rewrite_groups=batch_rewrite_groups_tier2,
-        rewrite_single=rewrite_cue_for_timing,
-        check_group_coherence=check_group_coherence,
-        check_adjacent_cue_coherence=check_adjacent_cue_coherence,
-        check_semantic_integrity=check_semantic_integrity,
-        audit_group_terminology=audit_group_terminology,
+    hooks = rewrite_hooks or SyncRewriteHooks()
+    eff_hooks = SyncRewriteHooks(
+        rewrite_groups=hooks.rewrite_groups or batch_rewrite_groups_tier2,
+        rewrite_single=hooks.rewrite_single or rewrite_cue_for_timing,
+        check_group_coherence=hooks.check_group_coherence or check_group_coherence,
+        check_adjacent_cue_coherence=hooks.check_adjacent_cue_coherence or check_adjacent_cue_coherence,
+        check_semantic_integrity=hooks.check_semantic_integrity or check_semantic_integrity,
+        audit_group_terminology=hooks.audit_group_terminology or audit_group_terminology,
+        review_cues=hooks.review_cues,
     )
     return _sync_cues_and_assemble(
         translated_cues,
@@ -135,6 +140,8 @@ def sync_cues_and_assemble(
         tier2_config=tier2_config,
         fallback_config=fallback_config,
         tracker=tracker,
+        semantic_tone=semantic_tone,
+        semantic_context=semantic_context,
     )
 
 

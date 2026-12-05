@@ -33,6 +33,23 @@ from .coherence import (
 )
 
 
+class TimingRewriteCandidates(dict[int, str]):
+    """Compatibility mapping whose candidates have no implicit semantic approval."""
+
+    def __init__(self, candidates: dict[int, str], semantic_review: dict[str, Any] | None = None):
+        super().__init__(candidates)
+        self.semantic_review = semantic_review or {"status": "pending", "reason": "requires_group_semantic_review"}
+
+
+class TimingRewriteText(str):
+    """Compatibility string carrying the pending review state of a timing candidate."""
+
+    def __new__(cls, text: str):
+        value = super().__new__(cls, text)
+        value.semantic_review = {"status": "pending", "reason": "requires_group_semantic_review"}
+        return value
+
+
 def batch_rewrite_cues_tier2(
     flagged_items: list[dict[str, Any]],
     *,
@@ -151,7 +168,7 @@ def batch_rewrite_cues_tier2(
 
     if not merged and last_leaf_err is not None:
         raise last_leaf_err
-    return merged
+    return TimingRewriteCandidates(merged)
 
 
 def _pack_groups_for_tier2(
@@ -208,6 +225,8 @@ def batch_rewrite_groups_tier2(
     max_cues_per_batch: int | None = None,
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
+    semantic_config: LLMConfig | None = None,
+    semantic_client: LLMTransport | Callable[..., str] | None = None,
 ) -> dict[int, str]:
     """Whole-group joint Tier-2 rewrite preserving locked cues verbatim and sub-batching strictly on group boundaries."""
     if not flagged_groups:
@@ -476,7 +495,17 @@ def batch_rewrite_groups_tier2(
 
     if not merged and last_leaf_err is not None:
         raise last_leaf_err
-    return merged
+    if semantic_config is not None:
+        from .semantic import review_cues
+        candidate_cues = [dict(c, sentence_id=group.get("sentence_id", c["id"]),
+            text_en=c.get("text_en", c.get("en_clean", "")),
+            zh_initial=merged.get(int(c["id"]), str(c.get("zh_current") or ""))) for group, c in flattened]
+        reviewed = review_cues(candidate_cues, glossary_data=eff_glossary_src,
+            llm_config=semantic_config, llm_client=semantic_client, tracker=tracker, tone=tone)
+        accepted_ids = {cid for outcome in reviewed.outcomes if outcome.accepted for cid in outcome.cue_ids}
+        final_by_id = {c["id"]: c["zh_initial"] for c in reviewed.cues}
+        return TimingRewriteCandidates({cid: final_by_id[cid] for cid in merged if cid in accepted_ids}, reviewed.report())
+    return TimingRewriteCandidates(merged)
 
 
 def rewrite_cue_for_timing(
@@ -532,8 +561,8 @@ def rewrite_cue_for_timing(
     except Exception:
         parsed = None
     if isinstance(parsed, dict) and isinstance(parsed.get("zh"), str):
-        return _clean_spoken_zh(parsed["zh"])
+        return TimingRewriteText(_clean_spoken_zh(parsed["zh"]))
     if tone is not None:
         raise ValueError("Timing rewriter must return a JSON object with zh")
     first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), raw.strip())
-    return _clean_spoken_zh(first_line)
+    return TimingRewriteText(_clean_spoken_zh(first_line))

@@ -72,6 +72,8 @@ def ffprobe_media(path: Path) -> dict[str, Any]:
             "error",
             "-show_format",
             "-show_streams",
+            "-show_data_hash",
+            "sha256",
             "-of",
             "json",
             str(path),
@@ -105,7 +107,18 @@ def ffprobe_media(path: Path) -> dict[str, Any]:
         else:
             fps = float(r_rate)
 
+    timing = {}
+    if v_stream:
+        timing["video_frame_rate"] = v_stream.get("avg_frame_rate") or v_stream.get("r_frame_rate")
+        timing["video_codec_signature"] = sha256_obj({key: v_stream.get(key) for key in (
+            "codec_name", "codec_tag_string", "width", "height", "pix_fmt", "time_base", "extradata_hash")})
+    for name, stream in (("video", v_stream), ("audio", a_stream)):
+        if stream:
+            for field in ("time_base", "start_pts", "duration_ts", "start_time"):
+                if field in stream:
+                    timing[name + "_" + field] = stream[field]
     return {
+        **timing,
         "path": str(path),
         "duration_ms": dur_ms,
         "video_duration_ms": v_dur_ms,

@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
+from semantic_fixtures import passing_semantic_review
 
 from yt2bili_proto import cli, dubber, media, render, translator
 from yt2bili_proto.config import AudioMixConfig, LLMConfig
@@ -618,6 +619,7 @@ def test_dubber_skips_mild_rubberband_safe_jitter_and_stops_round2_once_within_c
         tts_adapter=FakeTTS(),
         timing_rewriter=rewriter,
         tier2_config=LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
+        rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
         max_rewrites=2,
     )
     # Only cue 3 should enter Tier-2, and ONLY for Round 1 (Round 2 skipped once <=1.15x & coherent)!
@@ -665,6 +667,7 @@ def test_dubber_pre_tts_rejects_syllable_regression_without_synthesizing_candida
         tts_adapter=FakeTTS(),
         timing_rewriter=rewriter,
         tier2_config=LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
+        rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
         max_rewrites=1,
     )
     # The longer "shorten" candidate must NEVER be sent to TTS synthesis!

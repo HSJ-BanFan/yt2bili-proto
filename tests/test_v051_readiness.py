@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from semantic_fixtures import passing_semantic_review
 
 from yt2bili_proto import cli, media, render, translator
 
@@ -1361,6 +1362,7 @@ class TestCue10OverflowAndCue18Underflow(unittest.TestCase):
                     glossary=gd["glossary"],
                     glossary_data=gd,
                     tier2_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
+                    rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
                 )
 
         c10, c18 = synced[0], synced[1]

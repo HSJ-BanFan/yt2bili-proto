@@ -374,6 +374,8 @@ def _production_stage_config(
 ) -> dict[str, Any]:
     d = resolve_deps(deps)
     style = runtime.style_profile if runtime else None
+    from ..translation.semantic import SEMANTIC_REVIEW_POLICY
+    from ..llm.client import _llm_cache_settings
     effective_packs = (
         list(glossary_packs)
         if glossary_packs is not None
@@ -392,6 +394,10 @@ def _production_stage_config(
             "extra_glossary_packs": effective_extra,
         },
         "dubbing": {
+            "semantic_review_policy": SEMANTIC_REVIEW_POLICY,
+            "semantic_llm_settings": _llm_cache_settings(tier2_config)
+            if tier2_config
+            else None,
             "voice": voice,
             "speaker_voices": style.tts.speaker_voices if style else {},
             "provider": tts_provider,
@@ -420,6 +426,54 @@ def _production_stage_config(
             "term_notes": enable_term_notes,
             "encoder": video_encoder,
         },
+    }
+
+
+def _load_semantic_context(
+    job_dir: Path,
+    chunk: dict[str, Any],
+    *,
+    deps: PipelineDependencies | None = None,
+) -> dict[str, Any]:
+    d = resolve_deps(deps)
+    index = int(chunk.get("chunk_index", 0))
+    premise, summary, previous_cues = d.load_story_context(
+        job_dir / "story_state.json", index
+    )
+    if index > 0:
+        previous_dir = job_dir / "chunks" / f"chunk_{index - 1:03d}"
+        for filename in ("synced_cues.json", "polished_cues.json", "translated_cues.json"):
+            previous_path = previous_dir / filename
+            if previous_path.is_file():
+                previous = d.read_json(previous_path)
+                previous = previous.get("cues", []) if isinstance(previous, dict) else previous
+                if isinstance(previous, list) and previous:
+                    start = max(0, len(previous) - 3)
+                    while (
+                        start > 0
+                        and previous[start].get("sentence_id") is not None
+                        and previous[start].get("sentence_id")
+                        == previous[start - 1].get("sentence_id")
+                    ):
+                        start -= 1
+                    previous_cues = [
+                        {
+                            key: cue[key]
+                            for key in (
+                                "id", "sentence_id", "text_en", "en_clean",
+                                "zh_initial", "final_zh", "low_conf_words",
+                                "exact_identifiers", "confirmed_source_evidence",
+                                "source_uncertain",
+                            )
+                            if key in cue
+                        }
+                        for cue in previous[start:]
+                    ]
+                    break
+    return {
+        "prev_context_cues": previous_cues,
+        "video_premise": premise,
+        "story_summary": summary,
     }
 
 
@@ -496,6 +550,7 @@ def _cli_stage_config(
             "diarizer": getattr(args, "diarizer", None),
         },
     )
+    config["dubbing"]["semantic_context"] = _load_semantic_context(job_dir, chunk, deps=d)
     return config
 
 def _recompute_auto_status(
@@ -527,6 +582,18 @@ def _recompute_auto_status(
         return "tempo-slow"
     return "natural"
 
+def _has_current_semantic_review(chunk_dir: Path) -> bool:
+    from ..translation.semantic import SEMANTIC_REVIEW_POLICY
+    path = chunk_dir / "semantic_review.json"
+    if not path.is_file():
+        return False
+    try:
+        report = read_json(path)
+        return isinstance(report, dict) and report.get("policy") == SEMANTIC_REVIEW_POLICY
+    except (ValueError, OSError):
+        return False
+
+
 def _is_chunk_completed(
     chunk_dir: Path,
     *,
@@ -548,6 +615,16 @@ def _is_chunk_completed(
         rep = d.read_json(report_path)
         if not isinstance(rep, dict):
             return False
+        if (expected_stage_config or {}).get("dubbing", {}).get("semantic_review_policy"):
+            if not _has_current_semantic_review(chunk_dir):
+                return False
+            synced = d.read_json(chunk_dir / "synced_cues.json")
+            if not isinstance(synced, list) or any(
+                (c.get("semantic_review") or {}).get("status")
+                not in ("pass", "corrected", "skipped")
+                for c in synced
+            ):
+                return False
         from ..subtitle_variants import chunk_output_for_variant
 
         variants = (
@@ -745,6 +822,8 @@ def _dub_mix_and_render(
         tier2_config=tier2_config,
         fallback_config=fallback_config,
     )
+    semantic_context = _load_semantic_context(job_dir, chunk, deps=d)
+    stage_config["dubbing"]["semantic_context"] = semantic_context
     variants = (
         ("none",)
         if no_sub
@@ -843,10 +922,9 @@ def _dub_mix_and_render(
                 auto_cue is None
                 or pol_init == str(auto_cue.get("zh_initial") or "").strip()
             ):
-                # Untouched cue from cues_editable.json: pass locked=True internally so dubber
-                # skips Homura API calls and hits TTS cache; restore auto provenance right after.
                 passthrough = dict(ov)
                 passthrough["locked"] = True
+                passthrough["_auto_passthrough"] = True
                 effective_overrides[cid] = passthrough
         overrides = effective_overrides if effective_overrides else None
 
@@ -891,7 +969,12 @@ def _dub_mix_and_render(
         f"(provider={tts_provider}, voice={resolved_voice}, rate={tts_rate}, "
         f"tts_concurrency={tts_concurrency}, use_editable={use_editable}) ..."
     )
-    if not force_rerun and not reset_human_edits and manifest.is_fresh(dub_spec):
+    if (
+        not force_rerun
+        and not reset_human_edits
+        and manifest.is_fresh(dub_spec)
+        and _has_current_semantic_review(chunk_dir)
+    ):
         synced_cues = read_json(chunk_dir / "synced_cues.json")
         dub_master = chunk_dir / "dub_master.wav"
     else:
@@ -912,6 +995,7 @@ def _dub_mix_and_render(
             fallback_config=fallback_config,
             tracker=tracker,
             tts_concurrency=tts_concurrency,
+            semantic_context=semantic_context,
             **(
                 {
                     **{
@@ -926,6 +1010,7 @@ def _dub_mix_and_render(
                     },
                     "voice_sps": style.tts.voice_sps,
                     "speaker_voices": style.tts.speaker_voices,
+                    "semantic_tone": style.tone if runtime_config.tone_active else None,
                     "timing_rewriter": timing_rewriter_registry.create(
                         "translator",
                         tone=style.tone if runtime_config.tone_active else None,
@@ -1008,6 +1093,9 @@ def _dub_mix_and_render(
                     if cue.get("group_coherence_ok") is False:
                         iss = cue.get("group_coherence_issues") or []
                         reasons.append(f"coherence:{','.join(iss[:3])}")
+                    semantic_status = (cue.get("semantic_review") or {}).get("status")
+                    if semantic_status in ("source_uncertain", "request_failure"):
+                        reasons.append("semantic_review:" + semantic_status)
                     if reasons:
                         cue["needs_review"] = True
                         cue["infeasible_reason"] = "; ".join(reasons)
