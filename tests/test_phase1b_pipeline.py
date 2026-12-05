@@ -785,6 +785,7 @@ def test_injected_timing_rewriter_is_used_by_real_dubber(tmp_path, monkeypatch):
         tts_adapter=Adapter(),
         timing_rewriter=rewriter,
         max_rewrites=1,
+        timing_rewrite_enabled=True,
     )
     assert rewriter.rewrite_single.called
     assert synced[0]["final_zh"] == "简短的译文"

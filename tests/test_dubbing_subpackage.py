@@ -351,6 +351,7 @@ def test_sync_cues_and_assemble_tier2_via_explicit_sync_rewrite_hooks(tmp_path: 
         tts_adapter=adapter,
         tier2_config=LLMConfig(base_url="http://127.0.0.1:9/v1", api_key="", model="test-tier2"),
         max_rewrites=2,
+        timing_rewrite_enabled=True,
     )
 
     assert len(tier2_payloads) == 1
@@ -448,6 +449,8 @@ def test_sync_fallback_semantic_rejection_then_acceptance_and_speaker_routing(tm
         rubberband_fn=_pure_python_rubberband,
         tier2_config=None,
         max_rewrites=2,
+        timing_rewrite_enabled=True,
+        rewrite_call_budget=3,
     )
 
     cue0 = synced[0]
@@ -478,30 +481,33 @@ def test_sync_unrecoverable_overflow_caps_rubberband_and_marks_needs_review(tmp_
         audit_group_terminology=lambda *a, **k: {"ok": True, "soft_warning_details": []},
     )
 
-    synced, _ = dubbing.sync_cues_and_assemble(
-        [
-            {
-                "id": 1,
-                "sentence_id": 1,
-                "start_ms": 0,
-                "end_ms": 1200,
-                "base_window_ms": 1200,
-                "allowed_window_ms": 1200,
-                "text_en": "Long cue.",
-                "en_clean": "Long cue.",
-                "zh_initial": "无法缩短的超长配音句子",
-            }
-        ],
-        chunk_dir=tmp_path,
-        chunk_duration_ms=2200,
-        glossary={},
-        rewrite_hooks=hooks,
-        rubberband_fn=capture_rb,
-        tts_adapter=adapter,
-        max_tempo=1.18,
-        max_rewrites=0,
-    )
+    with pytest.raises(RuntimeError, match="placement"):
+        dubbing.sync_cues_and_assemble(
+            [
+                {
+                    "id": 1,
+                    "sentence_id": 1,
+                    "start_ms": 0,
+                    "end_ms": 1200,
+                    "base_window_ms": 1200,
+                    "allowed_window_ms": 1200,
+                    "text_en": "Long cue.",
+                    "en_clean": "Long cue.",
+                    "zh_initial": "无法缩短的超长配音句子",
+                }
+            ],
+            chunk_dir=tmp_path,
+            chunk_duration_ms=2200,
+            glossary={},
+            rewrite_hooks=hooks,
+            rubberband_fn=capture_rb,
+            tts_adapter=adapter,
+            max_tempo=1.18,
+            max_rewrites=0,
+        )
 
+    synced = json.loads((tmp_path / "synced_cues.json").read_text(encoding="utf-8"))
+    assert not (tmp_path / "dub_master.wav").exists()
     assert len(applied_tempos) == 1
     assert abs(applied_tempos[0] - 1.18) < 1e-6
     assert synced[0]["timing_overflow"] is True
@@ -547,7 +553,7 @@ def test_edge_adapter_cache_hit_and_partial_sync_rewrite_hooks_resolution(tmp_pa
     assert callable(partial.audit_group_terminology)
 
 
-def test_sync_editable_overrides_collision_guard_and_tail_truncation(tmp_path: Path) -> None:
+def test_sync_editable_overrides_collision_guard_and_tail_preservation(tmp_path: Path) -> None:
     adapter = InMemoryTTSAdapter(
         {
             "手动覆盖第一句": 1080,
@@ -584,23 +590,26 @@ def test_sync_editable_overrides_collision_guard_and_tail_truncation(tmp_path: P
             "zh_initial": "紧随其后的第二句超出片尾",
         },
     ]
-    synced, _ = sync_cues_and_assemble(
-        cues,
-        chunk_dir=tmp_path,
-        chunk_duration_ms=1600,
-        glossary={},
-        editable_overrides={"1": {"zh": "手动覆盖第一句", "en_clean": "First edited.", "human_locked": True}},  # type: ignore[dict-item]
-        rewrite_hooks=hooks,
-        rubberband_fn=_pure_python_rubberband,
-        tts_adapter=adapter,
-        max_rewrites=0,
-    )
+    with pytest.raises(RuntimeError, match="placement"):
+        sync_cues_and_assemble(
+            cues,
+            chunk_dir=tmp_path,
+            chunk_duration_ms=1600,
+            glossary={},
+            editable_overrides={"1": {"zh": "手动覆盖第一句", "en_clean": "First edited.", "human_locked": True}},  # type: ignore[dict-item]
+            rewrite_hooks=hooks,
+            rubberband_fn=_pure_python_rubberband,
+            tts_adapter=adapter,
+            max_rewrites=0,
+        )
+    synced = json.loads((tmp_path / "synced_cues.json").read_text(encoding="utf-8"))
     assert synced[0]["final_zh"] == "手动覆盖第一句"
     assert synced[0]["en_clean"] == "First edited."
     assert synced[0]["manual_override"] is True
     assert synced[0]["sync_status"] == "manual"
-    # Cue 2 truncated at chunk_duration_ms=1600 -> honest needs_review
-    assert synced[1]["truncated_tail_ms"] > 0
+    assert synced[1]["truncated_tail_ms"] == 0
+    assert synced[1]["tail_overflow_ms"] > 0
     assert synced[1]["needs_review"] is True
-    assert "truncated_tail:" in synced[1]["infeasible_reason"]
+    assert "tail_overflow:" in synced[1]["infeasible_reason"]
+    assert not (tmp_path / "dub_master.wav").exists()
 

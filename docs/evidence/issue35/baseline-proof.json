@@ -1,0 +1,43 @@
+{
+  "collision": {
+    "cues": [
+      {
+        "id": 4,
+        "actual_start_ms": 0,
+        "actual_end_ms": 1971,
+        "overlap_ms": 0,
+        "truncated_tail_ms": 0,
+        "needs_review": true,
+        "infeasible_reason": "overflow:1971ms>1000ms@1.00x"
+      },
+      {
+        "id": 5,
+        "actual_start_ms": 1250,
+        "actual_end_ms": 2250,
+        "overlap_ms": 721,
+        "truncated_tail_ms": 0,
+        "needs_review": false,
+        "infeasible_reason": ""
+      }
+    ],
+    "master_frames": 115200,
+    "actual_intersection_samples": 34608,
+    "nonzero_master_samples_in_collision": 14850
+  },
+  "tail": {
+    "cues": [
+      {
+        "id": 31,
+        "actual_start_ms": 0,
+        "actual_end_ms": 1000,
+        "overlap_ms": 0,
+        "truncated_tail_ms": 694,
+        "needs_review": false,
+        "infeasible_reason": ""
+      }
+    ],
+    "master_frames": 48000,
+    "lost_frames": 33312,
+    "lost_nonzero_samples": 13603
+  }
+}

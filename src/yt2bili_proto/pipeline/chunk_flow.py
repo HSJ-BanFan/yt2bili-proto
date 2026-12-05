@@ -383,6 +383,7 @@ def _production_stage_config(
     d = resolve_deps(deps)
     style = runtime.style_profile if runtime else None
     from ..translation.semantic import SEMANTIC_REVIEW_POLICY
+    from ..dubbing.sync import FIXED_TEXT_TIMING_POLICY
     from ..llm.client import _llm_cache_settings
     effective_packs = (
         list(glossary_packs)
@@ -404,6 +405,7 @@ def _production_stage_config(
         },
         "dubbing": {
             "semantic_review_policy": SEMANTIC_REVIEW_POLICY,
+            "timing_policy": FIXED_TEXT_TIMING_POLICY,
             "semantic_llm_settings": _llm_cache_settings(tier2_config)
             if tier2_config
             else None,
@@ -1042,6 +1044,9 @@ def _dub_mix_and_render(
                             "min_tempo",
                             "max_tempo",
                             "max_slide_ms",
+                            "timing_rewrite_enabled",
+                            "rewrite_call_budget",
+                            "rewrite_budget_seconds",
                         )
                     },
                     "voice_sps": style.tts.voice_sps,
