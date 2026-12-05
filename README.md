@@ -63,6 +63,8 @@ When seeding or updating `jobs/<job>/glossary.json`, entries merge in strict 5-l
 4. **`glossaries/base.toml`**
 5. **Pass-0 and per-Chunk LLM discoveries** (never overwriting `pack_locked` entries)
 
+Job generation activates only pack entries found in source cues, the title, or content metadata. Use `[keep_named]` entries such as `"Claude Code" = { aliases = ["clawed code"] }` to keep a complete name and its transcription variants. Pass-0 prefers configured Tier-2, falls back to Tier-1, and requires one decision per `candidate_id` before freezing. Cache reuse requires the current `build_identity`; historical frozen files without it are rebuilt while preserving manual and `pack_locked` entries.
+
 Single-video Jobs never silently mutate persistent packs. Curate confirmed Job terms back into a target pack with `glossary promote` (defaults to `--dry-run`):
 
 ```bash

@@ -228,6 +228,7 @@ def compute_glossary_fingerprint(glossary_data: dict[str, Any] | None) -> str:
         "scope": str(gd.get("scope") or "chunk_local"),
         "frozen": bool(gd.get("frozen", False)),
         "frozen_range": frozen_range_norm,
+        "build_identity": gd.get("build_identity"),
     }
     return sha256_obj(payload)[:16]
 
@@ -235,11 +236,17 @@ def compute_glossary_fingerprint(glossary_data: dict[str, Any] | None) -> str:
 def is_glossary_frozen_for_range(
     glossary_data: dict[str, Any] | None,
     target_chunks: list[dict[str, Any]] | None = None,
+    *,
+    build_identity: str | None = None,
 ) -> bool:
-    """Return True if glossary_data is globally frozen and covers target_chunks (if specified)."""
+    """Verify a frozen range against the caller's current build input identity."""
     if not isinstance(glossary_data, dict) or not bool(glossary_data.get("frozen")):
         return False
     if str(glossary_data.get("scope") or "") != "global_pass0":
+        return False
+    if not isinstance(glossary_data.get("build_identity"), str) or not glossary_data["build_identity"]:
+        return False
+    if build_identity is None or glossary_data["build_identity"] != build_identity:
         return False
     if not target_chunks:
         return True
@@ -262,6 +269,26 @@ def is_glossary_frozen_for_range(
         except (TypeError, ValueError):
             return False
     return True
+
+
+def compute_pass0_build_identity(
+    chunk_pairs: list[tuple[str, list[dict[str, Any]]]], *, target_chunks: list[dict[str, Any]],
+    meta: dict[str, Any], model_identity: dict[str, Any], tone: Any,
+    glossary_data: dict[str, Any], recall_version: int, prompt_version: int,
+    max_candidates: int, batch_size: int, from_chunk: int | None, to_chunk: int | None,
+) -> str:
+    """Hash build inputs; persist no transcript, credentials or machine paths."""
+    return sha256_obj({
+        "chunks": target_chunks, "range": [from_chunk, to_chunk],
+        "asr": [[cid, [{key: cue.get(key) for key in
+                        ("id", "sentence_id", "text_en", "start_ms", "end_ms")} for cue in cues]]
+                for cid, cues in chunk_pairs],
+        "meta": meta, "model": model_identity, "tone": tone,
+        "packs": glossary_data.get("glossary_packs", []),
+        "seeds": glossary_data.get("term_entries", {}),
+        "recall_version": recall_version, "prompt_version": prompt_version,
+        "max_candidates": max_candidates, "batch_size": batch_size,
+    })
 
 
 def _record_term_conflict(

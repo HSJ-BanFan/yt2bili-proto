@@ -18,7 +18,7 @@ from yt2bili_proto.config import (
     resolve_audio_mix_config, stage_call_kwargs,
 )
 from yt2bili_proto.subtitle_variants import CHUNK_FILENAMES, STITCH_FILENAMES, chunk_output_for_variant
-from yt2bili_proto.utils import read_json, write_json
+from yt2bili_proto.utils import read_json, sha256_obj, write_json
 
 
 class ConvergenceTestCase(unittest.TestCase):
@@ -183,10 +183,11 @@ thinking_level="medium"
     def test_new_stages_reach_wire_with_toml_budget_and_thinking(self) -> None:
         tier1, tier2, fallback = self.configs()
         self.assertEqual(set(tier1.stage_overrides), {"glossary_pass0_global", "tier1_term_repair"})
-        self.assertEqual(tier2.stage_overrides, {})
+        self.assertEqual(set(tier2.stage_overrides), {"glossary_pass0_global"})
         self.assertEqual(fallback.stage_overrides, {})
         responses = [
-            ChatResponse('{"decisions":[{"source":"snapshot","action":"ignore"}]}'),
+            ChatResponse(json.dumps({"decisions": [{"candidate_id": sha256_obj(["candidate", "snapshot"]),
+                                                    "source": "snapshot", "action": "ignore"}]})),
             ChatResponse('[{"id":1,"zh":"一份快照"}]'),
         ]
         with patch.object(translator.urllib.request, "urlopen", side_effect=responses) as call:

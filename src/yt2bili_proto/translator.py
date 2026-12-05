@@ -67,6 +67,7 @@ from .glossary import (
     check_untranslated_generic_concepts,
     compose_glossary_packs,
     compute_glossary_fingerprint,
+    compute_pass0_build_identity,
     ensure_glossary_schema,
     filter_atomic_glossary,
     format_glossary_for_text,

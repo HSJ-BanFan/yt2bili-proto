@@ -349,7 +349,8 @@ def _serialize_glossary_pack_toml(pack: GlossaryPack) -> str:
         lines.append(f"description = {_toml_str(pack.description)}")
 
     kwn_entries = [e for e in pack.entries if e.policy == "keep_with_note"]
-    keep_entries = [e for e in pack.entries if e.policy == "keep"]
+    keep_entries = [e for e in pack.entries if e.policy == "keep" and not e.aliases]
+    named_entries = [e for e in pack.entries if e.policy == "keep" and e.aliases]
     trans_entries = [e for e in pack.entries if e.policy == "translate"]
 
     if keep_entries:
@@ -358,6 +359,12 @@ def _serialize_glossary_pack_toml(pack: GlossaryPack) -> str:
         for ent in keep_entries:
             lines.append(f"  {_toml_str(ent.source)},")
         lines.append("]")
+
+    if named_entries:
+        lines.extend(["", "[keep_named]"])
+        for ent in named_entries:
+            arr = ", ".join(_toml_str(a) for a in ent.aliases)
+            lines.append(f"{_toml_key(ent.source)} = {{ aliases = [{arr}] }}")
 
     if kwn_entries:
         lines.append("")

@@ -21,7 +21,14 @@ keep = [
 "worktree" = { note = "Git 多分支独立工作目录", aliases = ["git worktree", "worktrees"] }
 "MCP server" = { note = "模型上下文协议工具服务", aliases = ["MCP servers"] }
 
+[keep_named]
+"Claude Code" = { aliases = ["clawed code"] }
+"VS Code" = { aliases = ["Visual Studio Code"] }
+
 [translate]
+"code" = { target = "代码", strictness = "hard" }
+"code comments" = { target = "代码注释", strictness = "hard" }
+"review comments" = { target = "评审意见", strictness = "hard" }
 "context window" = { target = "上下文窗口", strictness = "hard", aliases = ["context windows"] }
 "system prompt" = { target = "系统提示词", strictness = "hard", aliases = ["system prompts"] }
 "sub-agent" = { target = "子助手", strictness = "hard", aliases = ["subagent", "sub agent", "sub-agents", "subagents"] }
