@@ -12,8 +12,22 @@ import time
 from typing import Any
 
 from ..config import AudioMixConfig, LLMConfig, RuntimeConfig
+from ..glossary import resolve_glossary_pack
 from ..llm import LLMCallTracker
 from .deps import PipelineDependencies, _supported_kwargs, resolve_deps
+
+
+def _normalize_pack_ref_name(ref: str) -> str:
+    """Resolve a pack name or TOML path to the canonical pack name stored in glossary.json."""
+    raw = str(ref or "").strip()
+    if not raw:
+        return ""
+    try:
+        return resolve_glossary_pack(raw).name
+    except Exception:
+        if raw.lower().endswith(".toml") or "/" in raw or "\\" in raw:
+            return Path(raw).stem
+        return raw
 
 
 @dataclass(slots=True)
@@ -34,6 +48,7 @@ def resolve_pass0_prelim_state(
     *,
     no_global_glossary_pass: bool,
     force_glossary: bool,
+    glossary_packs: Sequence[str] | None = None,
     extra_glossary_packs: Sequence[str] = (),
     deps: PipelineDependencies | None = None,
 ) -> Pass0PrelimState:
@@ -55,9 +70,23 @@ def resolve_pass0_prelim_state(
     prev_frozen_range = (
         existing_gd.get("frozen_range") if existing_gd is not None else None
     )
-    existing_packs = set(existing_gd.get("glossary_packs") or []) if existing_gd else set()
+    existing_packs = (
+        {str(p) for p in (existing_gd.get("glossary_packs") or []) if str(p)}
+        if existing_gd
+        else set()
+    )
+    candidate_refs: list[str] = list(extra_glossary_packs or ())
+    if existing_packs and glossary_packs:
+        # Check profile packs when glossary.json already records applied glossary_packs,
+        # preserving reuse for synthetic/legacy fixtures that omit glossary_packs.
+        candidate_refs = [*glossary_packs, *candidate_refs]
     missing_extra_packs = tuple(
-        str(pack) for pack in extra_glossary_packs if str(pack) and str(pack) not in existing_packs
+        dict.fromkeys(
+            name
+            for ref in candidate_refs
+            if (name := _normalize_pack_ref_name(str(ref)))
+            and name not in existing_packs
+        )
     )
     existing_frozen_covers = (
         existing_gd is not None
@@ -182,48 +211,68 @@ def run_pass0_global_blueprint(
             skip_flags,
         )
 
-    d.log(
-        f"[Pass-0 Phase 1/2] Preparing audio-first slice & local ASR across {len(target_chunks)} target chunk(s) "
-        f"(chunks {start}..{end}) ..."
+    frozen_pack_seed_only = (
+        prelim.existing_gd is not None
+        and d.is_glossary_frozen_for_range(prelim.existing_gd, target_chunks)
+        and not args.force_glossary
+        and bool(prelim.missing_extra_packs)
     )
-    pass0_cues_by_pos: dict[int, list[dict[str, Any]]] = {}
-    for pos, ch in enumerate(target_chunks):
-        prep_p0 = prepare_chunk_fn(
-            job_dir,
-            ch,
-            meta=meta,
-            asr_engine=args.asr_engine,
-            asr_model=args.asr_model,
-            asr_device=args.asr_device,
-            diarizer=getattr(args, "diarizer", None),
-            max_height=args.max_height,
-            detect_scene_cuts=not args.no_scene_detect,
-            force_glossary=bool(args.force_glossary),
-            full_source_path=full_source_path,
-            audio_only=True,
-        )
-        pass0_cues_by_pos[pos] = prep_p0["cues"]
-        if not prep_p0.get("audio_only", False):
-            prepped_by_pos[pos] = prep_p0
 
-    if audio_consistency == "global" and effective_bgm_mode_override is None:
-        mode_after_p0 = d.resolve_job_bgm_mode(
-            job_dir,
-            bgm_mode=requested_bgm_mode,
-            audio_consistency=audio_consistency,
-            full_source_path=full_source_path
-            or (Path(meta["source"]) if meta.get("source_type") == "local" else None),
+    if frozen_pack_seed_only:
+        d.log(
+            f"[Pass-0] Seeding missing Glossary Pack(s) {list(prelim.missing_extra_packs)} "
+            f"into frozen glossary.json without re-running ASR ..."
         )
-        if (job_dir / "bgm_decision.json").exists():
-            effective_bgm_mode_override = (
-                "none"
-                if (mode_after_p0 == "duck-original" and audio_cfg.orig_weight <= 0)
-                else mode_after_p0
+        pass0_chunks_input: list[tuple[dict[str, Any], list[dict[str, Any]]]] = [
+            (ch, []) for ch in target_chunks
+        ]
+    else:
+        d.log(
+            f"[Pass-0 Phase 1/2] Preparing audio-first slice & local ASR across {len(target_chunks)} target chunk(s) "
+            f"(chunks {start}..{end}) ..."
+        )
+        pass0_cues_by_pos: dict[int, list[dict[str, Any]]] = {}
+        for pos, ch in enumerate(target_chunks):
+            prep_p0 = prepare_chunk_fn(
+                job_dir,
+                ch,
+                meta=meta,
+                asr_engine=args.asr_engine,
+                asr_model=args.asr_model,
+                asr_device=args.asr_device,
+                diarizer=getattr(args, "diarizer", None),
+                max_height=args.max_height,
+                detect_scene_cuts=not args.no_scene_detect,
+                force_glossary=bool(args.force_glossary),
+                full_source_path=full_source_path,
+                audio_only=True,
             )
+            pass0_cues_by_pos[pos] = prep_p0["cues"]
+            if not prep_p0.get("audio_only", False):
+                prepped_by_pos[pos] = prep_p0
 
-    d.log(
-        "[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ..."
-    )
+        if audio_consistency == "global" and effective_bgm_mode_override is None:
+            mode_after_p0 = d.resolve_job_bgm_mode(
+                job_dir,
+                bgm_mode=requested_bgm_mode,
+                audio_consistency=audio_consistency,
+                full_source_path=full_source_path
+                or (Path(meta["source"]) if meta.get("source_type") == "local" else None),
+            )
+            if (job_dir / "bgm_decision.json").exists():
+                effective_bgm_mode_override = (
+                    "none"
+                    if (mode_after_p0 == "duck-original" and audio_cfg.orig_weight <= 0)
+                    else mode_after_p0
+                )
+
+        d.log(
+            "[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ..."
+        )
+        pass0_chunks_input = [
+            (ch, pass0_cues_by_pos[pos]) for pos, ch in enumerate(target_chunks)
+        ]
+
     pass0_tracker = LLMCallTracker()
     tone_kwargs = (
         {"tone": runtime_config.style_profile.tone}
@@ -239,10 +288,7 @@ def run_pass0_global_blueprint(
         },
     )
     pass0_gd = d.build_global_pass0_glossary(
-        [
-            (ch, pass0_cues_by_pos[pos])
-            for pos, ch in enumerate(target_chunks)
-        ],
+        pass0_chunks_input,
         meta=meta,
         glossary_path=prelim.glossary_path,
         force=bool(args.force_glossary),

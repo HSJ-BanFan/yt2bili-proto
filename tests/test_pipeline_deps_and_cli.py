@@ -746,3 +746,160 @@ def test_cli_glossary_promote_dry_run_terms_write_conflicts_and_json(tmp_path: P
     )
     assert code_txt == 0
     assert "Glossary Promotion Plan" in out_txt
+
+
+def test_pass0_frozen_glossary_custom_toml_pack_and_profile_switch_without_asr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Frozen Pass-0 glossary seeds new TOML/profile packs without re-running Pass-0 ASR and reuses on resume."""
+    jobs_dir, job_dir, _meta, chunks = _make_job(tmp_path, "frozen_pack_job", num_chunks=2)
+    cfg_path = tmp_path / "hermetic.toml"
+    cfg_path.write_text("", encoding="utf-8")
+    monkeypatch.delenv("YT2BILI_CONFIG", raising=False)
+
+    custom_pack = tmp_path / "my_custom_terms.toml"
+    custom_pack.write_text(
+        'name = "studio_terms"\n'
+        'version = "1.0"\n'
+        '[translate]\n'
+        '"RenderGraph" = { target = "渲染图", strictness = "hard" }\n',
+        encoding="utf-8",
+    )
+
+    write_json(
+        job_dir / "glossary.json",
+        {
+            "version": 2,
+            "scope": "global_pass0",
+            "frozen": True,
+            "frozen_range": {
+                "from_chunk": 0,
+                "to_chunk": 1,
+                "chunk_ids": ["chunk_000", "chunk_001"],
+            },
+            "glossary_packs": ["base", "ai_coding"],
+            "glossary": {"Agent": "智能体"},
+        },
+    )
+
+    pass0_prep_calls: list[str] = []
+    exec_calls: list[str] = []
+    completed_fps: dict[str, str] = {}
+
+    def fake_prepare(jdir: Path, ch: dict, *, audio_only: bool = False, **kw) -> dict:
+        if audio_only:
+            pass0_prep_calls.append(ch["chunk_id"])
+        return _fake_prep_dict(jdir / "chunks" / ch["chunk_id"], ch)
+
+    def fake_execute(jdir: Path, ch: dict, *, prep: dict, **kw) -> dict:
+        exec_calls.append(ch["chunk_id"])
+        gd = json.loads((jdir / "glossary.json").read_text(encoding="utf-8"))
+        from yt2bili_proto.glossary import compute_glossary_fingerprint, ensure_glossary_schema
+
+        completed_fps[ch["chunk_id"]] = compute_glossary_fingerprint(ensure_glossary_schema(gd))
+        return {"ok": True, "chunk_id": ch["chunk_id"], "chunk_title": ch["title"]}
+
+    def fake_is_completed(chunk_dir: Path, *, expected_glossary_fingerprint=None, **kw) -> bool:
+        cid = chunk_dir.name
+        return (
+            cid in completed_fps
+            and expected_glossary_fingerprint is not None
+            and completed_fps[cid] == expected_glossary_fingerprint
+        )
+
+    deps = PipelineDependencies(
+        log=lambda _msg: None,
+        resolve_cli_llm_configs=lambda _a: (LLMConfig(model="demo"), None, LLMConfig(model="fb")),
+        resolve_job_bgm_mode=lambda *a, **k: "none",
+        prepare_chunk_stage=fake_prepare,
+        execute_chunk_stage=fake_execute,
+        is_chunk_completed=fake_is_completed,
+    )
+
+    # (i) Run 1 with --glossary-pack <tmp>/my_custom_terms.toml (name="studio_terms"):
+    #     must seed the custom pack with ZERO Pass-0 audio_only ASR calls.
+    args_custom = _run_all_args(
+        jobs_dir,
+        "frozen_pack_job",
+        profile="tech_walkthrough",
+        glossary_packs=[str(custom_pack)],
+        config=str(cfg_path),
+        force_rerun=False,
+        no_prefetch=True,
+    )
+    out1 = chunk_flow.cmd_run_all(args_custom, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
+    assert out1["ok"] is True
+    assert pass0_prep_calls == []
+    assert out1["glossary_pass0"]["ran"] is True
+    assert out1["glossary_pass0"]["reused_frozen"] is False
+    seeded_gd = json.loads((job_dir / "glossary.json").read_text(encoding="utf-8"))
+    assert "studio_terms" in seeded_gd["glossary_packs"]
+    assert seeded_gd["glossary"]["RenderGraph"] == "渲染图"
+    assert exec_calls == ["chunk_000", "chunk_001"]
+
+    # (i-resume) Run 2 with the exact same .toml path must resolve name="studio_terms",
+    #            see missing_extra_packs == (), reuse frozen glossary, and skip both chunks!
+    prelim_resume = pass0_flow.resolve_pass0_prelim_state(
+        job_dir,
+        chunks,
+        no_global_glossary_pass=False,
+        force_glossary=False,
+        glossary_packs=("base", "ai_coding"),
+        extra_glossary_packs=(str(custom_pack),),
+        deps=deps,
+    )
+    assert prelim_resume.missing_extra_packs == ()
+    assert prelim_resume.existing_frozen_covers is True
+
+    exec_calls.clear()
+    out2 = chunk_flow.cmd_run_all(args_custom, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
+    assert out2["ok"] is True
+    assert pass0_prep_calls == []
+    assert out2["glossary_pass0"]["ran"] is False
+    assert out2["glossary_pass0"]["reused_frozen"] is True
+    assert out2["skipped"] == 2
+    assert out2["executed"] == 0
+    assert exec_calls == []
+
+    # (ii) Switch --profile to gaming_commentary on frozen glossary with ["base", "ai_coding", "studio_terms"]:
+    #      must detect missing profile packs ("gamedev_godot", "gaming_acg"), seed with ZERO Pass-0 ASR calls,
+    #      and then reuse frozen on the next resume!
+    prelim_switch = pass0_flow.resolve_pass0_prelim_state(
+        job_dir,
+        chunks,
+        no_global_glossary_pass=False,
+        force_glossary=False,
+        glossary_packs=("base", "gamedev_godot", "gaming_acg"),
+        extra_glossary_packs=(),
+        deps=deps,
+    )
+    assert prelim_switch.missing_extra_packs == ("gamedev_godot", "gaming_acg")
+    assert prelim_switch.existing_frozen_covers is False
+
+    args_gaming = _run_all_args(
+        jobs_dir,
+        "frozen_pack_job",
+        profile="gaming_commentary",
+        glossary_packs=None,
+        config=str(cfg_path),
+        force_rerun=False,
+        no_prefetch=True,
+    )
+    out3 = chunk_flow.cmd_run_all(args_gaming, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
+    assert out3["ok"] is True
+    assert pass0_prep_calls == []
+    assert out3["glossary_pass0"]["ran"] is True
+    assert out3["glossary_pass0"]["reused_frozen"] is False
+    switched_gd = json.loads((job_dir / "glossary.json").read_text(encoding="utf-8"))
+    assert "gamedev_godot" in switched_gd["glossary_packs"]
+    assert "gaming_acg" in switched_gd["glossary_packs"]
+    assert exec_calls == ["chunk_000", "chunk_001"]
+
+    exec_calls.clear()
+    out4 = chunk_flow.cmd_run_all(args_gaming, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
+    assert out4["ok"] is True
+    assert pass0_prep_calls == []
+    assert out4["glossary_pass0"]["ran"] is False
+    assert out4["glossary_pass0"]["reused_frozen"] is True
+    assert out4["skipped"] == 2
+    assert exec_calls == []

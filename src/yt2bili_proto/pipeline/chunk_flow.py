@@ -2470,6 +2470,7 @@ def cmd_run_all(
         target_chunks,
         no_global_glossary_pass=bool(getattr(args, "no_global_glossary_pass", False)),
         force_glossary=bool(args.force_glossary),
+        glossary_packs=glossary_packs,
         extra_glossary_packs=extra_glossary_packs,
         deps=d,
     )
