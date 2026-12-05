@@ -36,6 +36,10 @@ _Avoid_: Segment, slice, clip
 A single timed spoken utterance aligned between source speech, localized script, dubbed audio, and rendered subtitles.
 _Avoid_: Subtitle line, utterance, sentence
 
+**Source Caption Track**:
+An optional platform-provided or sidecar source-language caption stream—explicitly distinguished between human-authored and platform auto-generated provenance—used as read-only textual reference alongside local acoustic transcription without replacing acoustic timing authority.
+_Avoid_: External subtitle, reference SRT, auto caption
+
 **Glossary**:
 A Job-wide frozen terminology contract specifying how key domain terms are kept, localized, or annotated consistently across all Chunks.
 _Avoid_: Term list, dictionary, vocabulary
