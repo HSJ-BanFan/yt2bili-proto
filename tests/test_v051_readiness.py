@@ -1363,6 +1363,7 @@ class TestCue10OverflowAndCue18Underflow(unittest.TestCase):
                     glossary_data=gd,
                     tier2_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
                     rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
+                    timing_rewrite_enabled=True,
                 )
 
         c10, c18 = synced[0], synced[1]
@@ -1372,10 +1373,11 @@ class TestCue10OverflowAndCue18Underflow(unittest.TestCase):
         self.assertEqual(c10["overlap_ms"], 0)
         self.assertLessEqual(c10["applied_tempo"], 1.08)
 
-        self.assertEqual(c18["final_zh"], "我还是希望保持原来的工作方式。")
-        self.assertFalse(c18["timing_underflow"])
-        self.assertFalse(c18["needs_review"])
-        self.assertGreaterEqual(c18["fill_ratio"], 0.82)
+        self.assertEqual(c18["final_zh"], "我还是希望它……")
+        self.assertTrue(c18["timing_underflow"])
+        self.assertTrue(c18["needs_review"])
+        self.assertLess(c18["fill_ratio"], 0.82)
+        self.assertNotIn(18, captured_targets)
 
 
 class TestTier1IdAlignmentGuard(unittest.TestCase):

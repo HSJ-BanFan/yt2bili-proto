@@ -1,0 +1,101 @@
+{
+  "elapsed_seconds": 0.19645630000013625,
+  "counts": {
+    "semantic_transport": 1
+  },
+  "tts_calls": 3,
+  "inputs": [
+    {
+      "id": 22,
+      "text": "我觉得吧，当点击",
+      "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_007\\tts_synced\\cue_0022.wav",
+      "window_ms": 4139,
+      "sha256": "55c7e8e35e4093dbd071f17f5176d3fd59d4896b49dd27cb05603713569faa2c"
+    },
+    {
+      "id": 29,
+      "text": "你看这里，",
+      "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_007\\tts_synced\\cue_0029.wav",
+      "window_ms": 1200,
+      "sha256": "7c77708ce0b01bba653cf676ee877175c3f2a3b3cd99b9ad587b4a782ba7c899"
+    },
+    {
+      "id": 31,
+      "text": "好了，我们运行一下看看会发生什么。",
+      "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_007\\tts_synced\\cue_0031.wav",
+      "window_ms": 1762,
+      "sha256": "86f11607e91ae01588fb63fc7bcab00d74ca0d478b0a3be47678d21248b7c7a2"
+    }
+  ],
+  "decode_errors": 0,
+  "text_mismatches": 0,
+  "cues": [
+    {
+      "id": 22,
+      "final_tts_ms": 1715,
+      "applied_tempo": 1.0,
+      "needs_review": true,
+      "infeasible_reason": "underflow:41%(-2424ms)",
+      "actual_start_ms": 260,
+      "actual_end_ms": 1975,
+      "overlap_ms": 0,
+      "truncated_tail_ms": 0,
+      "timing_adaptation": {
+        "policy": "fixed-text-silence-tempo-v1",
+        "text_changed": false,
+        "state": "fixed_text",
+        "stop_reason": "",
+        "calls_used": 0,
+        "call_budget": 2,
+        "budget_seconds": 30.0,
+        "inflight_cancellation": false,
+        "output_ms": 1715
+      }
+    },
+    {
+      "id": 29,
+      "final_tts_ms": 684,
+      "applied_tempo": 1.0,
+      "needs_review": true,
+      "infeasible_reason": "underflow:57%(-516ms)",
+      "actual_start_ms": 5819,
+      "actual_end_ms": 6503,
+      "overlap_ms": 0,
+      "truncated_tail_ms": 0,
+      "timing_adaptation": {
+        "policy": "fixed-text-silence-tempo-v1",
+        "text_changed": false,
+        "state": "fixed_text",
+        "stop_reason": "",
+        "calls_used": 0,
+        "call_budget": 2,
+        "budget_seconds": 30.0,
+        "inflight_cancellation": false,
+        "output_ms": 684
+      }
+    },
+    {
+      "id": 31,
+      "final_tts_ms": 2081,
+      "applied_tempo": 1.18,
+      "needs_review": true,
+      "infeasible_reason": "overflow:2456ms>1762ms@1.18x",
+      "actual_start_ms": 8339,
+      "actual_end_ms": 10420,
+      "overlap_ms": 0,
+      "truncated_tail_ms": 0,
+      "timing_adaptation": {
+        "policy": "fixed-text-silence-tempo-v1",
+        "text_changed": false,
+        "state": "cannot_fit",
+        "stop_reason": "",
+        "calls_used": 0,
+        "call_budget": 2,
+        "budget_seconds": 30.0,
+        "inflight_cancellation": false,
+        "output_ms": 2081
+      }
+    }
+  ],
+  "limitation": "Already synthesized historical WAVs; synthetic semantic/rewrite/TTS transports; no live speed or listening claim"
+}

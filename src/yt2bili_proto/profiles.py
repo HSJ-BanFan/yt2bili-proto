@@ -111,6 +111,9 @@ class SyncProfileConfig:
     max_tempo: float = 1.18
     max_slide_ms: int = 350
     pause_preserve_ms: int = 450
+    timing_rewrite_enabled: bool = False
+    rewrite_call_budget: int = 2
+    rewrite_budget_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         _number(self.min_fill_ratio, 0.01, 1, "sync.min_fill_ratio")
@@ -121,6 +124,10 @@ class SyncProfileConfig:
             raise ProfileConfigError("sync: expected min_tempo <= comfort_tempo <= max_tempo")
         _number(self.max_slide_ms, 0, 5000, "sync.max_slide_ms", integer=True)
         _number(self.pause_preserve_ms, 0, 5000, "sync.pause_preserve_ms", integer=True)
+        if not isinstance(self.timing_rewrite_enabled, bool):
+            raise ProfileConfigError("sync.timing_rewrite_enabled must be boolean")
+        _number(self.rewrite_call_budget, 0, 100, "sync.rewrite_call_budget", integer=True)
+        _number(self.rewrite_budget_seconds, 0, 3600, "sync.rewrite_budget_seconds")
 
 
 @dataclass(frozen=True)

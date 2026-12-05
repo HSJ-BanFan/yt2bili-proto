@@ -1,0 +1,105 @@
+FFF                                                                      [100%]
+================================== FAILURES ===================================
+_________ test_ordinary_timing_keeps_text_and_synthesizes_once[1140] __________
+
+tmp_path = WindowsPath('C:/Users/33308/AppData/Local/Temp/yt2bili-issue37-20261205/red/test_ordinary_timing_keeps_tex0')
+duration = 1140
+
+    @pytest.mark.parametrize("duration", [1140, 300, 1800])
+    def test_ordinary_timing_keeps_text_and_synthesizes_once(tmp_path, duration):
+        calls = Counter()
+        source = cue()
+        adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
+        tempos = []
+    
+        def rubberband(src, dst, tempo):
+            tempos.append(tempo)
+            return _pure_python_rubberband(src, dst, tempo)
+    
+        synced, _ = sync_cues_and_assemble(
+            [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
+            tts_adapter=adapter, rubberband_fn=rubberband,
+            rewrite_hooks=hooks_for(calls), tier2_config=LLMConfig(model="synthetic"),
+            max_slide_ms=0,
+        )
+>       assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
+E       AssertionError: Ordinary timing must not translate or review candidates
+E       assert Counter({'rev...'rewrite': 1}) == Counter({'review': 1})
+E         
+E         Omitting 1 identical items, use -vv to show
+E         Left contains 1 more item:
+E         {'rewrite': 1}
+E         Use -v to get more diff
+
+tests\test_fixed_text_timing_37.py:53: AssertionError
+__________ test_ordinary_timing_keeps_text_and_synthesizes_once[300] __________
+
+tmp_path = WindowsPath('C:/Users/33308/AppData/Local/Temp/yt2bili-issue37-20261205/red/test_ordinary_timing_keeps_tex1')
+duration = 300
+
+    @pytest.mark.parametrize("duration", [1140, 300, 1800])
+    def test_ordinary_timing_keeps_text_and_synthesizes_once(tmp_path, duration):
+        calls = Counter()
+        source = cue()
+        adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
+        tempos = []
+    
+        def rubberband(src, dst, tempo):
+            tempos.append(tempo)
+            return _pure_python_rubberband(src, dst, tempo)
+    
+        synced, _ = sync_cues_and_assemble(
+            [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
+            tts_adapter=adapter, rubberband_fn=rubberband,
+            rewrite_hooks=hooks_for(calls), tier2_config=LLMConfig(model="synthetic"),
+            max_slide_ms=0,
+        )
+>       assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
+E       AssertionError: Ordinary timing must not translate or review candidates
+E       assert Counter({'rew... 'review': 2}) == Counter({'review': 1})
+E         
+E         Differing items:
+E         {'review': 2} != {'review': 1}
+E         Left contains 1 more item:
+E         {'rewrite': 3}
+E         Use -v to get more diff
+
+tests\test_fixed_text_timing_37.py:53: AssertionError
+_________ test_ordinary_timing_keeps_text_and_synthesizes_once[1800] __________
+
+tmp_path = WindowsPath('C:/Users/33308/AppData/Local/Temp/yt2bili-issue37-20261205/red/test_ordinary_timing_keeps_tex2')
+duration = 1800
+
+    @pytest.mark.parametrize("duration", [1140, 300, 1800])
+    def test_ordinary_timing_keeps_text_and_synthesizes_once(tmp_path, duration):
+        calls = Counter()
+        source = cue()
+        adapter = InMemoryTTSAdapter({source["zh_initial"]: duration})
+        tempos = []
+    
+        def rubberband(src, dst, tempo):
+            tempos.append(tempo)
+            return _pure_python_rubberband(src, dst, tempo)
+    
+        synced, _ = sync_cues_and_assemble(
+            [source], chunk_dir=tmp_path, chunk_duration_ms=2500, glossary={},
+            tts_adapter=adapter, rubberband_fn=rubberband,
+            rewrite_hooks=hooks_for(calls), tier2_config=LLMConfig(model="synthetic"),
+            max_slide_ms=0,
+        )
+>       assert calls == Counter(review=1), "Ordinary timing must not translate or review candidates"
+E       AssertionError: Ordinary timing must not translate or review candidates
+E       assert Counter({'rew... 'review': 2}) == Counter({'review': 1})
+E         
+E         Differing items:
+E         {'review': 2} != {'review': 1}
+E         Left contains 1 more item:
+E         {'rewrite': 3}
+E         Use -v to get more diff
+
+tests\test_fixed_text_timing_37.py:53: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_fixed_text_timing_37.py::test_ordinary_timing_keeps_text_and_synthesizes_once[1140]
+FAILED tests/test_fixed_text_timing_37.py::test_ordinary_timing_keeps_text_and_synthesizes_once[300]
+FAILED tests/test_fixed_text_timing_37.py::test_ordinary_timing_keeps_text_and_synthesizes_once[1800]
+3 failed in 1.24s

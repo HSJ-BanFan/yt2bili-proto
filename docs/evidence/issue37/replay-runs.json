@@ -1,0 +1,117 @@
+[
+  {
+    "side": "old",
+    "run": 1,
+    "elapsed_seconds": 0.18839250000019092,
+    "counts": {
+      "semantic_transport": 1,
+      "timing_rewrite": 7
+    },
+    "tts_calls": 8,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "new",
+    "run": 1,
+    "elapsed_seconds": 0.16470269999990705,
+    "counts": {
+      "semantic_transport": 1
+    },
+    "tts_calls": 3,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "old",
+    "run": 2,
+    "elapsed_seconds": 0.17663349999929778,
+    "counts": {
+      "semantic_transport": 1,
+      "timing_rewrite": 7
+    },
+    "tts_calls": 8,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "new",
+    "run": 2,
+    "elapsed_seconds": 0.14916330000414746,
+    "counts": {
+      "semantic_transport": 1
+    },
+    "tts_calls": 3,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "old",
+    "run": 3,
+    "elapsed_seconds": 0.17476190000161296,
+    "counts": {
+      "semantic_transport": 1,
+      "timing_rewrite": 7
+    },
+    "tts_calls": 8,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "new",
+    "run": 3,
+    "elapsed_seconds": 0.1524898999996367,
+    "counts": {
+      "semantic_transport": 1
+    },
+    "tts_calls": 3,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "old",
+    "run": 4,
+    "elapsed_seconds": 0.19163790000311565,
+    "counts": {
+      "semantic_transport": 1,
+      "timing_rewrite": 7
+    },
+    "tts_calls": 8,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "new",
+    "run": 4,
+    "elapsed_seconds": 0.15848769999865908,
+    "counts": {
+      "semantic_transport": 1
+    },
+    "tts_calls": 3,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "old",
+    "run": 5,
+    "elapsed_seconds": 0.19169560000591446,
+    "counts": {
+      "semantic_transport": 1,
+      "timing_rewrite": 7
+    },
+    "tts_calls": 8,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  },
+  {
+    "side": "new",
+    "run": 5,
+    "elapsed_seconds": 0.15781349999451777,
+    "counts": {
+      "semantic_transport": 1
+    },
+    "tts_calls": 3,
+    "decode_errors": 0,
+    "text_mismatches": 0
+  }
+]

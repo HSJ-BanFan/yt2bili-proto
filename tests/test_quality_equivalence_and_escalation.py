@@ -171,7 +171,8 @@ def test_pure_estimate_reaches_dubbing_without_repair(tmp_path):
         tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
         rewrite_hooks=SyncRewriteHooks(rewrite_groups=rewrite, rewrite_single=lambda **k: pytest.fail("Already fits"),
                                       review_cues=passing_semantic_review),
-        tier2_config=LLMConfig(model="synthetic-tier2"), max_rewrites=1)
+        tier2_config=LLMConfig(model="synthetic-tier2"), max_rewrites=1,
+        timing_rewrite_enabled=True)
     assert len(requests) == 1 and adapter.calls == [draft, repaired]
     assert synced[0]["final_zh"] == repaired and not synced[0]["needs_review"]
 
@@ -251,7 +252,8 @@ def test_cross_cue_exceptions_only_open_affected_neighbors(tmp_path, exception):
                  text_en=sources[i], zh_initial=z) for i, z in enumerate(texts)]
     synced, _ = sync_cues_and_assemble(cues, chunk_dir=tmp_path, chunk_duration_ms=4800, glossary={},
         rewrite_hooks=hooks, tts_adapter=adapter, rubberband_fn=_pure_python_rubberband,
-        tier2_config=LLMConfig(model="synthetic-tier2"), max_rewrites=1)
+        tier2_config=LLMConfig(model="synthetic-tier2"), max_rewrites=1,
+        timing_rewrite_enabled=True)
     assert [c["mutable"] for c in requests[0]["cues"]] == [True, True, False]
     assert Counter(adapter.calls) == Counter(texts)
     if exception == "boundary":

@@ -5,35 +5,91 @@ from __future__ import annotations
 import math
 import os
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 
-from ..config import ConfigError, HOMURA_MODEL, INDEX_API_URL, LLMConfig, LLMRequestRejectedError
+from ..config import ConfigError, HOMURA_MODEL, INDEX_API_URL, LLMConfig, LLMRequestRejectedError, StageLLMParams
 from ..pipeline.registries import TimingRewriter
 from ..profiles import ToneCardConfig
-from ..utils import count_spoken_syllables, ensure_dir, write_json
+from ..utils import count_spoken_syllables, ensure_dir, write_json, sha256_obj
+from ..source_captions import confirmed_evidence
 from ..translation.semantic import SEMANTIC_REVIEW_POLICY, GroupReviewOutcome, SemanticReviewResult, review_cues
-from .adapters import TTSAdapter, get_tts_adapter, resolve_voice
+from .adapters import TTSAdapter, TTSResult, get_tts_adapter, resolve_voice
 from .audio_ops import (
     SAMPLE_RATE,
     _read_mono_f32,
     _scale_word_boundaries,
     _write_stereo_s16,
+    _write_mono_s16,
+    _trim_dead_air_numpy,
     apply_rubberband_tempo,
 )
 from .slider import (
     _compute_cue_target_syl,
     _min_shorten_syllables,
-    _slide_group_boundaries,
     _sync_fit_rank,
 )
 
 if TYPE_CHECKING:
     from ..translator import LLMCallTracker
+
+
+FIXED_TEXT_TIMING_POLICY = "fixed-text-silence-tempo-v1"
+
+
+@dataclass
+class _RewriteBudget:
+    calls_left: int
+    seconds: float
+    deadline: float | None = None
+    stop_reason: str = ""
+
+    def remaining(self) -> float:
+        return self.seconds if self.deadline is None else max(0.0, self.deadline - time.monotonic())
+
+    def take(self) -> bool:
+        if self.stop_reason:
+            return False
+        if self.calls_left <= 0 or self.remaining() <= 0:
+            self.stop_reason = "rewrite_budget_exhausted"
+            return False
+        if self.deadline is None:
+            self.deadline = time.monotonic() + self.seconds
+        self.calls_left -= 1
+        return True
+
+    def config(self, config: LLMConfig | None) -> LLMConfig | None:
+        if config is None:
+            return None
+        # One semantic hook can issue a correction verification as well as a review.
+        timeout = max(0.001, min(config.timeout, math.floor(self.remaining() / 2)))
+        stages = {name: replace(params, timeout=min(params.timeout or timeout, timeout), retries=1)
+                  for name, params in config.stage_overrides.items()}
+        for name in ("batch_group_rewrite", "timing_fallback", "semantic_review"):
+            existing = stages.get(name, StageLLMParams())
+            stages[name] = replace(existing, timeout=min(existing.timeout or timeout, timeout), retries=1)
+        return replace(config, timeout=timeout, retries=1, stage_overrides=stages)
+
+
+def _plan_fixed_boundaries(group_states, *, max_slide_ms, chunk_duration_ms):
+    """Use declared silence; keep spoken source windows and outer group edges fixed."""
+    for index, st in enumerate(group_states):
+        next_start = (group_states[index + 1]["orig_start_ms"] if index + 1 < len(group_states)
+                      else st["group_end_ms"])
+        limit = min(chunk_duration_ms, next_start, st["group_end_ms"])
+        base = st["orig_base_window_ms"]
+        silence = max(0, limit - st["orig_end_ms"])
+        declared = max(0, st["orig_allowed_ms"] - base)
+        allowance = min(silence, declared, max_slide_ms)
+        if st["manual_override"] or not st["boundary_movable_after"]:
+            allowance = 0
+        st["allowed_ms"] = max(1, min(base + allowance, limit - st["start_ms"]))
+        st["allowed_window_ms"] = st["allowed_ms"]
 
 
 @dataclass(frozen=True)
@@ -107,6 +163,9 @@ def sync_cues_and_assemble(
     min_tempo: float = 0.88,
     max_tempo: float = 1.18,
     max_rewrites: int = 2,
+    timing_rewrite_enabled: bool = False,
+    rewrite_call_budget: int = 2,
+    rewrite_budget_seconds: float = 30.0,
     max_slide_ms: int = 350,
     voice_sps: float = 4.55,
     timing_rewriter: TimingRewriter | None = None,
@@ -122,8 +181,34 @@ def sync_cues_and_assemble(
     semantic_tone: ToneCardConfig | None = None,
     semantic_context: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], Path]:
-    """Group-aware bidirectional A/V sync: Concurrent TTS -> Zero-LLM Boundary Sliding -> Whole-Group Tier-2 (or Homura fallback) -> Parallel Rubberband -> Honest `needs_review` canvas."""
-    cache_dir = ensure_dir(chunk_dir / "tts_cache")
+    """Accept semantics, synthesize fixed text, then adapt within declared silence and tempo limits.
+
+    max_rewrites retains its per-stage round cap and zero-disable behavior. The separate
+    per-group call/deadline budget covers both rewrite routes and candidate reviews.
+    Arbitrary hooks and in-flight requests cannot be forcibly cancelled here.
+    """
+    if not 0 < min_tempo <= 1 <= comfort_tempo <= max_tempo or not math.isfinite(max_tempo):
+        raise ConfigError("sync: expected 0 < min_tempo <= 1 <= comfort_tempo <= max_tempo")
+    if not isinstance(timing_rewrite_enabled, bool):
+        raise ConfigError("sync.timing_rewrite_enabled must be boolean")
+    if isinstance(rewrite_call_budget, bool) or not isinstance(rewrite_call_budget, int) or rewrite_call_budget < 0:
+        raise ConfigError("sync.rewrite_call_budget must be a nonnegative integer")
+    if isinstance(rewrite_budget_seconds, bool) or not math.isfinite(rewrite_budget_seconds) or rewrite_budget_seconds < 0:
+        raise ConfigError("sync.rewrite_budget_seconds must be finite and nonnegative")
+    from ..llm.client import _llm_cache_settings
+    audio_identity = sha256_obj({
+        "policy": FIXED_TEXT_TIMING_POLICY, "voice": resolve_voice(voice), "rate": tts_rate,
+        "provider": tts_provider, "speaker_voices": speaker_voices,
+        "model_policy": [tier2_config.model, _llm_cache_settings(tier2_config)] if tier2_config else None,
+        "fallback_policy": [fallback_config.model, _llm_cache_settings(fallback_config)] if fallback_config else None,
+        "layout": [(c["id"], c["start_ms"], c["end_ms"], c.get("allowed_window_ms"),
+                    c.get("sentence_id"), c.get("speaker_id"), c.get("boundary_movable_after"))
+                   for c in translated_cues],
+        "quality": [min_tempo, comfort_tempo, max_tempo, max_slide_ms, min_fill_ratio,
+                    timing_rewrite_enabled, rewrite_call_budget, rewrite_budget_seconds],
+        "tone": asdict(semantic_tone) if semantic_tone else None,
+    })
+    cache_dir = ensure_dir(chunk_dir / "tts_cache" / audio_identity)
     synced_dir = ensure_dir(chunk_dir / "tts_synced")
     eff_glossary_data: dict[str, Any] = glossary_data if glossary_data is not None else glossary
 
@@ -156,6 +241,7 @@ def sync_cues_and_assemble(
     resolved_voice = resolve_voice(voice)
     adapter = tts_adapter or get_tts_adapter(provider=tts_provider, voice=resolved_voice, rate=tts_rate)
     voice_adapters = {None: adapter}
+    synthesis_results = {}
 
     def cue_route(cue):
         speaker = cue.get("speaker_id")
@@ -183,14 +269,29 @@ def sync_cues_and_assemble(
         for cue, text in pairs:
             selected_voice = cue_route(cue)
             cue_adapter(cue)
-            batches.setdefault(selected_voice, []).append(text)
-        return {
+            if (selected_voice, text) not in synthesis_results:
+                batches.setdefault(selected_voice, []).append(text)
+        new_results = {
             (selected_voice, text): result
             for selected_voice, texts in batches.items()
             for text, result in voice_adapters[selected_voice]
             .synthesize_batch(texts, cache_dir, max_concurrency=tts_concurrency)
             .items()
         }
+        for key, result in new_results.items():
+            samples = _read_mono_f32(result.wav_path)
+            trimmed, lead_ms = _trim_dead_air_numpy(samples, threshold=1 / 32768)
+            if len(trimmed) < len(samples):
+                path = cache_dir / (sha256_obj([str(result.wav_path), key]) + "_silence.wav")
+                _write_mono_s16(path, trimmed)
+                duration = round(len(trimmed) * 1000 / SAMPLE_RATE)
+                boundaries = [dict(wb, start_ms=max(0, wb["start_ms"] - lead_ms),
+                    end_ms=min(duration, max(0, wb["end_ms"] - lead_ms)),
+                    duration_ms=max(0, min(duration, wb["end_ms"] - lead_ms) - max(0, wb["start_ms"] - lead_ms)))
+                    for wb in result.word_boundaries]
+                result = TTSResult(path, duration, result.leading_trim_ms + lead_ms, boundaries)
+            synthesis_results[key] = result
+        return synthesis_results
 
     # Phase 1: Resolve overrides & synthesize initial TTS for ALL cues concurrently via synthesize_batch
     prepared: list[dict[str, Any]] = []
@@ -333,6 +434,14 @@ def sync_cues_and_assemble(
                 st["boundary_movable_after"] = False
             group_idx_by_cid[st["cid"]] = (g_idx, pos)
 
+    budgets = [_RewriteBudget(rewrite_call_budget, rewrite_budget_seconds) for _ in groups]
+    candidate_reviews = {}
+    fallback_candidates = set()
+    for g_idx, g_states in enumerate(groups):
+        if any((st["cue"].get("semantic_review") or {}).get("status") == "source_uncertain"
+               or (st["cue"].get("source_uncertain") and not confirmed_evidence(st["cue"])) for st in g_states):
+            budgets[g_idx].stop_reason = "source_uncertain"
+
     def review_candidate(g_states, candidate_texts):
         if all(text == st["best_zh"] for st, text in zip(g_states, candidate_texts)):
             return candidate_texts, None
@@ -342,14 +451,32 @@ def sync_cues_and_assemble(
             locked=st["semantic_locked"], manual_override=st["semantic_locked"])
             for st in states]
         gid = ":".join(str(st["cid"]) for st in g_states)
+        g_idx, _ = group_idx_by_cid[g_states[0]["cid"]]
+        budget = budgets[g_idx]
+        key = sha256_obj({"group": gid, "cues": candidate_cues, "context": semantic_context,
+            "glossary": eff_glossary_data, "tone": asdict(active_tone) if active_tone else None,
+            "policy": SEMANTIC_REVIEW_POLICY})
+        if key in candidate_reviews:
+            return candidate_reviews[key]
+        if not budget.take():
+            outcome = GroupReviewOutcome(gid, tuple(st["cid"] for st in g_states),
+                "request_failure", key, budget.stop_reason)
+            return None, outcome
         result = review_fn(candidate_cues, glossary_data=eff_glossary_data,
-            llm_config=tier2_config, tracker=tracker, tone=semantic_tone, context=semantic_context, review_group_ids={gid})
+            llm_config=budget.config(tier2_config), tracker=tracker, tone=semantic_tone,
+            context=semantic_context, review_group_ids={gid},
+            cache_path=chunk_dir / "semantic_review_cache.json")
         semantic_reports.append(dict(result.report(), phase="timing_candidate", group_id=gid))
         outcome = next(o for o in result.outcomes if o.group_id == gid)
         if tier2_config is not None and not outcome.accepted:
+            if outcome.status == "source_uncertain":
+                budget.stop_reason = "source_uncertain"
+            candidate_reviews[key] = (None, outcome)
             return None, outcome
         reviewed = {c["id"]: c["zh_initial"] for c in result.cues}
-        return [reviewed[st["cid"]] for st in g_states], outcome
+        accepted = [reviewed[st["cid"]] for st in g_states], outcome
+        candidate_reviews[key] = accepted
+        return accepted
 
     def _group_min_syls(g_states: list[dict[str, Any]]) -> list[int]:
         out: list[int] = []
@@ -448,48 +575,17 @@ def sync_cues_and_assemble(
 
     # Phase 1.5: Zero-LLM internal boundary sliding across every sentence_id group
     for g_states in groups:
-        _slide_group_boundaries(
-            g_states,
-            max_slide_ms=max_slide_ms,
-            min_fill_ratio=min_fill_ratio,
-            comfort_tempo=comfort_tempo,
-            min_tempo=min_tempo,
-            max_tempo=max_tempo,
-        )
+        _plan_fixed_boundaries(g_states, max_slide_ms=max_slide_ms, chunk_duration_ms=chunk_duration_ms)
 
-    # Rubberband-safe natural deadband thresholds to prevent unnecessary LLM+TTS churn
-    soft_shorten_tempo = min(max_tempo, comfort_tempo + 0.04)
     round2_shorten_tempo = min(max_tempo, comfort_tempo + 0.07)
-    expand_slowdown_floor = min(min_fill_ratio, max(0.78, min_fill_ratio * min_tempo + 0.04))
 
     def _cue_needs_shorten(b_ms: int, allow_w: int, syl_now: int, coh_ok: bool, batch_round: int) -> bool:
-        if b_ms <= allow_w * comfort_tempo:
+        if not timing_rewrite_enabled or b_ms <= allow_w * max_tempo:
             return False
         min_floor = _min_shorten_syllables(allow_w)
-        if syl_now <= min_floor and (b_ms <= allow_w * max_tempo or batch_round > 0) and coh_ok:
-            return False
-        if coh_ok and b_ms <= allow_w * soft_shorten_tempo and (b_ms - allow_w * comfort_tempo) <= 160:
+        if syl_now <= min_floor and batch_round > 0 and coh_ok:
             return False
         return True
-
-    def _cue_needs_expand(
-        st: dict[str, Any], b_ms: int, base_w: int, coh_ok: bool, batch_round: int
-    ) -> bool:
-        if b_ms >= base_w * min_fill_ratio or (base_w - b_ms) < 460:
-            return False
-        if coh_ok and b_ms >= base_w * expand_slowdown_floor:
-            return False
-        return (
-            _compute_cue_target_syl(
-                st,
-                "expand",
-                batch_round,
-                voice_sps=voice_sps,
-                min_fill_ratio=min_fill_ratio,
-                comfort_tempo=comfort_tempo,
-            )
-            is not None
-        )
 
     # Phase 2A: Whole-Group Joint Tier-2 Escalation (up to 2 rounds; Round 2 gated to high-risk defects)
     if tier2_config is not None and max_rewrites > 0:
@@ -498,7 +594,7 @@ def sync_cues_and_assemble(
             flagged_group_refs: list[tuple[dict[str, Any], list[dict[str, Any]], bool]] = []
 
             for g_idx, g_states in enumerate(groups):
-                if all(st["manual_override"] for st in g_states):
+                if all(st["manual_override"] for st in g_states) or budgets[g_idx].stop_reason:
                     continue
                 coh_ok, coh_issues = _check_group(g_states, use_ref=False)
                 if batch_round > 0 and coh_ok:
@@ -544,9 +640,6 @@ def sync_cues_and_assemble(
                         if _cue_needs_shorten(b_ms, allow_w, syl_now, coh_ok, batch_round):
                             direction = "shorten"
                             group_needs_action = True
-                        elif _cue_needs_expand(st, b_ms, base_w, coh_ok, batch_round):
-                            direction = "expand"
-                            group_needs_action = True
                         elif local_issues[pos]:
                             direction = "coherence"
 
@@ -579,15 +672,9 @@ def sync_cues_and_assemble(
                 for pos, (st, request) in enumerate(zip(g_states, cue_payloads)):
                     seam = any(i.startswith(("boundary_duplicate:", "adjacent_duplicate:")) for i in local_issues[pos])
                     at_floor = request["direction"] == "shorten" and count_spoken_syllables(st["best_zh"]) <= _min_shorten_syllables(st["allowed_ms"])
-                    initial_syl = count_spoken_syllables(st["zh_initial"])
-                    expansion_ceiling = min(
-                        max(initial_syl + 2, int(round(6.6 * st["base_window_ms"] * 0.98 / 1000)) + 2),
-                        max(int(initial_syl * 1.65), initial_syl + 3, int(math.ceil(initial_syl * 2.6))),
-                    )
-                    at_ceiling = request["direction"] == "expand" and count_spoken_syllables(st["best_zh"]) >= expansion_ceiling
                     if seam:
                         cross_indices.add(pos)
-                    if at_floor or at_ceiling:
+                    if at_floor:
                         cross_indices.update(i for i in (pos - 1, pos, pos + 1) if 0 <= i < len(g_states))
                 for pos, request in enumerate(cue_payloads):
                     request["mutable"] = not request["locked"] and (request["direction"] != "ok" or pos in cross_indices)
@@ -621,20 +708,20 @@ def sync_cues_and_assemble(
             low_risk_kwargs: dict[str, Any] = (
                 {"low_risk_config": fallback_config} if has_custom_low_risk_fallback else {}
             )
-            try:
-                rewrites = rewrite_groups(
-                    flagged_groups,
-                    glossary=glossary,
-                    glossary_data=eff_glossary_data,
-                    tone=active_tone,
-                    tier2_config=tier2_config,
-                    tracker=tracker,
-                    **low_risk_kwargs,
-                )
-            except (ConfigError, LLMRequestRejectedError):
-                raise
-            except Exception as exc:
-                for g_req, g_states, _ in flagged_group_refs:
+            rewrites = {}
+            for g_req, g_states, _ in flagged_group_refs:
+                g_idx, _ = group_idx_by_cid[g_states[0]["cid"]]
+                budget = budgets[g_idx]
+                if not budget.take():
+                    continue
+                try:
+                    rewrites.update(rewrite_groups([g_req], glossary=glossary,
+                        glossary_data=eff_glossary_data, tone=active_tone,
+                        tier2_config=budget.config(tier2_config), tracker=tracker,
+                        **({"low_risk_config": budget.config(fallback_config)} if low_risk_kwargs else {})))
+                except (ConfigError, LLMRequestRejectedError):
+                    raise
+                except Exception as exc:
                     for c_req, st in zip(g_req["cues"], g_states):
                         if c_req["direction"] != "ok" and not st["manual_override"]:
                             st["rewrite_history"].append(
@@ -648,7 +735,6 @@ def sync_cues_and_assemble(
                                     "reason": f"tier2_error:{str(exc)[:180]}",
                                 }
                             )
-                break
 
             valid_group_cands: list[tuple[dict[str, Any], list[dict[str, Any]], list[str], GroupReviewOutcome | None]] = []
             texts_to_synth: list[tuple[dict, str]] = []
@@ -777,11 +863,16 @@ def sync_cues_and_assemble(
                 valid_group_cands.append((g_req, g_states, cand_zhs, semantic_outcome))
                 for cz, st in zip(cand_zhs, g_states):
                     if cz != st["best_zh"]:
-                        texts_to_synth.append((st["cue"], cz))
+                        g_idx, _ = group_idx_by_cid[st["cid"]]
+                        if budgets[g_idx].remaining() > 0:
+                            texts_to_synth.append((st["cue"], cz))
 
             cand_tts_map = synthesize_for_cues(texts_to_synth) if texts_to_synth else {}
 
             for g_req, g_states, cand_zhs, semantic_outcome in valid_group_cands:
+                if any(cz != st["best_zh"] and (cue_route(st["cue"]), cz) not in cand_tts_map
+                       for cz, st in zip(cand_zhs, g_states)):
+                    continue
                 cur_score = _group_fit_score(g_states)
                 cand_states: list[dict[str, Any]] = []
                 for st, cz in zip(g_states, cand_zhs):
@@ -793,14 +884,7 @@ def sync_cues_and_assemble(
                         cloned["best_ms"] = c_res.duration_ms
                     cand_states.append(cloned)
 
-                _slide_group_boundaries(
-                    cand_states,
-                    max_slide_ms=max_slide_ms,
-                    min_fill_ratio=min_fill_ratio,
-                    comfort_tempo=comfort_tempo,
-                    min_tempo=min_tempo,
-                    max_tempo=max_tempo,
-                )
+                _plan_fixed_boundaries(cand_states, max_slide_ms=max_slide_ms, chunk_duration_ms=chunk_duration_ms)
                 cand_score = _group_fit_score(cand_states)
                 accepted_group = cand_score > cur_score
 
@@ -854,19 +938,19 @@ def sync_cues_and_assemble(
             continue
         g_idx, pos_in_group = group_idx_by_cid[st["cid"]]
         g_states = groups[g_idx]
+        budget = budgets[g_idx]
+        if budget.stop_reason or not timing_rewrite_enabled:
+            continue
         base_w = st["base_window_ms"]
         allow_w = st["allowed_ms"]
         coh_ok_fb, _ = _check_group(g_states, use_ref=False)
         syl_now_fb = count_spoken_syllables(st["best_zh"])
-        is_underflow_fallback = _cue_needs_expand(
-            st, st["best_ms"], base_w, coh_ok_fb, 1
-        )
         is_shorten_fallback_no_t2 = _cue_needs_shorten(
             st["best_ms"], allow_w, syl_now_fb, coh_ok_fb, 0
         )
         need_fallback = (
-            tier2_config is None and (is_shorten_fallback_no_t2 or is_underflow_fallback)
-        ) or (tier2_config is not None and (st["best_ms"] > allow_w * max_tempo or is_underflow_fallback))
+            tier2_config is None and is_shorten_fallback_no_t2
+        ) or (tier2_config is not None and st["best_ms"] > allow_w * max_tempo)
         if not need_fallback:
             continue
 
@@ -874,6 +958,11 @@ def sync_cues_and_assemble(
         next_zh = states[flat_idx + 1]["best_zh"] if flat_idx + 1 < len(states) else ""
 
         def _try_commit_homura(cand_zh: str, direction: str, target_syl: int) -> tuple[bool, int]:
+            candidate_key = (g_idx, tuple(cand_zh if i == pos_in_group else s["best_zh"]
+                                          for i, s in enumerate(g_states)))
+            if cand_zh == st["best_zh"] or candidate_key in fallback_candidates:
+                return False, st["best_ms"]
+            fallback_candidates.add(candidate_key)
             if len(g_states) == 1:
                 ok_sem, sem_issues = check_semantic_integrity_fn(
                     st["en_clean"],
@@ -922,21 +1011,17 @@ def sync_cues_and_assemble(
                 )
                 return False, st["best_ms"]
 
-            cand_res = cue_adapter(st["cue"]).synthesize(cand_zh, cache_dir)
+            if budget.remaining() <= 0:
+                budget.stop_reason = "rewrite_budget_exhausted"
+                return False, st["best_ms"]
+            cand_res = synthesize_for_cues([(st["cue"], cand_zh)])[(cue_route(st["cue"]), cand_zh)]
             cand_ms = cand_res.duration_ms
             cur_score = _group_fit_score(g_states)
             cand_states = [dict(s) for s in g_states]
             cand_states[pos_in_group]["best_zh"] = cand_zh
             cand_states[pos_in_group]["best_res"] = cand_res
             cand_states[pos_in_group]["best_ms"] = cand_ms
-            _slide_group_boundaries(
-                cand_states,
-                max_slide_ms=max_slide_ms,
-                min_fill_ratio=min_fill_ratio,
-                comfort_tempo=comfort_tempo,
-                min_tempo=min_tempo,
-                max_tempo=max_tempo,
-            )
+            _plan_fixed_boundaries(cand_states, max_slide_ms=max_slide_ms, chunk_duration_ms=chunk_duration_ms)
             improved = _group_fit_score(cand_states) > cur_score
             st["rewrite_history"].append(
                 {
@@ -996,6 +1081,8 @@ def sync_cues_and_assemble(
                     else:
                         target_syl = syl_now
 
+                if not budget.take():
+                    break
                 cand_zh = rewrite_single(
                     text_en=st["en_clean"],
                     zh_initial=st["zh_initial"],
@@ -1003,7 +1090,7 @@ def sync_cues_and_assemble(
                     glossary=glossary,
                     glossary_data=eff_glossary_data,
                     direction="shorten",
-                    fallback_config=fallback_config,
+                    fallback_config=budget.config(fallback_config or LLMConfig(model=HOMURA_MODEL)),
                     prev_zh=prev_zh,
                     next_zh=next_zh,
                     tracker=tracker,
@@ -1014,40 +1101,6 @@ def sync_cues_and_assemble(
                 allow_w = st["allowed_ms"]
                 if base_w * min_fill_ratio <= st["best_ms"] <= allow_w * comfort_tempo:
                     break
-        elif st["best_ms"] < base_w * min_fill_ratio and (base_w - st["best_ms"]) >= 450:
-            init_syl = count_spoken_syllables(st["zh_initial"])
-            win_upper = max(init_syl + 2, int(round(6.6 * (base_w * 0.98 / 1000.0))) + 2)
-            ratio_cap = max(init_syl + 3, int(math.ceil(init_syl * 2.6)))
-            max_exp = min(win_upper, max(int(math.floor(init_syl * 1.65)), ratio_cap))
-            cur_zh = st["best_zh"]
-            cur_ms = st["best_ms"]
-            for r_idx in range(min(2, max_rewrites)):
-                syl_now = count_spoken_syllables(cur_zh)
-                raw_rate = syl_now / max(0.3, cur_ms / 1000.0)
-                rate_sps = max(3.5, min(6.2 if r_idx == 0 else 6.8, raw_rate))
-                target_ms = base_w * (0.93 if r_idx == 0 else 0.96)
-                target_syl = max(syl_now + 2, min(max_exp, int(round(rate_sps * (target_ms / 1000.0)))))
-                if target_syl <= syl_now:
-                    break
-                cand_zh = rewrite_single(
-                    text_en=st["en_clean"],
-                    zh_initial=st["zh_initial"],
-                    target_syllables=target_syl,
-                    glossary=glossary,
-                    glossary_data=eff_glossary_data,
-                    direction="expand",
-                    fallback_config=fallback_config,
-                    prev_zh=prev_zh,
-                    next_zh=next_zh,
-                    tracker=tracker,
-                )
-                _, cand_ms = _try_commit_homura(cand_zh, "expand", target_syl)
-                cur_zh, cur_ms = cand_zh, cand_ms
-                base_w = st["base_window_ms"]
-                allow_w = st["allowed_ms"]
-                if base_w * min_fill_ratio <= st["best_ms"] <= allow_w * 1.04:
-                    break
-
     # Final group coherence & tiered terminology audit (used for honest needs_review + soft warnings)
     final_group_coherence: dict[int, tuple[bool, list[str]]] = {}
     final_group_soft_warnings: dict[int, list[dict[str, Any]]] = {}
@@ -1070,6 +1123,18 @@ def sync_cues_and_assemble(
         allowed_ms = st["allowed_ms"]
         best_res = st["best_res"]
         best_ms = st["best_ms"]
+        g_idx, _ = group_idx_by_cid[st["cid"]]
+        budget = budgets[g_idx]
+        st["cue"]["timing_adaptation"] = {
+            "policy": FIXED_TEXT_TIMING_POLICY,
+            "text_changed": st["best_zh"] != st["zh_initial"],
+            "state": "cannot_fit" if best_ms > allowed_ms * max_tempo else "fixed_text",
+            "stop_reason": budget.stop_reason,
+            "calls_used": rewrite_call_budget - budget.calls_left,
+            "call_budget": rewrite_call_budget,
+            "budget_seconds": rewrite_budget_seconds,
+            "inflight_cancellation": False,
+        }
 
         applied_tempo = 1.0
         needs_rb = False
@@ -1081,13 +1146,6 @@ def sync_cues_and_assemble(
             needed = max(1.002, best_ms / target_fit_ms)
             cand_tempo = min(needed, max_tempo)
             if cand_tempo > 1.001:
-                applied_tempo = cand_tempo
-                needs_rb = True
-        elif best_ms > 0 and best_ms < base_window_ms * 0.88:
-            target_slow_ms = min(float(allowed_ms), base_window_ms * 0.93)
-            needed_slow = best_ms / max(1.0, target_slow_ms)
-            cand_tempo = max(min_tempo, min(0.99, needed_slow))
-            if cand_tempo < 0.99:
                 applied_tempo = cand_tempo
                 needs_rb = True
 
@@ -1117,6 +1175,14 @@ def sync_cues_and_assemble(
         with ThreadPoolExecutor(max_workers=rb_workers) as rb_exec:
             for j_idx, out_ms in rb_exec.map(_run_rb_job, rb_jobs):
                 rb_durations[j_idx] = out_ms
+
+    for idx, plan in enumerate(phase3_plans):
+        st = plan["st"]
+        actual_ms = rb_durations.get(idx, st["best_ms"])
+        st["cue"]["timing_adaptation"].update(
+            state="cannot_fit" if actual_ms > st["allowed_ms"] else "fixed_text",
+            output_ms=actual_ms,
+        )
 
     synced_cues: list[dict[str, Any]] = []
     for idx, plan in enumerate(phase3_plans):

@@ -558,6 +558,7 @@ retries = 1
             result, master = dubber.sync_cues_and_assemble(
                 [cue], chunk_dir=self.root, chunk_duration_ms=1500, glossary={},
                 fallback_config=cfg, max_rewrites=1,
+                timing_rewrite_enabled=True,
             )
         self.assert_request(123)
         self.assertEqual(result[0]["rewrite_provider"], "fallback:example-model")

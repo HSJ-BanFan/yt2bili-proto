@@ -704,10 +704,8 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
             thinking_level="medium",
             retries=2,
         )
-        # Combined 2-group batch truncates -> split: group 1 succeeds, group 2 truncates at leaf;
-        # then dubber falls back to single-cue Homura for cue 2, which still leaves it too long.
+        # Each group owns a request budget. A failed group cannot contaminate its healthy neighbor.
         self.responses.extend([
-            FakeChatResponse('[{"id":1,"zh":"截断', finish_reason="length"),
             FakeChatResponse('[{"id":1,"zh":"缩短成功。","original_target":"第一条太长了。"}]', finish_reason="stop"),
             FakeChatResponse("", finish_reason="length", reasoning_content="ran out of budget"),
             FakeChatResponse("第二条还是太长了。", finish_reason="stop"),
@@ -725,6 +723,8 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
                 glossary={},
                 tier2_config=cfg,
                 max_rewrites=1,
+                timing_rewrite_enabled=True,
+                rewrite_call_budget=3,
                 rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
             )
         self.assertTrue(master.exists())
