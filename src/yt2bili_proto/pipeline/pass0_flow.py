@@ -145,6 +145,7 @@ def run_pass0_global_blueprint(
     extra_glossary_packs: Sequence[str] = (),
     hermetic: bool = False,
     deps: PipelineDependencies | None = None,
+    before_video: Callable[[], Path | None] | None = None,
 ) -> tuple[
     dict[int, dict[str, Any]],
     dict[str, Any] | None,
@@ -196,21 +197,6 @@ def run_pass0_global_blueprint(
         if not prep_p0.get("audio_only", False):
             prepped_by_pos[pos] = prep_p0
 
-    if audio_consistency == "global" and effective_bgm_mode_override is None:
-        mode_after_p0 = d.resolve_job_bgm_mode(
-            job_dir,
-            bgm_mode=requested_bgm_mode,
-            audio_consistency=audio_consistency,
-            full_source_path=full_source_path
-            or (Path(meta["source"]) if meta.get("source_type") == "local" else None),
-        )
-        if (job_dir / "bgm_decision.json").exists():
-            effective_bgm_mode_override = (
-                "none"
-                if (mode_after_p0 == "duck-original" and audio_cfg.orig_weight <= 0)
-                else mode_after_p0
-            )
-
     d.log(
         "[Pass-0 Phase 2/2] Global statistical recall + LLM 4-way classification & freeze ..."
     )
@@ -245,6 +231,16 @@ def run_pass0_global_blueprint(
         **tone_kwargs,
         **pack_kwargs,
     )
+    if before_video is not None:
+        full_source_path = before_video()
+    if audio_consistency == "global" and effective_bgm_mode_override is None:
+        mode_after_p0 = d.resolve_job_bgm_mode(
+            job_dir, bgm_mode=requested_bgm_mode, audio_consistency=audio_consistency,
+            full_source_path=full_source_path
+            or (Path(meta["source"]) if meta.get("source_type") == "local" else None))
+        if (job_dir / "bgm_decision.json").exists():
+            effective_bgm_mode_override = (
+                "none" if mode_after_p0 == "duck-original" and audio_cfg.orig_weight <= 0 else mode_after_p0)
     pass0_active = True
     active_glossary_fp = d.compute_glossary_fingerprint(pass0_gd)
     pass0_usage = pass0_tracker.summary()

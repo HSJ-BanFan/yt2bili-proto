@@ -1,0 +1,279 @@
+{
+  "baseline_revision": "0b3d46887f100bac3f0bd0726d6987ef25fa84e8",
+  "repetitions": 5,
+  "controlled_delay_s": 0.2,
+  "logical_cpus": 12,
+  "measurement": "run-all with injected download, Pass-0 and chunk work; excludes interpreter startup",
+  "summaries": {
+    "baseline": {
+      "median_s": 0.4085892999974021,
+      "range_s": [
+        0.40784870000061346,
+        0.4101971999989473
+      ]
+    },
+    "after": {
+      "median_s": 0.21596210000279825,
+      "range_s": [
+        0.21385770000051707,
+        0.21832139999969513
+      ]
+    }
+  },
+  "runs": {
+    "baseline": [
+      {
+        "elapsed_s": 0.4087954999995418,
+        "events": [
+          [
+            "download_start",
+            29939.3080944
+          ],
+          [
+            "download_end",
+            29939.511096
+          ],
+          [
+            "pass0_start",
+            29939.5112535
+          ],
+          [
+            "pass0_end",
+            29939.7117018
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0
+      },
+      {
+        "elapsed_s": 0.4085892999974021,
+        "events": [
+          [
+            "download_start",
+            29942.308633
+          ],
+          [
+            "download_end",
+            29942.5122811
+          ],
+          [
+            "pass0_start",
+            29942.5124233
+          ],
+          [
+            "pass0_end",
+            29942.7127912
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0
+      },
+      {
+        "elapsed_s": 0.4081183999987843,
+        "events": [
+          [
+            "download_start",
+            29944.8320579
+          ],
+          [
+            "download_end",
+            29945.0336232
+          ],
+          [
+            "pass0_start",
+            29945.0337815
+          ],
+          [
+            "pass0_end",
+            29945.2346624
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0
+      },
+      {
+        "elapsed_s": 0.40784870000061346,
+        "events": [
+          [
+            "download_start",
+            29947.4116
+          ],
+          [
+            "download_end",
+            29947.6129846
+          ],
+          [
+            "pass0_start",
+            29947.6131191
+          ],
+          [
+            "pass0_end",
+            29947.8134974
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0
+      },
+      {
+        "elapsed_s": 0.4101971999989473,
+        "events": [
+          [
+            "download_start",
+            29949.8381665
+          ],
+          [
+            "download_end",
+            29950.0398926
+          ],
+          [
+            "pass0_start",
+            29950.0401072
+          ],
+          [
+            "pass0_end",
+            29950.2402002
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0
+      }
+    ],
+    "after": [
+      {
+        "elapsed_s": 0.21385770000051707,
+        "events": [
+          [
+            "download_start",
+            29940.697318
+          ],
+          [
+            "pass0_start",
+            29940.6975229
+          ],
+          [
+            "pass0_end",
+            29940.8977568
+          ],
+          [
+            "download_end",
+            29940.8988256
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0.20023389999914798
+      },
+      {
+        "elapsed_s": 0.21832139999969513,
+        "events": [
+          [
+            "download_start",
+            29943.6534799
+          ],
+          [
+            "pass0_start",
+            29943.6536803
+          ],
+          [
+            "pass0_end",
+            29943.8538397
+          ],
+          [
+            "download_end",
+            29943.8556021
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0.20015939999939292
+      },
+      {
+        "elapsed_s": 0.21603529999993043,
+        "events": [
+          [
+            "download_start",
+            29946.2012773
+          ],
+          [
+            "pass0_start",
+            29946.2019806
+          ],
+          [
+            "pass0_end",
+            29946.4025601
+          ],
+          [
+            "download_end",
+            29946.4045689
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0.2005795000004582
+      },
+      {
+        "elapsed_s": 0.21406460000071093,
+        "events": [
+          [
+            "download_start",
+            29948.6716481
+          ],
+          [
+            "pass0_start",
+            29948.6717932
+          ],
+          [
+            "pass0_end",
+            29948.8719674
+          ],
+          [
+            "download_end",
+            29948.8731553
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0.20017419999931008
+      },
+      {
+        "elapsed_s": 0.21596210000279825,
+        "events": [
+          [
+            "download_start",
+            29951.1977151
+          ],
+          [
+            "pass0_start",
+            29951.1978603
+          ],
+          [
+            "pass0_end",
+            29951.3979781
+          ],
+          [
+            "download_end",
+            29951.3995744
+          ]
+        ],
+        "errors": 0,
+        "media_sha256": "cc220924a669b8d21c74b06a481ab4decb508aa941e670d4d45ed5df76e1c7b0",
+        "executed_chunks": 2,
+        "overlap_s": 0.20011780000277213
+      }
+    ]
+  }
+}

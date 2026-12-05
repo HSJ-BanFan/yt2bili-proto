@@ -1,0 +1,128 @@
+FFFFF                                                                    [100%]
+================================== FAILURES ===================================
+______ test_unrelated_glossary_increment_revalidates_without_media_work _______
+
+tmp_path = WindowsPath('<local-path>')
+
+    def test_unrelated_glossary_increment_revalidates_without_media_work(tmp_path):
+        args, job, chunks, calls, deps = completed_job(tmp_path, count=2)
+        before = [
+            input_fingerprint(
+                [
+                    job / "chunks" / ch["chunk_id"] / name
+                    for name in ("dub_master.wav", "mix_final.wav", "output_dub_sub.mp4")
+                ]
+            )
+            for ch in chunks
+        ]
+        generation_fp = read_json(job / "chunks/chunk_000/sync_report.json")[
+            "glossary_fingerprint"
+        ]
+        gd = read_json(job / "glossary.json")
+        gd["glossary"]["VS Code"] = "VS Code"
+        write_json(job / "glossary.json", ensure_glossary_schema(gd))
+        out = runner.cmd_run_all(
+            args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps
+        )
+>       assert (
+            calls["llm"]
+            == calls["tts"]
+            == calls["mix"]
+            == calls["encode"]
+            == calls["probe"]
+            == 0
+        )
+E       assert 2 == 0
+
+tests\test_cache_revalidation_and_parallel_dl.py:200: AssertionError
+____ test_legacy_zero_violation_report_is_rechecked_against_current_rules _____
+
+tmp_path = WindowsPath('<local-path>')
+
+    def test_legacy_zero_violation_report_is_rechecked_against_current_rules(tmp_path):
+        args, job, chunks, calls, deps = completed_job(
+            tmp_path, source_text="We open 20 files."
+        )
+        cd = job / "chunks/chunk_000"
+        report = read_json(cd / "sync_report.json")
+        report["term_hard_violations"] = []
+        report["sync_metrics"]["term_hard_violations"] = 0
+        write_json(cd / "sync_report.json", report)
+        manifest = JobManifest.load(job)
+        manifest.data.pop("chunk_identities", None)
+        for spec in runner.chunk_stage_specs(job, cd)[-1:]:
+            saved_config = manifest.data["stages"][spec.key]["metadata"]["config"]
+            from yt2bili_proto.pipeline.manifest import StageSpec
+    
+            manifest.record_success(
+                StageSpec(
+                    spec.key, spec.inputs, spec.outputs, saved_config, spec.dependencies
+                )
+            )
+        # Write this synthetic legacy snapshot directly, without merging current identity records.
+        write_json(job / "job_manifest.json", manifest.data)
+>       assert not runner._is_chunk_completed(
+            cd, bilingual=False, both_subs=False, deps=deps
+        )
+E       AssertionError: assert not True
+E        +  where True = <function _is_chunk_completed at 0x00000134C7887B60>(WindowsPath('<local-path>'), bilingual=False, both_subs=False, deps=PipelineDependencies(log=<function completed_job.<locals>.<lambda> at 0x00000134C790F3D0>, ensure_dir=<function ensure...>, resolve_cli_audio_config=None, resolve_chunk_target=None, resolve_full_source_path=None, recompute_auto_status=None))
+E        +    where <function _is_chunk_completed at 0x00000134C7887B60> = runner._is_chunk_completed
+
+tests\test_cache_revalidation_and_parallel_dl.py:364: AssertionError
+__________________ test_download_really_overlaps_audio_pass0 __________________
+
+tmp_path = WindowsPath('<local-path>')
+
+    def test_download_really_overlaps_audio_pass0(tmp_path):
+        args, job, events, deps = parallel_job(tmp_path)
+        out = runner.cmd_run_all(
+            args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps
+        )
+        times = dict(events)
+>       assert times["pass0_start"] < times["download_end"]
+E       assert 27785.2019625 < 27785.2018196
+
+tests\test_cache_revalidation_and_parallel_dl.py:474: AssertionError
+______ test_download_or_pass0_failure_leaves_no_success_cache[download] _______
+
+tmp_path = WindowsPath('<local-path>')
+failure = 'download'
+
+    @pytest.mark.parametrize("failure", ["download", "pass0"])
+    def test_download_or_pass0_failure_leaves_no_success_cache(tmp_path, failure):
+        args, job, events, deps = parallel_job(tmp_path, failure)
+        with pytest.raises(RuntimeError, match="synthetic"):
+            runner.cmd_run_all(
+                args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps
+            )
+>       assert not (job / "full_source.mp4").exists()
+E       AssertionError: assert not True
+E        +  where True = exists()
+E        +    where exists = (WindowsPath('<local-path>') / 'full_source.mp4').exists
+
+tests\test_cache_revalidation_and_parallel_dl.py:540: AssertionError
+________ test_download_or_pass0_failure_leaves_no_success_cache[pass0] ________
+
+tmp_path = WindowsPath('<local-path>')
+failure = 'pass0'
+
+    @pytest.mark.parametrize("failure", ["download", "pass0"])
+    def test_download_or_pass0_failure_leaves_no_success_cache(tmp_path, failure):
+        args, job, events, deps = parallel_job(tmp_path, failure)
+        with pytest.raises(RuntimeError, match="synthetic"):
+            runner.cmd_run_all(
+                args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps
+            )
+>       assert not (job / "full_source.mp4").exists()
+E       AssertionError: assert not True
+E        +  where True = exists()
+E        +    where exists = (WindowsPath('<local-path>') / 'full_source.mp4').exists
+
+tests\test_cache_revalidation_and_parallel_dl.py:540: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_cache_revalidation_and_parallel_dl.py::test_unrelated_glossary_increment_revalidates_without_media_work
+FAILED tests/test_cache_revalidation_and_parallel_dl.py::test_legacy_zero_violation_report_is_rechecked_against_current_rules
+FAILED tests/test_cache_revalidation_and_parallel_dl.py::test_download_really_overlaps_audio_pass0
+FAILED tests/test_cache_revalidation_and_parallel_dl.py::test_download_or_pass0_failure_leaves_no_success_cache[download]
+FAILED tests/test_cache_revalidation_and_parallel_dl.py::test_download_or_pass0_failure_leaves_no_success_cache[pass0]
+5 failed, 7 deselected in 3.36s

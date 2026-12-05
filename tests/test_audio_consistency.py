@@ -353,7 +353,13 @@ class TestCLIConsistency(AudioTestCase):
 
         with ExitStack() as stack:
             stack.enter_context(patch.object(cli, "_resolve_cli_llm_configs", return_value=(None, None, None)))
-            stack.enter_context(patch.object(cli, "download_full_source", return_value=source))
+            def staged_source(meta, directory, **kwargs):
+                target = directory / "full_source.mp4"
+                target.write_bytes(source.read_bytes())
+                return target
+            stack.enter_context(patch.object(cli, "download_full_source", side_effect=staged_source))
+            stack.enter_context(patch.object(cli, "ffprobe_media", return_value={
+                "duration_ms": 12000, "has_video": True, "has_audio": True}))
             stack.enter_context(patch.object(cli, "_is_chunk_completed", side_effect=completed_check or skipped or [False] * 3))
             stack.enter_context(patch.object(cli, "_prepare_chunk_stage", side_effect=prepare))
             stack.enter_context(patch.object(cli, "_execute_chunk_stage", side_effect=execute))
