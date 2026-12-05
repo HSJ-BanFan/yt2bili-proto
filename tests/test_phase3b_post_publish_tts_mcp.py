@@ -19,6 +19,7 @@ from urllib import request
 
 import numpy as np
 import pytest
+from semantic_fixtures import passing_semantic_review
 
 from test_bilibili_publish import FakePublisher, FakeWeb
 from test_phase1b_pipeline import OfflinePipeline
@@ -27,7 +28,7 @@ from yt2bili_proto.bilibili.catalog import BiliCatalogCache
 from yt2bili_proto.bilibili.post_publish import SUBSTEPS
 from yt2bili_proto.bilibili.publisher import PublishAttemptResult
 from yt2bili_proto.bilibili.web_client import HumanVerificationRequiredError
-from yt2bili_proto.config import AppConfig, ConfigError, resolve_runtime_config
+from yt2bili_proto.config import AppConfig, ConfigError, LLMConfig, resolve_runtime_config
 from yt2bili_proto.cover import CoverBuilderRegistry, PillowTemplateCoverBuilder
 from yt2bili_proto.diarization import (
     PauseTurnDiarizer, PyannoteDiarizer, SpeakerSegment, assign_speakers_to_cues,
@@ -446,7 +447,8 @@ def test_speaker_mapping_persists_through_timing_rewrites(monkeypatch, tmp_path,
         glossary={}, tts_adapter=unused_default, voice="tech", tts_provider="fish-audio",
         speaker_voices={"SPEAKER_00": "tech", "SPEAKER_01": "female"}, tts_adapter_factory=factory,
         timing_rewriter=rewriter, max_rewrites=1, max_slide_ms=0,
-        tier2_config=SimpleNamespace(model="synthetic") if tier2 else None)
+        rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
+        tier2_config=LLMConfig(model="synthetic") if tier2 else None)
     assert [cue["final_zh"] for cue in synced] == ["简短的译文", "简短的译文"]
     assert factory.call_count == 2 and len(requests) == 4
     assert {voice for voice, text in requests if text == "简短的译文"} == {

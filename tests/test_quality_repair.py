@@ -408,3 +408,28 @@ def test_resume_effective_semantic_request_extras_trigger_audit(tmp_path):
     stable_calls = len(calls)
     pipeline.run(tier2_config=cfg2)
     assert len(calls) == stable_calls
+
+
+def test_previous_chunk_context_preserves_complete_group_and_invalidates_resume(tmp_path):
+    pipeline, calls, _ = resume_pipeline(tmp_path, correct=False)
+    pipeline.chunk.update(chunk_id="chunk_001", chunk_index=1)
+    previous = [{"id": 100, "sentence_id": 9, "text_en": "Earlier topic."}]
+    previous.extend(
+        {"id": 101 + index, "sentence_id": 10, "text_en": text,
+         "en_clean": text, "final_zh": "原有译文。"}
+        for index, text in enumerate([
+            "The file belongs to the lesson.", "Keep that file.",
+            "It is still needed.", "This is the artifact.",
+        ])
+    )
+    previous_path = tmp_path / "chunks" / "chunk_000" / "synced_cues.json"
+    write_json(previous_path, previous)
+    cfg = LLMConfig(model="synthetic")
+    pipeline.run(tier2_config=cfg)
+    assert calls[0]["prior_context"]["prev_context_cues"] == previous[1:]
+    before = len(calls)
+    previous[1]["text_en"] = "The file belongs to the course."
+    write_json(previous_path, previous)
+    pipeline.run(tier2_config=cfg)
+    assert len(calls) > before
+    assert calls[-1]["prior_context"]["prev_context_cues"][0]["text_en"] == previous[1]["text_en"]

@@ -403,11 +403,17 @@ class TestCLIConsistency(AudioTestCase):
         self.assertEqual(modes, ["duck-original"] * 3)
 
     def test_legacy_resume_reruns_completed_chunks_that_disagree_with_new_lock(self) -> None:
+        from yt2bili_proto.translation.semantic import SEMANTIC_REVIEW_POLICY
         original_completion_check = cli._is_chunk_completed
         for index, mode in enumerate(("none", "duck-original", "none")):
             chunk_dir = self.job_dir / "chunks" / self.chunks[index]["chunk_id"]
             chunk_dir.mkdir(parents=True)
             (chunk_dir / "output_dub_sub.mp4").write_bytes(b"0" * 60000)
+            write_json(chunk_dir / "semantic_review.json", {"policy": SEMANTIC_REVIEW_POLICY, "reviews": []})
+            write_json(chunk_dir / "synced_cues.json", [])
+            write_json(chunk_dir / "polished_cues.json", [])
+            (chunk_dir / "dub_master.wav").write_bytes(b"synthetic")
+            (chunk_dir / "mix_final.wav").write_bytes(b"synthetic")
             write_json(chunk_dir / "sync_report.json", {
                 "chunk": self.chunks[index], "config": {"bgm_mode": mode},
                 "sync_metrics": {"overflow_cues": 0, "truncated_tail_cues": 0},
@@ -503,8 +509,17 @@ class TestStitchConsistency(AudioTestCase):
                 write_json(chunk_dir / "sync_report.json", {"config": {"bgm_mode": mode}})
             if pcm:
                 (chunk_dir / "mix_final.wav").write_bytes(b"0" * 100)
-        with patch.object(media, "run_cmd"), patch.object(media, "_concat_pcm_wavs_48k"):
-            with patch.object(media, "ffprobe_media", return_value={"video_duration_ms": 4000, "audio_duration_ms": 4000}):
+        from fractions import Fraction
+        with patch.object(media, "run_cmd"), patch.object(media, "_concat_pcm_wavs_48k"), patch.object(media, "_video_concat_boundaries", return_value=([Fraction(i) for i in range(len(modes) + 1)], Fraction(1, 30000))):
+            if pcm:
+                for chunk in chunks[:len(modes)]:
+                    wav = self.root / "chunks" / chunk["chunk_id"] / "mix_final.wav"
+                    with wave.open(str(wav), "wb") as stream:
+                        stream.setparams((1, 2, 48000, 0, "NONE", "not compressed"))
+                        stream.writeframes(bytes(48000 * 2))
+            timing = {"video_time_base": "1/30000", "video_start_pts": 0, "video_duration_ts": 30000,
+                      "video_frame_rate": "30/1", "audio_time_base": "1/48000", "audio_start_pts": 0}
+            with patch.object(media, "ffprobe_media", return_value={"video_duration_ms": 4000, "audio_duration_ms": 4000, **timing}):
                 stitch_chunks(self.root)
         return read_json(self.root / "stitch_report.json")
 

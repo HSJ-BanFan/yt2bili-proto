@@ -22,6 +22,7 @@ def cmd_stitch(
     *,
     deps: PipelineDependencies | None = None,
 ) -> dict[str, Any]:
+    from ..media import PCM_STITCH_POLICY
     d = resolve_deps(deps)
     job_dir = Path(args.jobs_dir) / args.job
     runtime = _resolve_cli_runtime(args, deps=d)
@@ -64,7 +65,11 @@ def cmd_stitch(
             job_dir / "stitch_report.json",
             job_dir / "timeline_map.json",
         ),
-        {"clean": clean, "bilingual": args.bilingual},
+        {
+            "clean": clean,
+            "bilingual": args.bilingual,
+            "pcm_stitch_policy": PCM_STITCH_POLICY,
+        },
     )
     out = execute_stage(
         manifest,

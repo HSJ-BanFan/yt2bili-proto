@@ -887,9 +887,20 @@ def translate_cues_in_blocks(
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
     repair_fn: Callable[..., dict[str, Any]] | None = None,
+    semantic_config: LLMConfig | None = None,
+    semantic_client: LLMTransport | Callable[..., str] | None = None,
 ) -> list[dict[str, Any]]:
     """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + scoped glossary + Tier-1 repair."""
     cfg = llm_config or resolve_llm_config()
+    def semantic_result(translated):
+        from .semantic import review_cues
+        result = review_cues(translated, glossary_data=glossary_data,
+            llm_config=semantic_config, llm_client=semantic_client, tone=tone, tracker=tracker,
+            cache_path=out_path.with_name("semantic_translation_cache.json"),
+            context={"prev_context_cues": prev_context_cues or [],
+                     "video_premise": video_premise, "story_summary": story_summary})
+        write_json(out_path.with_name("semantic_translation_review.json"), {**result.report(), "cues": result.cues})
+        return result.cues
     ensure_glossary_schema(glossary_data)
     is_frozen = bool(glossary_data.get("frozen"))
     glossary = glossary_data.get("glossary") or {}
@@ -961,7 +972,7 @@ def translate_cues_in_blocks(
                     out_cues=cached_cues,
                     video_premise=video_premise,
                 )
-            return cached_cues
+            return semantic_result(cached_cues)
 
     translated_map: dict[int, tuple[str, str]] = {}
     repaired_cue_ids: set[int] = set()
@@ -1294,7 +1305,7 @@ def translate_cues_in_blocks(
             video_premise=video_premise,
         )
 
-    return out_cues
+    return semantic_result(out_cues)
 
 
 def reflect_polish_cues(

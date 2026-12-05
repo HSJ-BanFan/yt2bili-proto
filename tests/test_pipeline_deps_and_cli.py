@@ -23,7 +23,7 @@ from yt2bili_proto.pipeline import (
     runner,
     stitch_flow,
 )
-from yt2bili_proto.utils import write_json
+from yt2bili_proto.utils import read_json, write_json
 
 
 def _make_job(tmp_path: Path, name: str = "demo_job", *, num_chunks: int = 2) -> tuple[Path, Path, dict, list[dict]]:
@@ -254,7 +254,7 @@ def test_plan_flow_explicit_deps_zero_monkeypatch(tmp_path: Path) -> None:
     assert (jobs_dir / "plan_job" / "job_manifest.json").is_file()
 
 
-def test_stitch_flow_explicit_deps_zero_monkeypatch(tmp_path: Path) -> None:
+def test_stitch_flow_explicit_deps_zero_monkeypatch(tmp_path: Path, monkeypatch) -> None:
     jobs_dir, job_dir, _meta, _chunks = _make_job(tmp_path, "stitch_job", num_chunks=1)
     stitched_out = job_dir / "stitched_dub_sub.mp4"
     stitch_calls: list[dict] = []
@@ -292,6 +292,15 @@ def test_stitch_flow_explicit_deps_zero_monkeypatch(tmp_path: Path) -> None:
     assert out["output"] == str(stitched_out)
     assert out["audio_stitch_mode"] == "pcm_zero_drift"
     assert stitch_calls == [{"job_dir": job_dir, "hardsub": True, "bilingual": False}]
+    manifest_path = job_dir / "job_manifest.json"
+    first_fp = read_json(manifest_path)["stages"]["S9"]["input_fp"]
+    stitch_flow.cmd_stitch(args, deps=deps)
+    assert read_json(manifest_path)["stages"]["S9"]["input_fp"] == first_fp
+    from yt2bili_proto import media
+    monkeypatch.setattr(media, "PCM_STITCH_POLICY", "new-test-policy")
+    stitch_flow.cmd_stitch(args, deps=deps)
+    assert read_json(manifest_path)["stages"]["S9"]["input_fp"] != first_fp
+    assert len(stitch_calls) == 3
 
 
 def test_chunk_flow_explicit_deps_and_background_prefetch_thread(tmp_path: Path) -> None:
