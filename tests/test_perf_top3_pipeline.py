@@ -621,6 +621,7 @@ def test_dubber_skips_mild_rubberband_safe_jitter_and_stops_round2_once_within_c
         tier2_config=LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
         rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
         max_rewrites=2,
+        timing_rewrite_enabled=True,
     )
     # Only cue 3 should enter Tier-2, and ONLY for Round 1 (Round 2 skipped once <=1.15x & coherent)!
     assert tier2_batches == [[3]]
@@ -669,6 +670,7 @@ def test_dubber_pre_tts_rejects_syllable_regression_without_synthesizing_candida
         tier2_config=LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
         rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
         max_rewrites=1,
+        timing_rewrite_enabled=True,
     )
     # The longer "shorten" candidate must NEVER be sent to TTS synthesis!
     assert bad_longer_cand not in synthesized_texts

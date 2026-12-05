@@ -351,6 +351,7 @@ def test_sync_cues_and_assemble_tier2_via_explicit_sync_rewrite_hooks(tmp_path: 
         tts_adapter=adapter,
         tier2_config=LLMConfig(base_url="http://127.0.0.1:9/v1", api_key="", model="test-tier2"),
         max_rewrites=2,
+        timing_rewrite_enabled=True,
     )
 
     assert len(tier2_payloads) == 1
@@ -448,6 +449,8 @@ def test_sync_fallback_semantic_rejection_then_acceptance_and_speaker_routing(tm
         rubberband_fn=_pure_python_rubberband,
         tier2_config=None,
         max_rewrites=2,
+        timing_rewrite_enabled=True,
+        rewrite_call_budget=3,
     )
 
     cue0 = synced[0]
