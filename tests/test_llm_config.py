@@ -441,7 +441,7 @@ retries = 1
 
     def test_single_translation_fallback_request(self) -> None:
         cfg = self.stage_config("translate_fallback_single")
-        self.responses.extend(["invalid-json", "大家好。"])
+        self.responses.extend(["invalid-json", '{"zh":"大家好。"}'])
         translator.translate_cues_in_blocks(self.cues[:1], meta={}, chunk={}, glossary_data={},
                                             out_path=self.root / "translated.json", llm_config=cfg)
         self.assertEqual(len(self.requests), 2)

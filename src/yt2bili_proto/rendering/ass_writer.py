@@ -162,6 +162,9 @@ def generate_subtitles(
         max_zh_width=max_zh_width,
         max_en_width=max_en_width,
         bilingual=bilingual,
+        reading_cps=getattr(subtitle_profile, "reading_cps", 0.0),
+        max_hold_ms=getattr(subtitle_profile, "max_hold_ms", 800),
+        chunk_duration_ms=chunk_duration_ms,
     )
     write_json(cards_path, cards)
 

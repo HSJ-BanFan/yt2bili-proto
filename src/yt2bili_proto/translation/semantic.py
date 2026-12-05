@@ -18,8 +18,9 @@ from ..utils import read_json, sha256_obj, write_json
 from . import prompts
 from .tier1 import _group_contiguous_cues
 from .coherence import check_group_coherence, validate_translation_cues
+from ..source_captions import confirmed_evidence
 
-SEMANTIC_REVIEW_POLICY = "evidence-bound-groups-v1"
+SEMANTIC_REVIEW_POLICY = "evidence-bound-groups-v2-local-captions"
 ReviewStatus = Literal["pass", "corrected", "source_uncertain", "request_failure", "skipped"]
 
 
@@ -69,10 +70,7 @@ def _payload(groups, index, glossary_data, target_field, context):
                 "source_uncertain": bool(c.get("source_uncertain")),
                 "low_conf_words": deepcopy(c.get("low_conf_words") or []),
                 "exact_identifiers": deepcopy(c.get("exact_identifiers") or []),
-                "confirmed_source_evidence": [deepcopy(e) for e in c.get("confirmed_source_evidence", [])
-                    if isinstance(e, dict) and e.get("confirmed") is True
-                    and isinstance(e.get("text"), str) and e["text"].strip()
-                    and isinstance(e.get("source"), str) and e["source"].strip()]}
+                "confirmed_source_evidence": confirmed_evidence(c)}
                for c in group]
     neighbors = []
     for neighbor in (index - 1, index + 1):

@@ -362,7 +362,7 @@ def test_genre_distinct_prompts_preserve_all_invariants(builder):
 
 
 @pytest.mark.parametrize("builder,fields", [
-    (build_pass0_glossary_system_prompt, {"domain", "style", "decisions"}),
+    (build_pass0_glossary_system_prompt, {"domain", "style", "video_premise", "decisions"}),
     (build_initial_glossary_system_prompt, {"domain", "style", "glossary", "term_notes"}),
     (build_chunk_glossary_system_prompt, {"decisions"}),
     (build_translate_block_system_prompt, {"summary", "new_terms", "cues"}),

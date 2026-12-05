@@ -560,6 +560,53 @@ def recall_global_term_candidates(
     return _complete_recall(scored, chunk_pairs, existing_keys, max_candidates)
 
 
+def expand_pass0_person_aliases(glossary_data: dict[str, Any], source_text: str) -> list[dict[str, str]]:
+    """Add observed, unique two-part person short forms to newly discovered entries.
+
+    Aliases resolve to the existing full target. No short Chinese target is
+    invented. Curated/manual entries, compound names, ordinary words and shared
+    components are excluded before the existing ambiguity freeze gate runs.
+    """
+    from ..publish import build_publish_expression_table
+    from .packs import _is_manual_job_entry
+
+    entries = glossary_data.get("term_entries") or {}
+    ordinary = _TERM_RECALL_STOPWORDS | set("mark bill will may might can brown cook king long young white black light faith hope grace rose summer winter green baker grant park read stone clay chase drew frank art page west north south east jack miles robin hunter mason taylor turner reed forest river ash dawn".split())
+    surname_prefixes = {"van", "von", "de", "del", "di", "da", "dos", "du", "la", "le", "saint"}
+    owners: dict[str, set[str]] = {}
+    for source, entry in entries.items():
+        forms = (source, *(entry.get("aliases") or []))
+        if entry.get("kind") == "person":
+            forms = (*forms, *source.split())
+        for form in forms:
+            owners.setdefault(_norm_term_key(form), set()).add(source)
+    decisions = []
+    for source, entry in entries.items():
+        if entry.get("kind") != "person" or entry.get("origin") != "llm" or entry.get("first_chunk") != "pass0":
+            continue
+        if entry.get("pack_locked") or _is_manual_job_entry(entry) or entry.get("status") != "confirmed":
+            continue
+        parts = source.split()
+        if len(parts) != 2 or any(part.lower() in surname_prefixes or not re.fullmatch(r"[A-Z][a-z]{2,}", part) for part in parts):
+            continue
+        without_full = source_text.replace(source, " ")
+        for part in parts:
+            key = _norm_term_key(part)
+            if key in ordinary or owners.get(key, set()) != {source}:
+                continue
+            observed = len(re.findall(r"(?<!\w)" + re.escape(part) + r"(?!\w)", without_full))
+            person_context = re.search(r"\b" + re.escape(part) + r"\s+(?:said|says|explains|explained|asks|asked|wrote|writes)\b", without_full)
+            aliases = list(entry.get("aliases") or [])
+            if observed < 2 or not person_context or part in aliases or len(aliases) >= 4:
+                continue
+            entry["aliases"] = aliases + [part]
+            if build_publish_expression_table(glossary_data)["ambiguous_aliases"]:
+                entry["aliases"] = aliases
+                continue
+            decisions.append({"source": source, "alias": part, "basis": "unique repeated source person reference"})
+    return decisions
+
+
 def _apply_term_classification_decisions(
     glossary_data: dict[str, Any],
     decisions: list[Any],
