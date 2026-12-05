@@ -53,7 +53,7 @@ tmp_path = WindowsPath('<local-path>')
         for spec in runner.chunk_stage_specs(job, cd)[-1:]:
             saved_config = manifest.data["stages"][spec.key]["metadata"]["config"]
             from yt2bili_proto.pipeline.manifest import StageSpec
-    
+
             manifest.record_success(
                 StageSpec(
                     spec.key, spec.inputs, spec.outputs, saved_config, spec.dependencies
