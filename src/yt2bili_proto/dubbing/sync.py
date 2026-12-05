@@ -1233,88 +1233,23 @@ def sync_cues_and_assemble(
         )
         synced_cues.append(item)
 
-    # 4. Assemble absolute-clock master WAV with center-bias placement & chunk-absolute WordBoundaries
+    # 4. Validate complete, sample-exact placements before writing the master.
     total_samples = int(round(chunk_duration_ms * SAMPLE_RATE / 1000.0))
-    canvas = np.zeros(total_samples, dtype=np.float32)
-    fade_samples = int(round(0.006 * SAMPLE_RATE))  # 6ms anti-click fade
-
-    prev_actual_end_ms = 0
-    for i, cue in enumerate(synced_cues):
-        samples = _read_mono_f32(Path(cue["final_wav"]))
-        if len(samples) > fade_samples * 2:
-            ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
-            samples[:fade_samples] *= ramp
-            samples[-fade_samples:] *= ramp[::-1]
-
-        base_start_ms = int(cue["start_ms"])
-        base_window_ms = int(cue["base_window_ms"])
-        final_tts_ms = int(cue["final_tts_ms"])
-        next_start = int(synced_cues[i + 1]["start_ms"]) if i + 1 < len(synced_cues) else chunk_duration_ms
-
-        # Center-bias placement for residual underflow so margin doesn't all dump at mouth-moving end
-        center_offset_ms = 0
-        if final_tts_ms < base_window_ms:
-            raw_offset = min(int((base_window_ms - final_tts_ms) * 0.35), 260)
-            max_safe_offset = max(0, min(next_start - 60, chunk_duration_ms) - (base_start_ms + final_tts_ms))
-            center_offset_ms = max(0, min(raw_offset, max_safe_offset))
-
-        desired_start_ms = base_start_ms + center_offset_ms
-        micro_shift_ms = 0
-        overlap_ms = 0
-
-        # Collision guard if previous cue ran past this cue's start
-        min_clean_start = prev_actual_end_ms + 50
-        if i > 0 and desired_start_ms < min_clean_start:
-            gap_needed = min_clean_start - desired_start_ms
-            headroom = max(0, next_start - (desired_start_ms + final_tts_ms) - 60)
-            shift = min(gap_needed, headroom, 250)
-            if shift > 0:
-                micro_shift_ms = shift
-                desired_start_ms += shift
-            if desired_start_ms < prev_actual_end_ms:
-                hard_needed = prev_actual_end_ms - desired_start_ms
-                hard_headroom = max(0, next_start - (desired_start_ms + final_tts_ms) - 10)
-                hard_shift = min(hard_needed, hard_headroom, max(0, 250 - micro_shift_ms))
-                if hard_shift > 0:
-                    micro_shift_ms += hard_shift
-                    desired_start_ms += hard_shift
-            if desired_start_ms < prev_actual_end_ms:
-                overlap_ms = prev_actual_end_ms - desired_start_ms
-
-        start_idx = int(round(desired_start_ms * SAMPLE_RATE / 1000.0))
+    placements = _plan_final_placements(synced_cues, total_samples, max_slide_ms)
+    placement_failed = False
+    for cue, placement in zip(synced_cues, placements):
+        start_idx, samples = placement["start"], placement["samples"]
         end_idx = start_idx + len(samples)
-        limit_idx = (
-            total_samples
-            if i + 1 >= len(synced_cues)
-            else min(total_samples, int(round(next_start * SAMPLE_RATE / 1000.0)))
-        )
-        if end_idx > limit_idx:
-            # Pull back into unused silence before desired_start_ms (keeping >=50ms gap from prev cue)
-            min_safe_start_ms = (prev_actual_end_ms + 50) if i > 0 else 0
-            min_safe_start_idx = int(math.ceil(min_safe_start_ms * SAMPLE_RATE / 1000.0))
-            max_pullback_samples = int(round(350 * SAMPLE_RATE / 1000.0))
-            avail_pullback_samples = max(0, min(start_idx - min_safe_start_idx, max_pullback_samples))
-            needed_pullback_samples = end_idx - limit_idx
-            pullback_samples = min(needed_pullback_samples, avail_pullback_samples)
-            if pullback_samples > 0:
-                start_idx -= pullback_samples
-                end_idx -= pullback_samples
-                pullback_ms = int(round(pullback_samples * 1000.0 / SAMPLE_RATE))
-                desired_start_ms = int(round(start_idx * 1000.0 / SAMPLE_RATE))
-                micro_shift_ms -= pullback_ms
-
-        truncated_tail_ms = 0
-        if end_idx > total_samples:
-            truncated_tail_ms = int(round((end_idx - total_samples) * 1000.0 / SAMPLE_RATE))
-            end_idx = total_samples
-            samples = samples[: max(0, end_idx - start_idx)]
-            if len(samples) > fade_samples:
-                samples[-fade_samples:] *= np.linspace(1.0, 0.0, fade_samples, dtype=np.float32)
-
-        if start_idx < total_samples and len(samples) > 0:
-            canvas[start_idx:end_idx] += samples
-
+        desired_start_ms = int(round(start_idx * 1000.0 / SAMPLE_RATE))
         actual_end_ms = int(round(end_idx * 1000.0 / SAMPLE_RATE))
+        final_ms = int(round(len(samples) * 1000.0 / SAMPLE_RATE))
+        cue["final_tts_ms"] = final_ms
+        cue["sync_ratio"] = round(final_ms / max(1, cue["allowed_window_ms"]), 3)
+        cue["fill_ratio"] = round(final_ms / max(1, cue["base_window_ms"]), 3)
+        cue["underflow_ms"] = max(0, cue["base_window_ms"] - final_ms)
+        cue["timing_underflow"] = bool(cue["fill_ratio"] < 0.82 and cue["underflow_ms"] > 500)
+        cue["timing_overflow"] = bool(final_ms > cue["allowed_window_ms"] + 80 or
+            cue["pre_tempo_ms"] / max(1, cue["allowed_window_ms"]) > max_tempo + 0.02)
 
         rel_wbs = cue.pop("_rel_word_boundaries", [])
         abs_wbs: list[dict[str, Any]] = []
@@ -1333,10 +1268,17 @@ def sync_cues_and_assemble(
         cue["word_boundaries"] = abs_wbs
         cue["actual_start_ms"] = desired_start_ms
         cue["actual_end_ms"] = actual_end_ms
-        cue["center_offset_ms"] = center_offset_ms
-        cue["micro_shift_ms"] = micro_shift_ms
-        cue["overlap_ms"] = overlap_ms
-        cue["truncated_tail_ms"] = truncated_tail_ms
+        cue["actual_start_sample"] = start_idx
+        cue["actual_end_sample"] = end_idx
+        cue["center_offset_ms"] = placement["center_offset_ms"]
+        cue["micro_shift_ms"] = desired_start_ms - int(cue["start_ms"]) - placement["center_offset_ms"]
+        cue["overlap_ms"] = placement["overlap_ms"]
+        cue["overlap_cue_ids"] = placement["overlap_cue_ids"]
+        cue["truncated_tail_ms"] = 0
+        cue["tail_overflow_ms"] = int(math.ceil(max(0, end_idx - total_samples) * 1000.0 / SAMPLE_RATE))
+        cue["silent_tail_trimmed_samples"] = placement["silent_tail_trimmed_samples"]
+        cue["placement_status"] = "failed" if placement["reasons"] else "placed"
+        placement_failed |= bool(placement["reasons"])
 
         # Honest needs_review signaling (never fake green via >max_tempo speedup or silent clipping)
         reasons: list[str] = []
@@ -1344,8 +1286,7 @@ def sync_cues_and_assemble(
             reasons.append(f"overflow:{cue['pre_tempo_ms']}ms>{cue['allowed_window_ms']}ms@{max_tempo:.2f}x")
         if cue["timing_underflow"]:
             reasons.append(f"underflow:{cue['fill_ratio'] * 100:.0f}%(-{cue['underflow_ms']}ms)")
-        if truncated_tail_ms > 0:
-            reasons.append(f"truncated_tail:{truncated_tail_ms}ms")
+        reasons.extend(placement["reasons"])
         if cue["cue_coherence_issues"]:
             issues = cue["cue_coherence_issues"]
             reasons.append(f"coherence:{','.join(issues[:3])}")
@@ -1353,24 +1294,126 @@ def sync_cues_and_assemble(
         semantic_needs_review = semantic_status in ("source_uncertain", "request_failure")
         if semantic_needs_review:
             reasons.append("semantic_review:" + semantic_status)
-        needs_review = bool(semantic_needs_review or ((not cue["manual_override"]) and len(reasons) > 0))
+        needs_review = bool(placement["reasons"] or semantic_needs_review or
+            ((not cue["manual_override"]) and len(reasons) > 0))
         cue["needs_review"] = needs_review
         cue["infeasible_reason"] = "; ".join(reasons) if needs_review else ""
         if needs_review:
             cue["sync_status"] = "needs_review"
 
-        prev_actual_end_ms = max(prev_actual_end_ms, actual_end_ms)
-
-    # Soft peak safety if any two cues overlapped
-    peak = float(np.max(np.abs(canvas))) if len(canvas) else 0.0
-    if peak > 0.95:
-        canvas = canvas * (0.95 / peak)
-
     master_wav = chunk_dir / "dub_master.wav"
-    _write_stereo_s16(master_wav, canvas)
     write_json(chunk_dir / "synced_cues.json", synced_cues)
     write_json(chunk_dir / "semantic_review.json", {"policy": SEMANTIC_REVIEW_POLICY, "reviews": semantic_reports})
+    if placement_failed:
+        master_wav.unlink(missing_ok=True)
+        affected = [int(c["id"]) for c in synced_cues if c["placement_status"] == "failed"]
+        raise RuntimeError(f"Audio placement failed for cue IDs {affected}; complete cue WAVs preserved")
+
+    canvas = np.zeros(total_samples, dtype=np.float32)
+    fade_samples = int(round(0.006 * SAMPLE_RATE))
+    for placement in placements:
+        start_idx, samples = placement["start"], placement["samples"]
+        if len(samples) > fade_samples * 2:
+            samples = samples.copy()
+            ramp = np.linspace(0.0, 1.0, fade_samples, dtype=np.float32)
+            samples[:fade_samples] *= ramp
+            samples[-fade_samples:] *= ramp[::-1]
+        canvas[start_idx:start_idx + len(samples)] = samples
+    _write_stereo_s16(master_wav, canvas)
     return synced_cues, master_wav
+
+
+def _plan_final_placements(cues: list[dict[str, Any]], total_samples: int, max_slide_ms: int) -> list[dict[str, Any]]:
+    """Bound full PCM intervals, solve the ordered plan, then audit every interval."""
+    def sample(ms: int) -> int:
+        return int(round(ms * SAMPLE_RATE / 1000.0))
+
+    placements: list[dict[str, Any]] = []
+    for i, cue in enumerate(cues):
+        samples = _read_mono_f32(Path(cue["final_wav"]))
+        base = sample(int(cue["start_ms"]))
+        locked = bool(cue["manual_override"] or cue.get("human_locked") or cue.get("locked"))
+        earliest = max(0, sample(int(cue["group_start_ms"])), base - sample(min(350, max(0, max_slide_ms))))
+        if i > 0:
+            prev_cue = cues[i - 1]
+            movable_before = (prev_cue["sentence_id"] == cue["sentence_id"]
+                and prev_cue["boundary_movable_after"] and not locked
+                and not prev_cue["manual_override"] and not prev_cue.get("human_locked") and not prev_cue.get("locked"))
+            if not movable_before:
+                earliest = max(earliest, sample(int(prev_cue["end_ms"])))
+        right = min(total_samples, sample(int(cue["group_end_ms"])))
+        if i + 1 < len(cues):
+            nxt = cues[i + 1]
+            movable = (cue["sentence_id"] == nxt["sentence_id"] and cue["boundary_movable_after"]
+                and not locked and not nxt["manual_override"] and not nxt.get("human_locked") and not nxt.get("locked"))
+            if not movable:
+                right = min(right, sample(int(nxt["start_ms"])))
+        for name in ("scene_end_ms", "scene_boundary_ms"):
+            if cue.get(name) is not None:
+                right = min(right, sample(int(cue[name])))
+        if cue.get("scene_start_ms") is not None:
+            earliest = max(earliest, sample(int(cue["scene_start_ms"])))
+        if locked:
+            earliest = max(earliest, base)
+
+        # Only exact digital silence may be discarded; quiet speech is retained.
+        capacity = max(0, right - earliest)
+        trim = 0
+        if len(samples) > capacity and not np.any(samples[capacity:]):
+            trim = len(samples) - capacity
+            samples = samples[:capacity]
+        latest = min(base + sample(min(250, max(0, max_slide_ms))), right - len(samples))
+        if locked:
+            latest = min(base, latest)
+        final_ms = len(samples) * 1000.0 / SAMPLE_RATE
+        center = 0 if locked else max(0, min(int((int(cue["base_window_ms"]) - final_ms) * .35), 260))
+        desired = base + sample(center)
+        placements.append({"samples": samples, "earliest": earliest, "latest": latest,
+            "right": right, "desired": desired, "start": desired, "center_offset_ms": center,
+            "locked": locked, "silent_tail_trimmed_samples": trim,
+            "overlap_ms": 0, "overlap_cue_ids": [], "reasons": []})
+
+    # Backward limits reserve enough room for every following cue. Forward choice
+    # stays near the source clock, with bounded pullback and forward movement.
+    latest = [p["latest"] for p in placements]
+    for i in range(len(placements) - 2, -1, -1):
+        latest[i] = min(latest[i], latest[i + 1] - len(placements[i]["samples"]))
+    previous_end = 0
+    starts: list[int] = []
+    for p, upper in zip(placements, latest):
+        lower = max(previous_end, p["earliest"])
+        if lower > upper:
+            starts = []
+            break
+        start = max(lower, min(p["desired"], upper))
+        starts.append(start)
+        previous_end = start + len(p["samples"])
+    if len(starts) == len(placements):
+        for p, start in zip(placements, starts):
+            p["start"] = start
+    else:
+        # A failed plan describes full proposed audio, never a clipped substitute.
+        for p in placements:
+            p["start"] = p["desired"] if p["locked"] else max(p["earliest"],
+                min(p["desired"], max(p["earliest"], p["latest"])))
+
+    for i, p in enumerate(placements):
+        start, end = p["start"], p["start"] + len(p["samples"])
+        if start < 0 or start < p["earliest"] or start > p["latest"] or end > p["right"]:
+            p["reasons"].append(f"placement_boundary:cue={cues[i]['id']},end_sample={end},limit_sample={p['right']}")
+        if end > total_samples:
+            p["reasons"].append(f"tail_overflow:{int(math.ceil((end - total_samples) * 1000.0 / SAMPLE_RATE))}ms")
+        for j in range(i):
+            prev = placements[j]
+            overlap = max(0, min(end, prev["start"] + len(prev["samples"])) - max(start, prev["start"]))
+            if not overlap:
+                continue
+            ms = int(math.ceil(overlap * 1000.0 / SAMPLE_RATE))
+            for left, other in ((p, j), (prev, i)):
+                left["overlap_ms"] = max(left["overlap_ms"], ms)
+                left["overlap_cue_ids"].append(int(cues[other]["id"]))
+                left["reasons"].append(f"overlap:{ms}ms:cue={cues[other]['id']}")
+    return placements
 
 
 __all__ = [
