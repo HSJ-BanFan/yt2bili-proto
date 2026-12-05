@@ -288,6 +288,9 @@ def check_adjacent_cue_coherence(
     return not issues, issues
 
 
+AUDIT_POLICY_VERSION = "fact-coherence-equivalence-v1"
+
+
 def validate_translation_cues(
     cues: list[dict[str, Any]],
     glossary_data: dict[str, Any] | None = None,

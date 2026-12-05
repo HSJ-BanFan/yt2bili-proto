@@ -6,6 +6,8 @@ import re
 import unicodedata
 from typing import Any
 
+AUDIT_POLICY_VERSION = "source-identity-equivalence-v1"
+
 from .matcher import (
     _compile_phrase_matcher,
     _target_present_in_zh,

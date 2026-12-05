@@ -256,6 +256,10 @@ class JobManifest:
         with _WRITE_LOCK:
             if path.exists():
                 previous = read_json(path)
+                identities = self.data.setdefault("chunk_identities", {})
+                for key, record in previous.get("chunk_identities", {}).items():
+                    if key not in identities or record.get("updated_at", "") > identities[key].get("updated_at", ""):
+                        identities[key] = record
                 stages = previous.get("stages", {})
                 for key, entry in stages.items():
                     current = self.data["stages"].get(key)

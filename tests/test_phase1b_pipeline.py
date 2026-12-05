@@ -488,6 +488,7 @@ class OfflinePipeline:
                     "actual_start_ms": 0,
                     "actual_end_ms": 4000,
                     "final_tts_ms": 4000,
+                    "semantic_review": {"status": "skipped"},
                 }
             )
         path = chunk_dir / "dub_master.wav"

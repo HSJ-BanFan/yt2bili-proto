@@ -76,6 +76,9 @@ from ..utils import (
     write_json,
 )
 from .manifest import JobManifest, StageSpec
+from ..rendering.review_report import audit_final_cues, audit_policy_version, refresh_cached_review
+from ..translation.tier1 import repair_tier1_group_terminology
+from ..translation.semantic import review_cues
 
 DEFAULT_JOBS_ROOT = Path(__file__).resolve().parents[3] / "jobs"
 
@@ -179,6 +182,11 @@ class PipelineDependencies:
     # Glossary & tiered translation
     ensure_glossary_schema: Callable[..., dict[str, Any]] = ensure_glossary_schema
     compute_glossary_fingerprint: Callable[..., str] = compute_glossary_fingerprint
+    audit_final_cues: Callable[..., dict[str, Any]] = audit_final_cues
+    audit_policy_version: Callable[[], str] = audit_policy_version
+    refresh_cached_review: Callable[..., dict[str, Any]] = refresh_cached_review
+    repair_tier1_group_terminology: Callable[..., dict[str, Any]] = repair_tier1_group_terminology
+    review_cues: Callable[..., Any] = review_cues
     is_glossary_frozen_for_range: Callable[..., bool] = is_glossary_frozen_for_range
     build_global_pass0_glossary: Callable[..., dict[str, Any]] = (
         build_global_pass0_glossary
