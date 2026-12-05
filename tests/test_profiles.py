@@ -366,7 +366,7 @@ def test_genre_distinct_prompts_preserve_all_invariants(builder):
     (build_initial_glossary_system_prompt, {"domain", "style", "glossary", "term_notes"}),
     (build_chunk_glossary_system_prompt, {"decisions"}),
     (build_translate_block_system_prompt, {"summary", "new_terms", "cues"}),
-    (build_tier2_rewrite_system_prompt, {"id", "zh"}),
+    (build_tier2_rewrite_system_prompt, {"id", "zh", "original_target"}),
 ])
 def test_prompt_json_schemas_follow_existing_stage_contracts(builder, fields):
     prompt = builder(ToneCardConfig())

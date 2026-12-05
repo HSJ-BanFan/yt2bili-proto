@@ -58,8 +58,10 @@ from .tier2 import (
     batch_rewrite_groups_tier2,
     rewrite_cue_for_timing,
 )
+from .semantic import GroupReviewOutcome, SemanticReviewResult, review_cues
 
 __all__ = [
+    "GroupReviewOutcome", "SemanticReviewResult", "review_cues",
     "TranslationCoherenceError",
     "VOICE_SPEECH_RATE_SPS",
     "batch_rewrite_cues_tier2",

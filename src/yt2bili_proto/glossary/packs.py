@@ -49,6 +49,14 @@ _BUILTIN_GLOSSARIES_DIR = Path(__file__).resolve().parents[3] / "glossaries"
 _ALLOWED_TOP_KEYS = frozenset({"name", "version", "description", "keep", "keep_named", "keep_with_note", "translate"})
 _ALLOWED_KEEP_NOTE_KEYS = frozenset({"target", "note", "aliases", "kind"})
 _ALLOWED_TRANSLATE_KEYS = frozenset({"target", "strictness", "aliases", "zh_aliases", "kind"})
+_BASE_KEEP = (
+    "AI", "API", "CLI", "PR", "DDD", "ADR", "SQL", "CSS", "HTML", "JSON", "YAML", "TOML",
+    "HTTP", "HTTPS", "SDK", "IDE", "GPU", "CPU", "LLM", "MCP", "TTS", "ASR", "CI", "CD", "AFK",
+    "YouTube", "Bilibili", "GitHub", "GitLab", "Discord", "Twitter", "Slack", "Notion", "Figma",
+    "Linear", "Claude", "OpenAI", "ChatGPT", "Gemini", "Codex", "Cursor", "Copilot", "Anthropic",
+    "Google", "Microsoft", "Apple", "Amazon", "NVIDIA", "Vercel", "React", "Python", "TypeScript",
+    "JavaScript", "Rust", "Docker", "Linux", "Windows", "macOS",
+)
 
 
 def _expect_str(val: Any, field_name: str, *, allow_empty: bool = False) -> str:
@@ -266,6 +274,8 @@ def resolve_glossary_pack(
                 "review comments": {"target": "评审意见", "strictness": "hard"},
             },
         })
+    if pack_ref == "base":
+        return _parse_pack_dict({"name": "base", "keep": _BASE_KEEP})
     raise GlossaryPackError(f"Glossary Pack not found: {pack_ref}")
 
 
@@ -288,7 +298,9 @@ def list_available_glossary_packs(
 @lru_cache(maxsize=1)
 def _load_builtin_base_pack() -> GlossaryPack:
     base_path = _BUILTIN_GLOSSARIES_DIR / "base.toml"
-    return load_glossary_pack(base_path)
+    if base_path.is_file():
+        return load_glossary_pack(base_path)
+    return _parse_pack_dict({"name": "base", "keep": _BASE_KEEP})
 
 
 @lru_cache(maxsize=1)

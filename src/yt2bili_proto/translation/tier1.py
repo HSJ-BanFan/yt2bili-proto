@@ -824,10 +824,21 @@ def repair_tier1_group_terminology(
     scoped_txt = format_glossary_for_text(" ".join(g_en), glossary_data)
 
     payload_cues: list[dict[str, Any]] = []
+    mutable_ids: set[int] = set()
     for cid, en_c, cur_zh in zip(cue_ids, g_en, g_zh):
         item: dict[str, Any] = {"id": cid, "en": en_c, "zh_bad": cur_zh}
         if tier == "tier2":
             item["original_target"] = cur_zh
+            cue = group[cue_ids.index(cid)]
+            _, local_issues = check_group_coherence(
+                [en_c], [cur_zh], glossary_data=glossary_data, tone=tone,
+                source_windows_ms=[int(cue.get("end_ms", 0)) - int(cue.get("start_ms", 0))],
+            )
+            pos = cue_ids.index(cid)
+            indexed = any(re.match(rf"(?:boundary_duplicate|adjacent_duplicate|dangling_modifier):(?:{pos}->\d+|\d+->{pos}):?", i) for i in term_issues)
+            if local_issues or indexed:
+                mutable_ids.add(cid)
+            item["mutable"] = cid in mutable_ids
         if use_duration_budget and cid in budgets:
             lo_s, hi_s = budgets[cid]
             item["syl"] = f"{lo_s}-{hi_s}"
@@ -849,7 +860,7 @@ def repair_tier1_group_terminology(
     )
     sys_prompt = prompts.build_tier1_repair_system_prompt(tone)
     if tier == "tier2":
-        sys_prompt += "\n仅返回修改的 id、zh 与逐字复制的 original_target；不得改动其它健康子句。"
+        sys_prompt += "\n仅返回 mutable 为 true 且修改的 id、zh 与逐字复制的 original_target；不得改动其它健康子句。"
 
     record: dict[str, Any] = {
         "sentence_id": gid,
@@ -892,6 +903,8 @@ def repair_tier1_group_terminology(
                     if cid not in cue_ids or (tier == "tier2" and it.get("original_target") != block_out[cid][1]):
                         return record
                     cleaned = _clean_spoken_zh(str(val))
+                    if tier == "tier2" and cid not in mutable_ids and cleaned != block_out[cid][1]:
+                        return record
                     if cleaned:
                         repaired_map[cid] = cleaned
                 except (ValueError, TypeError):
@@ -992,9 +1005,20 @@ def translate_cues_in_blocks(
     llm_client: LLMTransport | Callable[..., str] | None = None,
     repair_fn: Callable[..., dict[str, Any]] | None = None,
     tier2_config: LLMConfig | None = None,
+    semantic_config: LLMConfig | None = None,
+    semantic_client: LLMTransport | Callable[..., str] | None = None,
 ) -> list[dict[str, Any]]:
     """Tier-1 sentence-group-aware duration-budgeted contextual translation + ASR cleanup + scoped glossary + Tier-1 repair."""
     cfg = llm_config or resolve_llm_config()
+    def semantic_result(translated):
+        from .semantic import review_cues
+        result = review_cues(translated, glossary_data=glossary_data,
+            llm_config=semantic_config, llm_client=semantic_client, tone=tone, tracker=tracker,
+            cache_path=out_path.with_name("semantic_translation_cache.json"),
+            context={"prev_context_cues": prev_context_cues or [],
+                     "video_premise": video_premise, "story_summary": story_summary})
+        write_json(out_path.with_name("semantic_translation_review.json"), {**result.report(), "cues": result.cues})
+        return result.cues
     ensure_glossary_schema(glossary_data)
     is_frozen = bool(glossary_data.get("frozen"))
     glossary = glossary_data.get("glossary") or {}
@@ -1056,7 +1080,7 @@ def translate_cues_in_blocks(
         cached = read_json(out_path)
         if cached.get("cache_key") == cache_key and len(cached.get("cues") or []) == len(cues):
             cached_cues = cached["cues"]
-            validate_translation_cues(cached_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None)
+            validate_translation_cues(cached_cues, glossary_data, previous_cue=prev_tail[-1] if prev_tail else None, tone=tone)
             if story_state_out is not None:
                 update_story_state(
                     story_state_out,
@@ -1066,7 +1090,7 @@ def translate_cues_in_blocks(
                     out_cues=cached_cues,
                     video_premise=video_premise,
                 )
-            return cached_cues
+            return semantic_result(cached_cues)
 
     translated_map: dict[int, tuple[str, str]] = {}
     repaired_cue_ids: set[int] = set()
@@ -1410,7 +1434,7 @@ def translate_cues_in_blocks(
             video_premise=video_premise,
         )
 
-    return out_cues
+    return semantic_result(out_cues)
 
 
 def reflect_polish_cues(

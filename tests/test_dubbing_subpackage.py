@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from semantic_fixtures import passing_semantic_review
 
 from yt2bili_proto import dubber, dubbing
 from yt2bili_proto.config import ConfigError, LLMConfig
@@ -296,6 +297,7 @@ def test_sync_cues_and_assemble_tier2_via_explicit_sync_rewrite_hooks(tmp_path: 
     hooks = SyncRewriteHooks(
         rewrite_groups=fake_rewrite_groups,
         rewrite_single=fake_rewrite_single,
+        review_cues=passing_semantic_review,
         check_group_coherence=lambda *a, **k: (True, []),
         check_adjacent_cue_coherence=lambda *a, **k: (True, []),
         check_semantic_integrity=lambda *a, **k: (True, []),

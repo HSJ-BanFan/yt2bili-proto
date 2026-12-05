@@ -78,7 +78,7 @@ dub_weight=1.25
         self.assertEqual((app.tier1.model, app.tier1.timeout, app.tier2.model), ("local", 45, "second"))
         self.assertEqual(app.tier1.extra_body, {"metadata": {"shared": "yes", "replaced": "new"}, "flags": [3]})
         tier1, _, _ = resolve_app_llm_configs(app)
-        self.assertEqual(stage_call_kwargs(tier1, "translate_block"), dict(max_tokens=1234, temperature=0, retries=3))
+        self.assertEqual(stage_call_kwargs(tier1, "translate_block"), dict(max_tokens=1234, temperature=0, retries=3, timeout=45))
         audio = resolve_audio_mix_config(app_config=app)
         self.assertEqual((audio.orig_weight, audio.dub_weight, audio.duck_ratio, audio.bgm_mode), (0.31, 1.25, 8, "none"))
 

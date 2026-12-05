@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from fractions import Fraction
 from typing import Any, Callable
 
 from ..utils import ffprobe_media, read_json, write_json
@@ -47,6 +48,7 @@ def build_timeline_map(
     planned = read_json(chunks_path)
     by_id = {c["chunk_id"]: c for c in planned}
     mapped = []
+    precise_clocks = {clock["chunk_id"]: clock for clock in media_info.get("stitch_timing", [])}
     cursor = source_total = 0
     for cid in chunk_ids:
         chunk = by_id[cid]
@@ -93,6 +95,15 @@ def build_timeline_map(
                 "drift_ms": duration - (source_end - source_start),
             }
         )
+        if cid in precise_clocks:
+            clock = precise_clocks[cid]
+            start = Fraction(clock["stitched_video_start_seconds"])
+            end = start + Fraction(clock["video_end_seconds"]) - Fraction(clock["video_start_seconds"])
+            mapped[-1].update(stitched_start_ms=round(start * 1000), stitched_end_ms=round(end * 1000),
+                drift_ms=round((end - start) * 1000) - (source_end - source_start),
+                video_start_seconds=str(start), video_end_seconds=str(end),
+                audio_start_seconds=clock["stitched_audio_start_seconds"],
+                audio_start_sample=clock["pcm_start_sample"], av_start_delta_ms=clock["av_start_delta_ms"])
         cursor += duration
     video_ms = int(
         media_info.get("video_duration_ms") or media_info.get("duration_ms") or cursor
@@ -101,7 +112,7 @@ def build_timeline_map(
         media_info.get("audio_duration_ms") or media_info.get("duration_ms") or cursor
     )
     # Container rounding belongs to the final Chunk; do not scale preceding boundaries.
-    if mapped:
+    if mapped and not precise_clocks:
         mapped[-1]["stitched_end_ms"] += video_ms - cursor
         mapped[-1]["drift_ms"] += video_ms - cursor
     source_planned = sum(
@@ -119,6 +130,9 @@ def build_timeline_map(
         "chunks": mapped,
         "chapters_mapped": [],
     }
+    for key in ("video_start_pts", "video_time_base", "audio_start_pts", "audio_time_base"):
+        if key in media_info:
+            result[key] = media_info[key]
     raw_chapters = meta.get("chapters")
     for chapter in (raw_chapters if isinstance(raw_chapters, list) else []):
         if not isinstance(chapter, dict):
@@ -207,7 +221,8 @@ def synthesize_timeline_map_from_job(
         stitched_video=output,
         subtitle_variant=variant,
         chunk_ids=ids,
-        media_info=ffprobe_fn(output),
+        media_info={**ffprobe_fn(output), **({"stitch_timing": report["media_info"]["stitch_timing"]}
+                    if report.get("media_info", {}).get("stitch_timing") else {})},
         ffprobe_fn=ffprobe_fn,
     )
     write_json(job_dir / "timeline_map.json", result)

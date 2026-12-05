@@ -6,7 +6,7 @@ import math
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -16,6 +16,7 @@ from ..config import ConfigError, HOMURA_MODEL, INDEX_API_URL, LLMConfig, LLMReq
 from ..pipeline.registries import TimingRewriter
 from ..profiles import ToneCardConfig
 from ..utils import count_spoken_syllables, ensure_dir, write_json
+from ..translation.semantic import SEMANTIC_REVIEW_POLICY, GroupReviewOutcome, SemanticReviewResult, review_cues
 from .adapters import TTSAdapter, get_tts_adapter, resolve_voice
 from .audio_ops import (
     SAMPLE_RATE,
@@ -46,6 +47,7 @@ class SyncRewriteHooks:
     check_semantic_integrity: Callable[..., tuple[bool, list[str]]] | None = None
     audit_group_terminology: Callable[..., dict[str, Any]] | None = None
     tone: ToneCardConfig | None = None
+    review_cues: Callable[..., SemanticReviewResult] | None = None
 
     @classmethod
     def default(cls) -> SyncRewriteHooks:
@@ -59,6 +61,7 @@ class SyncRewriteHooks:
             check_adjacent_cue_coherence=translator.check_adjacent_cue_coherence,
             check_semantic_integrity=translator.check_semantic_integrity,
             audit_group_terminology=translator.audit_group_terminology,
+            review_cues=review_cues,
         )
 
     def resolved(self) -> SyncRewriteHooks:
@@ -70,6 +73,7 @@ class SyncRewriteHooks:
             and self.check_adjacent_cue_coherence is not None
             and self.check_semantic_integrity is not None
             and self.audit_group_terminology is not None
+            and self.review_cues is not None
         ):
             return self
         defaults = self.default()
@@ -83,6 +87,7 @@ class SyncRewriteHooks:
             check_semantic_integrity=self.check_semantic_integrity or defaults.check_semantic_integrity,
             audit_group_terminology=self.audit_group_terminology or defaults.audit_group_terminology,
             tone=self.tone,
+            review_cues=self.review_cues or defaults.review_cues,
         )
 
 
@@ -114,6 +119,8 @@ def sync_cues_and_assemble(
     tier2_config: LLMConfig | None = None,
     fallback_config: LLMConfig | None = None,
     tracker: LLMCallTracker | None = None,
+    semantic_tone: ToneCardConfig | None = None,
+    semantic_context: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], Path]:
     """Group-aware bidirectional A/V sync: Concurrent TTS -> Zero-LLM Boundary Sliding -> Whole-Group Tier-2 (or Homura fallback) -> Parallel Rubberband -> Honest `needs_review` canvas."""
     cache_dir = ensure_dir(chunk_dir / "tts_cache")
@@ -135,9 +142,15 @@ def sync_cues_and_assemble(
         timing_rewriter.rewrite_single if timing_rewriter is not None else eff_hooks.rewrite_single
     )
     check_group_coherence_fn = eff_hooks.check_group_coherence
+    active_tone = getattr(timing_rewriter, "tone", None) or eff_hooks.tone
+    if not isinstance(active_tone, ToneCardConfig):
+        active_tone = None
     check_adjacent_cue_coherence_fn = eff_hooks.check_adjacent_cue_coherence
     check_semantic_integrity_fn = eff_hooks.check_semantic_integrity
     audit_group_terminology_fn = eff_hooks.audit_group_terminology
+    review_fn = eff_hooks.review_cues
+    assert review_fn is not None
+    semantic_reports: list[dict[str, Any]] = []
     eff_rubberband = rubberband_fn or apply_rubberband_tempo
 
     resolved_voice = resolve_voice(voice)
@@ -208,15 +221,18 @@ def sync_cues_and_assemble(
                 override = ov
 
         manual_override = False
+        internal_passthrough = False
         seed_zh = zh_initial
         if override is not None:
             ov_en = str(override.get("en_clean") or "").strip()
             if ov_en:
                 en_clean = ov_en
             ov_zh = str(override.get("zh") or "").strip()
-            ov_locked = bool(override.get("human_locked") or override.get("locked", False))
-            if ov_zh and (ov_locked or ov_zh != zh_initial):
-                manual_override = True
+            internal_passthrough = bool(override.get("_auto_passthrough")) and not bool(
+                override.get("human_locked") or cue.get("human_locked") or cue.get("locked") or cue.get("manual_override"))
+            ov_locked = bool(override.get("human_locked") or (override.get("locked", False) and not internal_passthrough))
+            if ov_zh and (internal_passthrough or ov_locked or ov_zh != zh_initial):
+                manual_override = not internal_passthrough or tier2_config is None
                 seed_zh = ov_zh
         elif bool(cue.get("human_locked") or cue.get("locked") or cue.get("manual_override")):
             manual_override = True
@@ -236,10 +252,22 @@ def sync_cues_and_assemble(
                 "zh_draft": zh_draft,
                 "zh_initial": zh_initial,
                 "manual_override": manual_override,
+                "semantic_locked": manual_override and not internal_passthrough,
                 "seed_zh": seed_zh,
             }
         )
 
+    review_input = [dict(p["cue"], text_en=p["text_en"], en_clean=p["en_clean"],
+                         zh_initial=p["seed_zh"], human_locked=p["semantic_locked"],
+                         locked=p["semantic_locked"], manual_override=p["semantic_locked"])
+                    for p in prepared]
+    initial_review = review_fn(review_input, glossary_data=eff_glossary_data,
+        llm_config=tier2_config, tracker=tracker, tone=semantic_tone, context=semantic_context,
+        cache_path=chunk_dir / "semantic_review_cache.json")
+    semantic_reports.append(dict(initial_review.report(), phase="before_tts"))
+    for p, reviewed in zip(prepared, initial_review.cues):
+        p["seed_zh"] = reviewed["zh_initial"]
+        p["cue"] = reviewed
     init_tts_map = synthesize_for_cues([(p["cue"], p["seed_zh"]) for p in prepared])
 
     states: list[dict[str, Any]] = []
@@ -270,6 +298,7 @@ def sync_cues_and_assemble(
                 "zh_draft": p["zh_draft"],
                 "zh_initial": p["zh_initial"],
                 "manual_override": p["manual_override"],
+                "semantic_locked": p["semantic_locked"],
                 "locked": p["manual_override"],
                 "init_ms": init_res.duration_ms,
                 "best_zh": p["seed_zh"],
@@ -304,6 +333,24 @@ def sync_cues_and_assemble(
                 st["boundary_movable_after"] = False
             group_idx_by_cid[st["cid"]] = (g_idx, pos)
 
+    def review_candidate(g_states, candidate_texts):
+        if all(text == st["best_zh"] for st, text in zip(g_states, candidate_texts)):
+            return candidate_texts, None
+        changed = {st["cid"]: text for st, text in zip(g_states, candidate_texts)}
+        candidate_cues = [dict(st["cue"], text_en=st["text_en"], en_clean=st["en_clean"],
+            zh_initial=changed.get(st["cid"], st["best_zh"]), human_locked=st["semantic_locked"],
+            locked=st["semantic_locked"], manual_override=st["semantic_locked"])
+            for st in states]
+        gid = ":".join(str(st["cid"]) for st in g_states)
+        result = review_fn(candidate_cues, glossary_data=eff_glossary_data,
+            llm_config=tier2_config, tracker=tracker, tone=semantic_tone, context=semantic_context, review_group_ids={gid})
+        semantic_reports.append(dict(result.report(), phase="timing_candidate", group_id=gid))
+        outcome = next(o for o in result.outcomes if o.group_id == gid)
+        if tier2_config is not None and not outcome.accepted:
+            return None, outcome
+        reviewed = {c["id"]: c["zh_initial"] for c in result.cues}
+        return [reviewed[st["cid"]] for st in g_states], outcome
+
     def _group_min_syls(g_states: list[dict[str, Any]]) -> list[int]:
         out: list[int] = []
         for s in g_states:
@@ -328,7 +375,7 @@ def sync_cues_and_assemble(
             ref_zh_list=ref_list,
             glossary_data=eff_glossary_data,
             source_windows_ms=[s["orig_end_ms"] - s["orig_start_ms"] for s in g_states],
-            tone=getattr(timing_rewriter, "tone", None) or eff_hooks.tone,
+            tone=active_tone,
         )
         g_idx, _ = group_idx_by_cid[g_states[0]["cid"]]
         if g_idx > 0:
@@ -370,7 +417,7 @@ def sync_cues_and_assemble(
                     _, local = check_group_coherence_fn(
                         [st["en_clean"]], [st["best_zh"]], glossary_data=eff_glossary_data,
                         source_windows_ms=[st["orig_end_ms"] - st["orig_start_ms"]],
-                        tone=getattr(timing_rewriter, "tone", None) or eff_hooks.tone,
+                        tone=active_tone,
                     )
                     if issue in local:
                         indices.append(idx)
@@ -596,7 +643,7 @@ def sync_cues_and_assemble(
                             )
                 break
 
-            valid_group_cands: list[tuple[dict[str, Any], list[dict[str, Any]], list[str]]] = []
+            valid_group_cands: list[tuple[dict[str, Any], list[dict[str, Any]], list[str], GroupReviewOutcome | None]] = []
             texts_to_synth: list[tuple[dict, str]] = []
 
             for g_req, g_states, orig_coh_ok in flagged_group_refs:
@@ -650,6 +697,18 @@ def sync_cues_and_assemble(
                     continue
 
                 if all(cz == st["best_zh"] for cz, st in zip(cand_zhs, g_states)):
+                    continue
+
+                reviewed_texts, semantic_outcome = review_candidate(g_states, cand_zhs)
+                if reviewed_texts is None:
+                    for st, text in zip(g_states, cand_zhs):
+                        st["rewrite_history"].append({"round": batch_round + 1,
+                            "provider": f"tier2:{tier2_config.model}", "candidate_zh": text,
+                            "accepted": False, "reason": "semantic_review:" + semantic_outcome.status})
+                    continue
+                cand_zhs = reviewed_texts
+                if any(not request["mutable"] and text != st["best_zh"]
+                       for request, st, text in zip(g_req["cues"], g_states, cand_zhs)):
                     continue
 
                 # Pre-TTS syllable feasibility gate: reject candidates moving in the wrong syllable direction
@@ -708,14 +767,14 @@ def sync_cues_and_assemble(
                             )
                     continue
 
-                valid_group_cands.append((g_req, g_states, cand_zhs))
+                valid_group_cands.append((g_req, g_states, cand_zhs, semantic_outcome))
                 for cz, st in zip(cand_zhs, g_states):
                     if cz != st["best_zh"]:
                         texts_to_synth.append((st["cue"], cz))
 
             cand_tts_map = synthesize_for_cues(texts_to_synth) if texts_to_synth else {}
 
-            for g_req, g_states, cand_zhs in valid_group_cands:
+            for g_req, g_states, cand_zhs, semantic_outcome in valid_group_cands:
                 cur_score = _group_fit_score(g_states)
                 cand_states: list[dict[str, Any]] = []
                 for st, cz in zip(g_states, cand_zhs):
@@ -772,6 +831,9 @@ def sync_cues_and_assemble(
                             st["used_homura"] = True
                             st["homura_direction"] = c_req["direction"]
                             st["rewrite_provider"] = f"tier2:{tier2_config.model}"
+                    if semantic_outcome is not None:
+                        for st in g_states:
+                            st["cue"]["semantic_review"] = asdict(semantic_outcome)
 
     fallback_provider = "homura-9b"
     if fallback_config is not None and (
@@ -828,6 +890,14 @@ def sync_cues_and_assemble(
                     )
                     return False, st["best_ms"]
             cand_group_zhs = [cand_zh if i == pos_in_group else s["best_zh"] for i, s in enumerate(g_states)]
+            reviewed_texts, semantic_outcome = review_candidate(g_states, cand_group_zhs)
+            if reviewed_texts is None or any(text != s["best_zh"] for i, (text, s) in enumerate(zip(reviewed_texts, g_states)) if i != pos_in_group):
+                st["rewrite_history"].append({"round": len(st["rewrite_history"]) + 1,
+                    "provider": fallback_provider, "candidate_zh": cand_zh,
+                    "accepted": False, "reason": "semantic_review_failed_or_changed_sibling"})
+                return False, st["best_ms"]
+            cand_zh = reviewed_texts[pos_in_group]
+            cand_group_zhs = reviewed_texts
             ok_coh, coh_issues = _check_group(g_states, cand_group_zhs, use_ref=True)
             if not ok_coh:
                 st["rewrite_history"].append(
@@ -873,6 +943,9 @@ def sync_cues_and_assemble(
                 }
             )
             if improved:
+                if semantic_outcome is not None:
+                    for s in g_states:
+                        s["cue"]["semantic_review"] = asdict(semantic_outcome)
                 for orig_s, cl_s in zip(g_states, cand_states):
                     orig_s["start_ms"] = cl_s["start_ms"]
                     orig_s["end_ms"] = cl_s["end_ms"]
@@ -1267,7 +1340,11 @@ def sync_cues_and_assemble(
         if cue["cue_coherence_issues"]:
             issues = cue["cue_coherence_issues"]
             reasons.append(f"coherence:{','.join(issues[:3])}")
-        needs_review = bool((not cue["manual_override"]) and len(reasons) > 0)
+        semantic_status = (cue.get("semantic_review") or {}).get("status")
+        semantic_needs_review = semantic_status in ("source_uncertain", "request_failure")
+        if semantic_needs_review:
+            reasons.append("semantic_review:" + semantic_status)
+        needs_review = bool(semantic_needs_review or ((not cue["manual_override"]) and len(reasons) > 0))
         cue["needs_review"] = needs_review
         cue["infeasible_reason"] = "; ".join(reasons) if needs_review else ""
         if needs_review:
@@ -1283,6 +1360,7 @@ def sync_cues_and_assemble(
     master_wav = chunk_dir / "dub_master.wav"
     _write_stereo_s16(master_wav, canvas)
     write_json(chunk_dir / "synced_cues.json", synced_cues)
+    write_json(chunk_dir / "semantic_review.json", {"policy": SEMANTIC_REVIEW_POLICY, "reviews": semantic_reports})
     return synced_cues, master_wav
 
 

@@ -708,7 +708,7 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
         # then dubber falls back to single-cue Homura for cue 2, which still leaves it too long.
         self.responses.extend([
             FakeChatResponse('[{"id":1,"zh":"截断', finish_reason="length"),
-            FakeChatResponse('[{"id":1,"zh":"缩短成功。"}]', finish_reason="stop"),
+            FakeChatResponse('[{"id":1,"zh":"缩短成功。","original_target":"第一句太长了。"}]', finish_reason="stop"),
             FakeChatResponse("", finish_reason="length", reasoning_content="ran out of budget"),
             FakeChatResponse("第二条还是太长了。", finish_reason="stop"),
         ])
@@ -716,6 +716,7 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
             {"id": 1, "text_en": "First.", "en_clean": "First.", "start_ms": 0, "end_ms": 1500, "sentence_id": 1, "zh_draft": "第一条太长了。", "zh_initial": "第一条太长了。"},
             {"id": 2, "text_en": "Second.", "en_clean": "Second.", "start_ms": 1500, "end_ms": 3000, "sentence_id": 2, "zh_draft": "第二条也太长了。", "zh_initial": "第二条也太长了。"},
         ]
+        from semantic_fixtures import passing_semantic_review
         with patch.object(dubber, "get_tts_adapter", return_value=SyntheticTTS()):
             synced, master = dubber.sync_cues_and_assemble(
                 cues,
@@ -724,6 +725,7 @@ class TestThinkingTransportAndTruncation(ThinkingTestCase):
                 glossary={},
                 tier2_config=cfg,
                 max_rewrites=1,
+                rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
             )
         self.assertTrue(master.exists())
         by_id = {c["id"]: c for c in synced}

@@ -14,6 +14,7 @@ from yt2bili_proto.profiles import ToneCardConfig
 from yt2bili_proto.translation.coherence import check_group_coherence, TranslationCoherenceError
 from yt2bili_proto.translation.tier1 import translate_cues_in_blocks
 from test_dubbing_subpackage import InMemoryTTSAdapter, _pure_python_rubberband
+from semantic_fixtures import passing_semantic_review
 
 
 def group_check(en, zh, **kwargs):
@@ -120,6 +121,7 @@ def test_three_cues_freeze_healthy_audio_and_review(tmp_path, repair):
         return {1: {"zh": good, "original_target": draft}} if repair else {}
 
     hooks = SyncRewriteHooks(
+        review_cues=passing_semantic_review,
         rewrite_groups=rewrite, rewrite_single=lambda **k: "",
         check_group_coherence=lambda en, zh, **k: (zh[0] == good, [] if zh[0] == good else ["short_sibling:0:1<2"]),
         check_adjacent_cue_coherence=lambda *a, **k: (True, []),

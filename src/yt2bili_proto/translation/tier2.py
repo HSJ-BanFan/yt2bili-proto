@@ -33,6 +33,23 @@ from .coherence import (
 )
 
 
+class TimingRewriteCandidates(dict[int, str]):
+    """Compatibility mapping whose candidates have no implicit semantic approval."""
+
+    def __init__(self, candidates: dict[int, str], semantic_review: dict[str, Any] | None = None):
+        super().__init__(candidates)
+        self.semantic_review = semantic_review or {"status": "pending", "reason": "requires_group_semantic_review"}
+
+
+class TimingRewriteText(str):
+    """Compatibility string carrying the pending review state of a timing candidate."""
+
+    def __new__(cls, text: str):
+        value = super().__new__(cls, text)
+        value.semantic_review = {"status": "pending", "reason": "requires_group_semantic_review"}
+        return value
+
+
 def batch_rewrite_cues_tier2(
     flagged_items: list[dict[str, Any]],
     *,
@@ -151,7 +168,7 @@ def batch_rewrite_cues_tier2(
 
     if not merged and last_leaf_err is not None:
         raise last_leaf_err
-    return merged
+    return TimingRewriteCandidates(merged)
 
 
 def _pack_groups_for_tier2(
@@ -208,6 +225,8 @@ def batch_rewrite_groups_tier2(
     max_cues_per_batch: int | None = None,
     tone: ToneCardConfig | None = None,
     llm_client: LLMTransport | Callable[..., str] | None = None,
+    semantic_config: LLMConfig | None = None,
+    semantic_client: LLMTransport | Callable[..., str] | None = None,
 ) -> dict[int, str]:
     """Whole-group joint Tier-2 rewrite preserving locked cues verbatim and sub-batching strictly on group boundaries."""
     if not flagged_groups:
@@ -296,7 +315,7 @@ def batch_rewrite_groups_tier2(
                     if c["original_target"] != zh_cur:
                         return {}
                     guarded_ids.add(cid)
-                mutable = bool(c.get("mutable", direction != "ok")) and not locked
+                mutable = bool(c.get("mutable", "direction" not in c or direction != "ok")) and not locked
                 if not mutable:
                     frozen_ids.add(cid)
                 t_syl = int(c.get("target_syl") or count_spoken_syllables(zh_cur))
@@ -382,18 +401,18 @@ def batch_rewrite_groups_tier2(
                         if cid not in expected_ids or cid in seen_ids:
                             return {}
                         seen_ids.add(cid)
+                        if cid in locked_verbatim:
+                            sub_out[cid] = locked_verbatim[cid]
+                            continue
                         if (cid in guarded_ids or "original_target" in it) and it.get("original_target") != current_targets[cid]:
                             return {}
                         if cid in frozen_ids:
                             if str(it.get("zh") or it.get("zh_new")) != current_targets[cid]:
                                 return {}
                             continue
-                        if cid in locked_verbatim:
-                            sub_out[cid] = locked_verbatim[cid]
-                        else:
-                            zh = _clean_spoken_zh(str(it.get("zh") or it.get("zh_new")))
-                            if zh:
-                                sub_out[cid] = zh
+                        zh = _clean_spoken_zh(str(it.get("zh") or it.get("zh_new")))
+                        if zh:
+                            sub_out[cid] = zh
         except Exception:
             sub_out = {}
 
@@ -411,6 +430,8 @@ def batch_rewrite_groups_tier2(
         for group in sub_groups:
             group_cues = group.get("cues") or []
             ids = [int(c["id"]) for c in group_cues]
+            if not any(cid in guarded_ids for cid in ids) and not all(cid in sub_out for cid in ids):
+                continue
             if not any(cid in sub_out for cid in ids):
                 continue
             en_list = [str(c.get("en_clean") or c.get("text_en") or "") for c in group_cues]
@@ -427,7 +448,8 @@ def batch_rewrite_groups_tier2(
                 boundary_en.append(str(group.get("next_group_en") or ""))
                 boundary_zh.append(str(group["next_group_zh"]))
             if check_adjacent_cue_coherence(boundary_en, boundary_zh)[0]:
-                accepted.update((cid, zh) for cid, zh in zip(ids, zhs) if cid in sub_out and zh != current_targets[cid])
+                accepted.update((cid, zh) for cid, zh in zip(ids, zhs)
+                                if cid in sub_out and (cid not in guarded_ids or zh != current_targets[cid]))
         return accepted
 
     def _run_batch(
@@ -496,7 +518,17 @@ def batch_rewrite_groups_tier2(
 
     if not merged and last_leaf_err is not None:
         raise last_leaf_err
-    return merged
+    if semantic_config is not None:
+        from .semantic import review_cues
+        candidate_cues = [dict(c, sentence_id=group.get("sentence_id", c["id"]),
+            text_en=c.get("text_en", c.get("en_clean", "")),
+            zh_initial=merged.get(int(c["id"]), str(c.get("zh_current") or ""))) for group, c in flattened]
+        reviewed = review_cues(candidate_cues, glossary_data=eff_glossary_src,
+            llm_config=semantic_config, llm_client=semantic_client, tracker=tracker, tone=tone)
+        accepted_ids = {cid for outcome in reviewed.outcomes if outcome.accepted for cid in outcome.cue_ids}
+        final_by_id = {c["id"]: c["zh_initial"] for c in reviewed.cues}
+        return TimingRewriteCandidates({cid: final_by_id[cid] for cid in merged if cid in accepted_ids}, reviewed.report())
+    return TimingRewriteCandidates(merged)
 
 
 def rewrite_cue_for_timing(
@@ -552,8 +584,8 @@ def rewrite_cue_for_timing(
     except Exception:
         parsed = None
     if isinstance(parsed, dict) and isinstance(parsed.get("zh"), str):
-        return _clean_spoken_zh(parsed["zh"])
+        return TimingRewriteText(_clean_spoken_zh(parsed["zh"]))
     if tone is not None:
         raise ValueError("Timing rewriter must return a JSON object with zh")
     first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), raw.strip())
-    return _clean_spoken_zh(first_line)
+    return TimingRewriteText(_clean_spoken_zh(first_line))

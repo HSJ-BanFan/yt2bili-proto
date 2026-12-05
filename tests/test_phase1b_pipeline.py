@@ -495,6 +495,8 @@ class OfflinePipeline:
             json.dumps({"voice": kwargs["voice"], "cues": result}, sort_keys=True)
         )
         write_json(chunk_dir / "synced_cues.json", result)
+        from yt2bili_proto.translation.semantic import SEMANTIC_REVIEW_POLICY
+        write_json(chunk_dir / "semantic_review.json", {"policy": SEMANTIC_REVIEW_POLICY, "reviews": []})
         return result, path
 
     def mix(self, *, out_wav, dub_master_wav, audio_config, **kwargs):

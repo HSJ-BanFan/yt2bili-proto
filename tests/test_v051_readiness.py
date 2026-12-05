@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from semantic_fixtures import passing_semantic_review
 
 from yt2bili_proto import cli, media, render, translator
 
@@ -1361,6 +1362,7 @@ class TestCue10OverflowAndCue18Underflow(unittest.TestCase):
                     glossary=gd["glossary"],
                     glossary_data=gd,
                     tier2_config=translator.LLMConfig(base_url="http://127.0.0.1:9999/v1", api_key="", model="t2"),
+                    rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
                 )
 
         c10, c18 = synced[0], synced[1]
@@ -1535,7 +1537,7 @@ class TestTier1IdAlignmentGuard(unittest.TestCase):
             3: "其中已经有七条注释明确过期失效了。",
             4: "因为写了这条注释，我就图省事绕了路。",
             5: "要是不准写注释，你反而会好好改设计。",
-            6: "告诉我哪些权宜方案应当沉淀成文档。",
+            6: "告诉我哪些权宜方案应当沉淀成ADR文档。",
             7: "挑出无需注释的写法并直接删掉废话。",
             8: "我们凑近看看它最终给出了什么结论。",
             9: "有意思的是这个工具完全赞同我的想法。",

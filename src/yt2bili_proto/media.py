@@ -11,6 +11,7 @@ import re
 import subprocess
 import time
 import wave
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,8 @@ from .utils import (
 )
 
 BOUNDARY_POLICY_VERSION = 1
+PCM_STITCH_POLICY = "video-clock-pcm-v1"
+MAX_FINAL_SILENT_TAIL_MS = 250
 
 _BGM_WINDOW_MS = 50
 _BGM_FLOOR_DB = -44.0
@@ -1303,8 +1306,15 @@ def _persist_bgm_decision(decision_path: Path, decision: dict[str, Any]) -> str:
         lock_path.unlink(missing_ok=True)
 
 
-def _concat_pcm_wavs_48k(wav_paths: list[Path], out_wav: Path) -> Path:
-    """Sample-accurately concatenate 48kHz 16-bit PCM WAV files, normalizing mono/stereo if needed."""
+def _concat_pcm_wavs_48k(wav_paths: list[Path], out_wav: Path, *,
+                         video_boundaries: list[Fraction] | None = None,
+                         frame_tolerances: list[Fraction] | None = None) -> Path:
+    """Place 48kHz 16-bit PCM on supplied video boundaries, normalizing mono/stereo.
+
+    Short blocks receive tail silence. Only exact-zero overflow may be removed,
+    up to one frame internally or 250ms at the final boundary. Longer or voiced
+    overflow raises ValueError.
+    """
     target_sr = 48_000
     target_sw = 2
     channels_list: list[int] = []
@@ -1330,13 +1340,31 @@ def _concat_pcm_wavs_48k(wav_paths: list[Path], out_wav: Path) -> Path:
             out_wf.setnchannels(out_channels)
             out_wf.setsampwidth(target_sw)
             out_wf.setframerate(target_sr)
-            for wp in wav_paths:
+            for index, wp in enumerate(wav_paths):
                 with wave.open(str(wp), "rb") as in_wf:
                     in_ch = in_wf.getnchannels()
+                    source_frames = in_wf.getnframes()
+                    target_frames = source_frames
+                    if video_boundaries is not None:
+                        target_frames = round(video_boundaries[index + 1] * target_sr) - round(video_boundaries[index] * target_sr)
+                        overflow = source_frames - target_frames
+                        if overflow > 0:
+                            tolerance = round(frame_tolerances[index] * target_sr) if frame_tolerances else 0
+                            if index == len(wav_paths) - 1:
+                                tolerance = max(tolerance, MAX_FINAL_SILENT_TAIL_MS * target_sr // 1000)
+                            if overflow > tolerance:
+                                raise ValueError(f"PCM exceeds video clock by {overflow} samples in {wp}; needs review")
+                            in_wf.setpos(target_frames)
+                            tail = np.frombuffer(in_wf.readframes(overflow), dtype=np.int16)
+                            if np.any(tail):
+                                raise ValueError(f"Voiced PCM exceeds video boundary in {wp}; refusing to trim speech")
+                            in_wf.rewind()
+                    remaining = min(source_frames, target_frames)
                     while True:
-                        raw = in_wf.readframes(block_frames)
+                        raw = in_wf.readframes(min(block_frames, remaining))
                         if not raw:
                             break
+                        remaining -= len(raw) // (in_ch * target_sw)
                         if in_ch == out_channels:
                             out_wf.writeframesraw(raw)
                         elif in_ch == 1 and out_channels == 2:
@@ -1345,12 +1373,45 @@ def _concat_pcm_wavs_48k(wav_paths: list[Path], out_wav: Path) -> Path:
                             stereo[0::2] = mono
                             stereo[1::2] = mono
                             out_wf.writeframesraw(stereo.tobytes())
+                    padding = max(0, target_frames - source_frames)
+                    while padding:
+                        count = min(block_frames, padding)
+                        out_wf.writeframesraw(bytes(count * out_channels * target_sw))
+                        padding -= count
         os.replace(tmp_wav, out_wav)
     except Exception:
         if tmp_wav.exists():
             tmp_wav.unlink(missing_ok=True)
         raise
     return out_wav
+
+
+def _video_concat_boundaries(concat_list: Path, expected_chunks: int) -> tuple[list[Fraction], Fraction]:
+    """Read presented packet boundaries from the same concat demuxer used for muxing."""
+    proc = run_cmd(["ffprobe", "-v", "error", "-f", "concat", "-safe", "0", "-auto_convert", "0",
+        "-segment_time_metadata", "1", "-select_streams", "v:0", "-show_packets", "-show_streams",
+        "-show_entries", "packet=pts,duration:packet_tags:stream=time_base", "-of", "json", str(concat_list)])
+    info = json.loads(proc.stdout)
+    base = Fraction(info["streams"][0]["time_base"])
+    spans = {}
+    for packet in info["packets"]:
+        tags = packet.get("tags") or {}
+        segment = tags.get("lavf.concatdec.start_time", tags.get("lavf.concat.start_time"))
+        if segment is None or "pts" not in packet or "duration" not in packet:
+            raise ValueError("Missing concat packet presentation metadata")
+        start = int(packet["pts"]) * base
+        end = start + int(packet["duration"]) * base
+        if int(packet["duration"]) <= 0:
+            raise ValueError("Invalid concat video packet duration")
+        key = int(segment)
+        previous = spans.get(key, (start, end))
+        spans[key] = (min(start, previous[0]), max(end, previous[1]))
+    ordered = [spans[key] for key in sorted(spans)]
+    if len(ordered) != expected_chunks or not ordered or ordered[0][0] != 0:
+        raise ValueError("Concat video clock does not match completed chunks")
+    if any(abs(right[0] - left[1]) > base for left, right in zip(ordered, ordered[1:])):
+        raise ValueError("Discontinuous concat video presentation clock")
+    return [span[0] for span in ordered] + [ordered[-1][1]], base
 
 
 def stitch_chunks(
@@ -1362,9 +1423,9 @@ def stitch_chunks(
 ) -> Path:
     """Losslessly concatenate completed batch outputs back into one continuous video.
 
-    When every ready chunk has a 48kHz PCM ``mix_final.wav``, performs a zero-drift stitch:
-    video streams are stream-copied losslessly while PCM WAV audio is concatenated
-    sample-accurately into ``stitched_mix.wav`` and encoded once cleanly to AAC.
+    When every ready chunk has a 48kHz PCM ``mix_final.wav``, video presentation
+    durations define the concat boundaries and PCM placements. Video packets are
+    copied and ``stitched_mix.wav`` is encoded once to AAC.
     Falls back to ``-c copy`` only when any chunk lacks ``mix_final.wav``.
     """
     from .subtitle_variants import CHUNK_FILENAMES, STITCH_FILENAMES, chunk_output_for_variant
@@ -1408,26 +1469,74 @@ def stitch_chunks(
 
     concat_list = job_dir / concat_filename
     lines = []
+    chunk_clocks = []
+    video_boundaries = [Fraction(0)]
+    frame_tolerances = []
+    wav_paths = [p.parent / "mix_final.wav" for p in ready]
+    all_have_pcm = all(wp.exists() and wp.stat().st_size > 44 for wp in wav_paths)
+    codec_signature = None
     for p in ready:
         escaped = str(p.resolve()).replace("\\", "/").replace("'", "'\\''")
         lines.append(f"file '{escaped}'")
+        if all_have_pcm:
+            probe = ffprobe_media(p)
+            try:
+                time_base = Fraction(probe["video_time_base"])
+                duration = int(probe["video_duration_ts"]) * time_base
+                start = int(probe["video_start_pts"]) * time_base
+                frame = 1 / Fraction(probe["video_frame_rate"])
+            except (KeyError, ValueError, TypeError, ZeroDivisionError) as exc:
+                raise ValueError(f"Missing exact video timing for PCM stitch: {p}") from exc
+            if duration <= 0 or frame <= 0 or start != 0:
+                raise ValueError(f"Unsupported video presentation origin or duration in {p}; needs review")
+            signature = probe.get("video_codec_signature")
+            if codec_signature is not None and signature != codec_signature:
+                raise ValueError("Incompatible video codec parameters for packet-preserving stitch")
+            codec_signature = signature
+            begin = video_boundaries[-1]
+            video_boundaries.append(begin + duration)
+            frame_tolerances.append(frame)
+            # The concat demuxer otherwise uses the container/audio duration for its next offset.
+            lines.append(f"duration {float(duration):.12f}")
+            with wave.open(str(wav_paths[len(chunk_clocks)]), "rb") as stream:
+                frames, rate = stream.getnframes(), stream.getframerate()
+            chunk_clocks.append({"chunk_id": p.parent.name, "video_time_base": str(time_base),
+                "input_video_start_pts": probe["video_start_pts"], "video_duration_ts": probe["video_duration_ts"],
+                "video_start_seconds": str(begin), "video_end_seconds": str(begin + duration),
+                "pcm_start_sample": round(begin * 48000), "pcm_end_sample": round((begin + duration) * 48000),
+                "input_pcm_samples": frames, "input_pcm_rate": rate,
+                "tail_adjustment_samples": round((begin + duration) * 48000) - round(begin * 48000) - frames})
     concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if all_have_pcm:
+        video_boundaries, concat_base = _video_concat_boundaries(concat_list, len(ready))
+        for index, clock in enumerate(chunk_clocks):
+            begin, end = video_boundaries[index:index + 2]
+            clock.update(planned_video_start_seconds=clock["video_start_seconds"],
+                video_start_seconds=str(begin), video_end_seconds=str(end),
+                concat_time_base=str(concat_base), concat_start_pts=int(begin / concat_base), concat_end_pts=int(end / concat_base),
+                pcm_start_sample=round(begin * 48000), pcm_end_sample=round(end * 48000),
+                tail_adjustment_samples=round(end * 48000) - round(begin * 48000) - clock["input_pcm_samples"])
+            clock["padded_samples"] = max(0, clock["tail_adjustment_samples"])
+            clock["trimmed_zero_samples"] = max(0, -clock["tail_adjustment_samples"])
+            clock["trim_verification"] = "exact_zero_tail" if clock["trimmed_zero_samples"] else "none"
 
     out_path = job_dir / (out_name or default_out_name)
-    wav_paths = [p.parent / "mix_final.wav" for p in ready]
-    all_have_pcm = all(wp.exists() and wp.stat().st_size > 44 for wp in wav_paths)
 
     stitched_wav = job_dir / "stitched_mix.wav"
     if all_have_pcm:
-        _concat_pcm_wavs_48k(wav_paths, stitched_wav)
+        _concat_pcm_wavs_48k(wav_paths, stitched_wav, video_boundaries=video_boundaries,
+                             frame_tolerances=frame_tolerances)
         run_cmd(
             [
                 "ffmpeg",
                 "-y",
                 "-hide_banner",
+                "-copyts",
                 "-f",
                 "concat",
                 "-safe",
+                "0",
+                "-auto_convert",
                 "0",
                 "-i",
                 str(concat_list),
@@ -1443,6 +1552,8 @@ def stitch_chunks(
                 "aac",
                 "-b:a",
                 "192k",
+                "-avoid_negative_ts",
+                "disabled",
                 "-movflags",
                 "+faststart",
                 str(out_path),
@@ -1473,6 +1584,19 @@ def stitch_chunks(
         audio_stitch_mode = "stream_copy"
 
     media_info = ffprobe_media(out_path)
+    if all_have_pcm:
+        try:
+            video_origin = Fraction(int(media_info["video_start_pts"])) * Fraction(media_info["video_time_base"])
+            audio_origin = Fraction(int(media_info["audio_start_pts"])) * Fraction(media_info["audio_time_base"])
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ValueError("Cannot verify final presentation origins") from exc
+        if abs(video_origin - audio_origin) > Fraction(1, 48000):
+            raise ValueError("Final audio/video presentation origins differ; needs review")
+        for clock in chunk_clocks:
+            clock["stitched_video_start_seconds"] = str(video_origin + Fraction(clock["video_start_seconds"]))
+            clock["stitched_audio_start_seconds"] = str(audio_origin + Fraction(clock["pcm_start_sample"], 48000))
+            clock["av_start_delta_ms"] = float((Fraction(clock["stitched_audio_start_seconds"]) - Fraction(clock["stitched_video_start_seconds"])) * 1000)
+        media_info["stitch_timing"] = chunk_clocks
     v_dur = media_info.get("video_duration_ms")
     a_dur = media_info.get("audio_duration_ms")
     av_delta_ms = abs(int(v_dur) - int(a_dur)) if (v_dur is not None and a_dur is not None) else None
@@ -1500,6 +1624,7 @@ def stitch_chunks(
             "hardsub": hardsub,
             "bilingual": variant == "bilingual",
             "audio_stitch_mode": audio_stitch_mode,
+            "pcm_stitch_policy": PCM_STITCH_POLICY,
             "stitched_mix_wav": str(stitched_wav) if audio_stitch_mode == "pcm_zero_drift" else None,
             "av_delta_ms": av_delta_ms,
             "stitched_chunks": [p.parent.name for p in ready],
