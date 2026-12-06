@@ -75,6 +75,24 @@ uv run yt2bili-proto glossary promote --job godot_devlog --to gamedev_godot --js
 uv run yt2bili-proto glossary promote --job godot_devlog --to local --terms "Coyote Time,Hitstop" --write
 ```
 
+## Agent-Driven Production
+
+Agents localize a selected source video through [skills/yt2bili-produce/SKILL.md](skills/yt2bili-produce/SKILL.md): plan or resume a Job, run production, inspect quality, apply supported repairs, re-render, and verify the stitched result before handing off to the publishing Skill. Detailed translation, dubbing-sync, and mix repair branches live in [the quality-repair reference](skills/yt2bili-produce/references/quality-repair.md).
+
+The production Skill makes the CLI and editable Cue contracts a bidirectional interface: the tool produces media and diagnostic evidence, and the Agent interprets that evidence and submits supported edits for regeneration. It is an operating workflow, not an installed autonomous supervisor or a guarantee that every warning can be resolved automatically.
+
+Expose the Skill folder and its referenced project docs through the Bot runtime's skill-discovery mechanism, alongside CLI and workspace access. Installing the Python package alone does not register these repository Skills. `plan`, `run-*`, `re-render`, and `stitch` print indented JSON on success but have no `--json` flag or structured failure envelope.
+
+The Agent repair interface uses one JSON object on stdout (and exit 2 when blocked):
+
+```bash
+yt2bili-proto --jobs-dir JOBS_ROOT quality-prepare --job JOB --chunk 0 --output PACKET --json
+yt2bili-proto --jobs-dir JOBS_ROOT quality-import --job JOB --chunk 0 --input RESPONSE --json
+yt2bili-proto --jobs-dir JOBS_ROOT quality-validate --job JOB --json
+```
+
+Review every packet group and save its `response_template` as a separate response. Corrections are pending until regenerated targets receive a current review; bounded timing proposals are acoustic-relative and cannot override human locks. Re-render affected Chunks and stitch before validation. The read-only production gate checks fresh byte-bound evidence, accepted semantic coverage, raw timing/coherence/terminology, full-plan PCM assembly, and actual media clocks. Publishing validation and upload/public-release execution enforce it too. Agent judgments remain attributed attestations, not code-proven content truth.
+
 ## Production Commands
 
 Run commands via `uv run yt2bili-proto <subcommand>`:

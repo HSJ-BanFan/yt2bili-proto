@@ -362,7 +362,9 @@ class TestPublishExpressions(unittest.TestCase):
             root = Path(tmp)
             write_json(root / "glossary.json", self.data)
             write_json(root / "publish_metadata.json", {"description": "聪明区/傻瓜区", "chapters": [{"title": "聪明区控温"}]})
-            write_json(root / "chunks.json", [{"chunk_id": "chunk_000"}, {"chunk_id": "chunk_001"}])
+            write_json(root / "chunks.json", [
+                {"chunk_id": "chunk_000", "source_start_ms": 0, "source_end_ms": 1000},
+                {"chunk_id": "chunk_001", "source_start_ms": 1000, "source_end_ms": 2000}])
             chunk = root / "chunks" / "chunk_000"
             chunk.mkdir(parents=True)
             (chunk / "output_dub_sub.mp4").touch()

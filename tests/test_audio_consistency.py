@@ -499,7 +499,8 @@ class TestCLIConsistency(AudioTestCase):
 
 class TestStitchConsistency(AudioTestCase):
     def stitch(self, modes: list[str | None], *, missing: bool = False, pcm: bool = False) -> dict:
-        chunks = [{"chunk_id": f"chunk_{index:03d}"} for index in range(len(modes) + int(missing))]
+        chunks = [{"chunk_id": f"chunk_{index:03d}", "source_start_ms": index * 1000,
+                   "source_end_ms": (index + 1) * 1000} for index in range(len(modes) + int(missing))]
         write_json(self.root / "chunks.json", chunks)
         for index, mode in enumerate(modes):
             chunk_dir = self.root / "chunks" / chunks[index]["chunk_id"]

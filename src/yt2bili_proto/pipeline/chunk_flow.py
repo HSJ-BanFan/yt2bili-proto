@@ -26,7 +26,7 @@ from .deps import (
     execute_stage,
     resolve_deps,
 )
-from .manifest import JobManifest, StageSpec
+from .manifest import JobManifest, StageSpec, input_fingerprint
 from .pass0_flow import (
     ChunkPrefetcher,
     resolve_pass0_prelim_state,
@@ -81,6 +81,9 @@ def protect_human_edits(
                 or item.get("speaker_id") != ref.get("speaker_id")
             )
         )
+        if (ref and ref.get("agent_repaired") and not item.get("human_locked") and not item.get("locked")
+            and text == original and english == original_en and item.get("speaker_id") == ref.get("speaker_id")):
+            manual = False
         if manual:
             changed |= item.get("human_locked") is not True
             item["human_locked"] = True
@@ -314,7 +317,7 @@ def chunk_stage_specs(
                 job_dir / "glossary.json",
             ),
             (chunk_dir / "synced_cues.json", chunk_dir / "dub_master.wav"),
-            config.get("dubbing"),
+            {**(config.get("dubbing") or {}), "agent_repair_binding": input_fingerprint([chunk_dir / "agent_repair.json"])},
             (prefix + "S6",),
         ),
         StageSpec(
@@ -343,7 +346,7 @@ def chunk_stage_specs(
             ),
             tuple(chunk_dir / CHUNK_FILENAMES[v] for v in variants)
             + (chunk_dir / "sync_report.json", chunk_dir / "review.html"),
-            config.get("subtitle"),
+            {**(config.get("subtitle") or {}), "agent_repair_binding": input_fingerprint([chunk_dir / "agent_repair.json"])},
             (prefix + "S7_mix",),
         ),
     ]
@@ -964,6 +967,14 @@ def _dub_mix_and_render(
                     seeded_cues.append(pc)
             cues_for_sync = seeded_cues
 
+    from ..quality.repair import apply_repair
+    cues_for_sync, overrides, agent_review = apply_repair(
+        job_dir, chunk_dir, cues_for_sync, overrides,
+        max_slide_ms=style.sync.max_slide_ms if style else 350,
+    )
+    if agent_review:
+        semantic_context = {**semantic_context, "agent_review": agent_review}
+
     d.log(
         f"Dubbing & bidirectional A/V sync "
         f"(provider={tts_provider}, voice={resolved_voice}, rate={tts_rate}, "
@@ -1056,7 +1067,7 @@ def _dub_mix_and_render(
 
                 sid = cue.get("sentence_id")
                 in_manual_group = sid is not None and int(sid) in manual_group_ids
-                if not in_manual_group:
+                if not in_manual_group and not agent_review:
                     if "boundary_slid_ms" in auto_cue:
                         cue["boundary_slid_ms"] = int(
                             auto_cue.get("boundary_slid_ms", 0)
@@ -1137,6 +1148,15 @@ def _dub_mix_and_render(
         )
     if (chunk_dir / "synced_cues.json").exists():
         write_json(chunk_dir / "synced_cues.json", synced_cues)
+    if agent_review and editable_path.is_file():
+        editable_raw = d.read_json(editable_path)
+        editable_items = editable_raw.get("cues", []) if isinstance(editable_raw, dict) else editable_raw
+        synced_by_id = {c["id"]: c for c in synced_cues}
+        for item in editable_items:
+            current = synced_by_id.get(item["id"], {})
+            if current.get("agent_repaired") and not item.get("locked") and not item.get("human_locked"):
+                item.update(zh=current["final_zh"], en_clean=current["en_clean"])
+        d.write_json(editable_path, editable_raw)
     d.write_editable_cues(
         synced_cues,
         editable_path,
@@ -1460,6 +1480,8 @@ def _dub_mix_and_render(
         needs_review=bool(report.get("sync_metrics", {}).get("needs_review_cues")),
     )
     manifest.save()
+    from ..quality.gate import seal_chunk
+    seal_chunk(job_dir, chunk_dir, variants=variants)
     outputs: dict[str, Any] = {
         "source_mp4": str(source_video),
         "clean_mp4": str(clean_mp4),
@@ -1537,6 +1559,8 @@ def _prepare_chunk_stage(
     t0 = time.perf_counter()
     cid = chunk["chunk_id"]
     chunk_dir = d.ensure_dir(job_dir / "chunks" / cid)
+    from ..quality.repair import require_current_analysis_source
+    require_current_analysis_source(job_dir, chunk_dir)
     resolved_full_source, direct_media_source = _resolve_direct_media_source(
         job_dir, meta, full_source_path, deps=d
     )
@@ -2982,6 +3006,8 @@ def cmd_re_render(
         args.range,
     )
     chunk_dir = job_dir / "chunks" / chunk["chunk_id"]
+    from ..quality.repair import require_current_analysis_source
+    require_current_analysis_source(job_dir, chunk_dir)
 
     source_video = chunk_dir / "source.mp4"
     rr_direct_kwargs: dict[str, Any] = {}

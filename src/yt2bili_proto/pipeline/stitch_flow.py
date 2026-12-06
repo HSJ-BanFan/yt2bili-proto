@@ -79,6 +79,8 @@ def cmd_stitch(
         hardsub=not clean,
         bilingual=args.bilingual,
     )
+    from ..quality.gate import seal_stitch
+    seal_stitch(job_dir, Path(out))
     report_path = job_dir / "stitch_report.json"
     report = d.read_json(report_path) if report_path.exists() else {}
     return {

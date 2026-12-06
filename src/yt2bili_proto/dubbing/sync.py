@@ -346,7 +346,7 @@ def sync_cues_and_assemble(
             llm_config=tier2_config, tracker=tracker, tone=semantic_tone, context=semantic_context, review_group_ids={gid})
         semantic_reports.append(dict(result.report(), phase="timing_candidate", group_id=gid))
         outcome = next(o for o in result.outcomes if o.group_id == gid)
-        if tier2_config is not None and not outcome.accepted:
+        if (tier2_config is not None or (semantic_context or {}).get("agent_review")) and not outcome.accepted:
             return None, outcome
         reviewed = {c["id"]: c["zh_initial"] for c in result.cues}
         return [reviewed[st["cid"]] for st in g_states], outcome
@@ -446,16 +446,30 @@ def sync_cues_and_assemble(
         tie = sum(r[1] for r in ranks)
         return (1 if coh_ok else 0, -infeasible, min_tier, sum_tier, tie)
 
-    # Phase 1.5: Zero-LLM internal boundary sliding across every sentence_id group
+    boundary_proposals = ((semantic_context or {}).get("agent_review") or {}).get("boundaries", [])
+    proposed = {b["after_cue_id"]: b["delta_ms"] for b in boundary_proposals}
+
+    def slide_boundaries(group_states):
+        if not any(s["cid"] in proposed for s in group_states):
+            return _slide_group_boundaries(group_states, max_slide_ms=max_slide_ms,
+                min_fill_ratio=min_fill_ratio, comfort_tempo=comfort_tempo,
+                min_tempo=min_tempo, max_tempo=max_tempo)
+        # Imported coordinates are absolute deltas from immutable acoustic slots.
+        for i, state in enumerate(group_states):
+            left = proposed.get(group_states[i-1]["cid"], 0) if i else 0
+            right = proposed.get(state["cid"], 0) if i < len(group_states)-1 else 0
+            state["start_ms"] = state["orig_start_ms"] + left
+            state["end_ms"] = state["orig_end_ms"] + right
+            state["base_window_ms"] = state["end_ms"] - state["start_ms"]
+            slack = max(0, state["orig_allowed_ms"] - state["orig_base_window_ms"])
+            state["allowed_ms"] = state["base_window_ms"] + slack
+            state["allowed_window_ms"] = state["allowed_ms"]
+            state["boundary_slid_ms"] = right - left if right != left else left
+            state["agent_timing_repaired"] = True
+
+    # Phase 1.5: Bounded imported proposals or automatic internal sliding.
     for g_states in groups:
-        _slide_group_boundaries(
-            g_states,
-            max_slide_ms=max_slide_ms,
-            min_fill_ratio=min_fill_ratio,
-            comfort_tempo=comfort_tempo,
-            min_tempo=min_tempo,
-            max_tempo=max_tempo,
-        )
+        slide_boundaries(g_states)
 
     # Rubberband-safe natural deadband thresholds to prevent unnecessary LLM+TTS churn
     soft_shorten_tempo = min(max_tempo, comfort_tempo + 0.04)
@@ -793,14 +807,7 @@ def sync_cues_and_assemble(
                         cloned["best_ms"] = c_res.duration_ms
                     cand_states.append(cloned)
 
-                _slide_group_boundaries(
-                    cand_states,
-                    max_slide_ms=max_slide_ms,
-                    min_fill_ratio=min_fill_ratio,
-                    comfort_tempo=comfort_tempo,
-                    min_tempo=min_tempo,
-                    max_tempo=max_tempo,
-                )
+                slide_boundaries(cand_states)
                 cand_score = _group_fit_score(cand_states)
                 accepted_group = cand_score > cur_score
 
@@ -929,14 +936,7 @@ def sync_cues_and_assemble(
             cand_states[pos_in_group]["best_zh"] = cand_zh
             cand_states[pos_in_group]["best_res"] = cand_res
             cand_states[pos_in_group]["best_ms"] = cand_ms
-            _slide_group_boundaries(
-                cand_states,
-                max_slide_ms=max_slide_ms,
-                min_fill_ratio=min_fill_ratio,
-                comfort_tempo=comfort_tempo,
-                min_tempo=min_tempo,
-                max_tempo=max_tempo,
-            )
+            slide_boundaries(cand_states)
             improved = _group_fit_score(cand_states) > cur_score
             st["rewrite_history"].append(
                 {
@@ -1194,6 +1194,7 @@ def sync_cues_and_assemble(
                 "group_end_ms": st["group_end_ms"],
                 "boundary_movable_after": st["boundary_movable_after"],
                 "boundary_slid_ms": st["boundary_slid_ms"],
+                "agent_timing_repaired": bool(st.get("agent_timing_repaired")),
                 "en_clean": en_clean,
                 "zh_draft": zh_draft,
                 "zh_initial": zh_initial,
