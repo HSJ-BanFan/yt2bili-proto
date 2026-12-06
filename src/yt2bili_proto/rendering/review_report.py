@@ -13,6 +13,85 @@ from .subtitle_cards import _text_width, build_subtitle_cards
 
 REVIEW_TEMPLATE_PATH = Path(__file__).parent / "templates" / "review.html.tpl"
 
+
+def audit_policy_version() -> str:
+    from ..glossary.audit import AUDIT_POLICY_VERSION as terminology
+    from ..translation.coherence import AUDIT_POLICY_VERSION as coherence
+
+    from ..source_captions import CAPTION_POLICY
+    from ..translation.semantic import SEMANTIC_REVIEW_POLICY
+    return f"{terminology}/{coherence}/{CAPTION_POLICY}/{SEMANTIC_REVIEW_POLICY}"
+
+
+def audit_final_cues(
+    cues: list[dict[str, Any]], glossary_data: dict[str, Any], *, tone=None,
+    previous_cue: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Recheck adopted text from source evidence without media probes or remote calls."""
+    from ..glossary.audit import audit_group_terminology
+    from ..translation.coherence import check_adjacent_cue_coherence, check_group_coherence
+    from ..translation.tier1 import _group_contiguous_cues
+
+    hard, soft = [], []
+    for group in _group_contiguous_cues(cues):
+        en = [str(c.get("text_en") or c.get("en_clean") or "") for c in group]
+        zh = [str(c.get("final_zh") or c.get("zh_initial") or "") for c in group]
+        ids = [c["id"] for c in group]
+        sid = group[0].get("sentence_id", ids[0])
+        audit = audit_group_terminology(en, zh, glossary_data)
+        _, issues = check_group_coherence(en, zh, glossary_data=glossary_data, tone=tone,
+            source_windows_ms=[int(c["end_ms"]) - int(c["start_ms"]) for c in group])
+        hard.extend(dict(sentence_id=sid, cue_ids=ids, reason=issue)
+                    for issue in dict.fromkeys([*audit["hard_issues"], *issues]))
+        soft.extend(dict(detail, sentence_id=sid, cue_ids=ids) for detail in audit["soft_warning_details"])
+    sequence = [previous_cue, *cues] if previous_cue else cues
+    for left, right in zip(sequence, sequence[1:]):
+        _, issues = check_adjacent_cue_coherence(
+            [str(c.get("text_en") or c.get("en_clean") or "") for c in (left, right)],
+            [str(c.get("final_zh") or c.get("zh_initial") or "") for c in (left, right)],
+            check_single_cues=False)
+        for issue in issues:
+            hard.append(dict(sentence_id=right.get("sentence_id", right["id"]),
+                             cue_ids=[right["id"]], reason="adjacent:" + issue))
+    return {"hard_violations": hard, "soft_warnings": soft}
+
+
+def refresh_cached_review(
+    chunk_dir: Path, glossary_data: dict[str, Any], cues: list[dict[str, Any]],
+    review: dict[str, Any], identities: dict[str, Any],
+) -> dict[str, Any]:
+    """Refresh saved quantitative evidence and HTML using saved media metadata only."""
+    from ..glossary import compute_glossary_fingerprint
+
+    report = read_json(chunk_dir / "sync_report.json")
+    generation_fp = report.get("generation_glossary_fingerprint", report.get("glossary_fingerprint"))
+    report.update(identities, generation_glossary_fingerprint=generation_fp,
+                  revalidated_glossary_fingerprint=compute_glossary_fingerprint(glossary_data) if not review["hard_violations"] else None,
+                  audit_status="needs_review" if review["hard_violations"] else "passed",
+                  glossary_fingerprint=compute_glossary_fingerprint(glossary_data),
+                  term_hard_violations=review["hard_violations"], term_soft_warnings=review["soft_warnings"])
+    report["sync_metrics"].update(term_hard_violations=len(review["hard_violations"]),
+                                   term_soft_warnings=len(review["soft_warnings"]))
+    config = report.get("config", {})
+    variant = report.get("subtitle_variant", "zh_single")
+    from ..subtitle_variants import CHUNK_FILENAMES
+    review_source = report.get("review_source", {})
+    review_html = render_review_html(
+        meta={"title": report.get("video_title")}, chunk=report["chunk"], glossary_data=glossary_data,
+        report=report, synced_cues=cues, cards=report.get("subtitle_cards", []),
+        asr_model=config.get("asr_model", "cached"), voice=config.get("voice", "cached"),
+        bgm_mode=config.get("bgm_mode", "none"), orig_head_label="原片缓存",
+        orig_video_src=review_source.get("video_src", "source.mp4" if (chunk_dir / "source.mp4").is_file() else "../../full_source.mp4"),
+        orig_offset_s=0 if (chunk_dir / "source.mp4").is_file() else report["chunk"]["source_start_ms"] / 1000,
+        sub_src_name=CHUNK_FILENAMES[variant], bilingual_src_name=CHUNK_FILENAMES["bilingual"],
+        has_bilingual_mp4=config.get("has_bilingual_mp4", False), bgm_profile=report.get("bgm_profile"),
+        llm_usage=report.get("llm_usage"), audio_config=config.get("audio_mix"),
+        video_encoder=config.get("video_encoder")) if "avg_fill_pct" in report["sync_metrics"] else None
+    write_json(chunk_dir / "sync_report.json", report)
+    if review_html is not None:
+        (chunk_dir / "review.html").write_text(review_html, encoding="utf-8")
+    return report
+
 _STATUS_BADGE_CLASSES: dict[str, str] = {
     "natural": "ok",
     "homura": "ok",
@@ -691,8 +770,6 @@ def verify_and_build_review_html(
 
     human_warnings = human_glossary_warnings(synced_cues, glossary_data)
     report["human_edit_warnings"] = human_warnings
-    write_json(chunk_dir / "sync_report.json", report)
-
     sub_src_name = sub_mp4.name
     bilingual_src_name = bilingual_mp4.name if has_bilingual_mp4 and bilingual_mp4 is not None else ""
     if (chunk_dir / "source.mp4").exists():
@@ -715,6 +792,8 @@ def verify_and_build_review_html(
         orig_video_src = f"{rel_src}#t={orig_offset_s:.3f},{c_end_ms / 1000.0:.3f}"
         orig_head_label = f"原片直读 ({source_video.name} @ {ms_to_hms(c_start_ms)})"
 
+    report["review_source"] = {"video_src": orig_video_src, "offset_s": orig_offset_s, "label": orig_head_label}
+    write_json(chunk_dir / "sync_report.json", report)
     review_html = render_review_html(
         meta=meta,
         chunk=chunk,

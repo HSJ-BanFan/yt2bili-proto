@@ -11,6 +11,7 @@ from typing import Any
 
 from ..pipeline.manifest import content_digest, input_fingerprint
 from ..translation.coherence import validate_translation_cues
+from ..source_captions import CAPTION_POLICY, confirmed_evidence
 from ..translation.semantic import _group_contiguous_cues, _payload, _validate_response
 from ..utils import read_json, write_json
 
@@ -70,8 +71,22 @@ def require_current_analysis_source(job_dir: Path, chunk_dir: Path) -> None:
             raise ValueError("Source bytes changed; create a new Job and redo source analysis before repair or re-render")
 
 
+def caption_source_binding(job_dir: Path, chunk_dir: Path) -> str:
+    return input_fingerprint([job_dir / "source_caption_track.json", chunk_dir / "source_caption_audit.json"],
+        config={"policy": CAPTION_POLICY})
+
+
+def require_current_caption_source(job_dir: Path, chunk_dir: Path) -> None:
+    seal_path = chunk_dir / "production_binding.json"
+    if seal_path.is_file():
+        expected = read_json(seal_path).get("caption_source_binding")
+        if expected is not None and expected != caption_source_binding(job_dir, chunk_dir):
+            raise ValueError("Caption source changed; run normal production to redo source-caption analysis before repair or re-render")
+
+
 def source_binding(job_dir: Path, chunk_dir: Path) -> str:
-    paths = [job_dir / name for name in ("meta.json", "chunks.json", "glossary.json", "full_source.mp4")]
+    paths = [job_dir / name for name in ("meta.json", "chunks.json", "glossary.json", "full_source.mp4", "source_caption_track.json")]
+    paths.append(chunk_dir / "source_caption_audit.json")
     meta = read_json(job_dir / "meta.json") if (job_dir / "meta.json").is_file() else {}
     if meta.get("source_type") == "local" and meta.get("source"):
         paths.append(Path(meta["source"]))
@@ -93,14 +108,16 @@ def source_binding(job_dir: Path, chunk_dir: Path) -> str:
         paths.extend(previous / name for name in ("synced_cues.json", "polished_cues.json", "translated_cues.json"))
     from ..translation.memory import load_story_context
     context = load_story_context(job_dir / "story_state.json", index)
-    return input_fingerprint(paths, config={"story_context": context})
+    return input_fingerprint(paths, config={"story_context": context, "caption_policy": CAPTION_POLICY})
 
 
 def group_binding(cues: list[dict], target_field: str = "zh_initial") -> str:
-    """Semantic identity excludes derived timing, flags and review output."""
+    """Semantic identity includes normalized caption evidence, not derived render timing."""
     return content_digest([{"id": c["id"], "sentence_id": c.get("sentence_id"), "text_en": c.get("text_en") or "",
         "en_clean": c.get("en_clean") or c.get("text_en") or "", "source_uncertain": bool(c.get("source_uncertain")),
-        "confirmed_source_evidence": c.get("confirmed_source_evidence") or [],
+        "confirmed_source_evidence": confirmed_evidence(c),
+        "source_caption_identity": {name: c.get(name) for name in (
+            "source_caption_status", "source_caption_digest", "source_caption_references", "words")},
         "exact_identifiers": c.get("exact_identifiers") or [], "low_conf_words": c.get("low_conf_words") or [],
         "target": str(c.get(target_field) or c.get("zh_initial") or c.get("zh_draft") or "")}
         for c in cues])
@@ -151,6 +168,7 @@ def _effective(job_dir: Path, directory: Path) -> list[dict]:
 def prepare_repair(job_dir: Path, chunk_id: str, *, max_slide_ms: int = 350) -> dict:
     directory = _directory(job_dir, chunk_id)
     require_current_analysis_source(job_dir, directory)
+    require_current_caption_source(job_dir, directory)
     if type(max_slide_ms) is not int or not 0 <= max_slide_ms <= 350:
         raise ValueError("Boundary displacement must be within 0..350ms")
     cues = _effective(job_dir, directory)
@@ -248,15 +266,28 @@ def import_repair(job_dir: Path, chunk_id: str, response: dict, *, max_slide_ms:
             if item not in merged:
                 merged.append(item)
         c["confirmed_source_evidence"] = merged
-        if merged:
-            evidence[c["id"]] = merged
+        normalized = confirmed_evidence(c)
+        c["confirmed_source_evidence"] = normalized
+        if normalized:
+            evidence[c["id"]] = normalized
+        else:
+            evidence.pop(c["id"], None)
     payloads = deepcopy(packet["groups"])
     by_id = {c["id"]: c for c in cues}
     for p in payloads:
         for entry in p["cues"]:
             entry["confirmed_source_evidence"] = by_id[entry["cue_id"]].get("confirmed_source_evidence") or []
+    rows = response["groups"]
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Agent groups must be an array of objects")
+    ids = [row.get("group_id") for row in rows]
+    if (any(not isinstance(gid, str) for gid in ids) or len(ids) != len(payloads)
+        or set(ids) != {p["group_id"] for p in payloads} or len(set(ids)) != len(ids)):
+        raise ValueError("Agent groups must cover the complete packet exactly once")
     import json
-    decisions = _validate_response(json.dumps({"groups": response["groups"]}), payloads)
+    decisions = _validate_response(json.dumps({"groups": rows}), payloads)
+    if any(decision["status"] == "request_failure" for decision in decisions.values()):
+        raise ValueError("Agent response failed evidence-bound semantic validation")
     scenes = read_json(directory / "scenes.json") if (directory / "scenes.json").is_file() else []
     boundaries = _boundaries(response["boundaries"], cues, max_slide_ms=max_slide_ms, scenes=scenes)
     overlays = {}
@@ -292,6 +323,23 @@ def import_repair(job_dir: Path, chunk_id: str, response: dict, *, max_slide_ms:
     return {"ok": True, "command": "quality-import", "status": "imported", "chunk_id": chunk_id,
         "pending_corrections": len(response["groups"]) - len(accepted),
         "next_action": "Re-render, prepare a new packet, review regenerated targets, then quality-validate."}
+
+
+def retire_superseded_repair(job_dir: Path, directory: Path) -> None:
+    """Preserve stale attestations after normal production successfully replaces the draft."""
+    path = directory / "agent_repair.json"
+    if not path.is_file():
+        return
+    record = _read_record(path)
+    if record.get("source_binding") == source_binding(job_dir, directory):
+        return
+    archive = directory / ("agent_repair.superseded." + record["integrity"] + ".json")
+    if archive.exists():
+        if _read_record(archive) != record:
+            raise ValueError("Superseded repair archive conflicts with current record")
+        path.unlink()
+    else:
+        path.rename(archive)
 
 
 def apply_repair(job_dir: Path, directory: Path, cues: list[dict], overrides: dict | None = None, *, max_slide_ms: int = 350) -> tuple[list[dict], dict | None, dict | None]:

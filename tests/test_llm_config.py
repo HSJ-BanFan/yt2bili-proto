@@ -441,7 +441,7 @@ retries = 1
 
     def test_single_translation_fallback_request(self) -> None:
         cfg = self.stage_config("translate_fallback_single")
-        self.responses.extend(["invalid-json", "大家好。"])
+        self.responses.extend(["invalid-json", '{"zh":"大家好。"}'])
         translator.translate_cues_in_blocks(self.cues[:1], meta={}, chunk={}, glossary_data={},
                                             out_path=self.root / "translated.json", llm_config=cfg)
         self.assertEqual(len(self.requests), 2)
@@ -558,6 +558,7 @@ retries = 1
             result, master = dubber.sync_cues_and_assemble(
                 [cue], chunk_dir=self.root, chunk_duration_ms=1500, glossary={},
                 fallback_config=cfg, max_rewrites=1,
+                timing_rewrite_enabled=True,
             )
         self.assert_request(123)
         self.assertEqual(result[0]["rewrite_provider"], "fallback:example-model")

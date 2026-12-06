@@ -161,6 +161,21 @@ class RoleConfig(StageLLMParams):
 
 
 @dataclass(frozen=True)
+class SourceCaptionConfig:
+    sidecar: str | None = None
+    provenance: str = "auto"
+    enabled: bool = True
+
+    def __post_init__(self):
+        if self.sidecar is not None and (not isinstance(self.sidecar, str) or not self.sidecar.strip()):
+            raise ConfigError("source_caption.sidecar must be a nonempty path")
+        if self.provenance not in ("manual", "auto"):
+            raise ConfigError("source_caption.provenance must be manual or auto")
+        if type(self.enabled) is not bool:
+            raise ConfigError("source_caption.enabled must be boolean")
+
+
+@dataclass(frozen=True)
 class AppConfig:
     tier1: RoleConfig = field(default_factory=RoleConfig)
     tier2: RoleConfig = field(default_factory=RoleConfig)
@@ -175,6 +190,7 @@ class AppConfig:
     default_channel: str | None = None
     production: dict[str, dict[str, Any]] = field(default_factory=dict)
     project_root: Path | None = field(default=None, compare=False)
+    source_caption: SourceCaptionConfig = field(default_factory=SourceCaptionConfig)
 
 
 @dataclass(frozen=True)
@@ -455,7 +471,9 @@ def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
 
         reject_plaintext(raw.get("llm", {}))
         _table(raw, {"llm", "audio", "profile", "channels", "default_channel", "tts", "sync",
-                     "subtitle", "tone", "cover", "publish"}, "config")
+                     "subtitle", "tone", "cover", "publish", "source_caption"}, "config")
+        caption = SourceCaptionConfig(**_table(raw.get("source_caption", {}),
+            {f.name for f in fields(SourceCaptionConfig)}, "source_caption"))
         from .profiles import (ChannelConfig, ChannelsConfig, ProfileConfigError,
                                TTSProfileConfig, SyncProfileConfig, SubtitleProfileConfig,
                                ToneCardConfig, CoverProfileConfig, PublishDefaultsConfig)
@@ -512,6 +530,7 @@ def _app_config_from_raw(raw: dict[str, Any], path: Path) -> AppConfig:
             _audio_fields=frozenset(audio_raw) if audio_raw is not None else None,
             profile=profile, channels=channels, default_channel=raw.get("default_channel"),
             production=production, project_root=path.resolve().parent,
+            source_caption=caption,
         )
     except ConfigError as exc:
         raise ConfigError(f"{path}: {exc}") from exc

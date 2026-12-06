@@ -1,0 +1,132 @@
+{
+  "session": "01a24640-4b92-7df2-bcd7-195ca69bef34",
+  "checkpoints": [
+    {
+      "timestamp": "2026-12-05T12:49:56.314Z",
+      "call_id": "call_6lmR26hAdTc0bcZ7tNhY0taJ",
+      "tool": "exec_command",
+      "matched": [
+        "git merge --no-ff"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:50:07.398Z",
+      "call_id": "call_jiTvOjEWe57X9sZwnZPQfaeg",
+      "tool": "exec_command",
+      "matched": [
+        "git merge --no-ff"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:50:16.610Z",
+      "call_id": "call_Xj8MRnnTOZYNEq18s8nesQoo",
+      "tool": "exec_command",
+      "matched": [
+        "git merge --no-ff"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:52:21.462Z",
+      "call_id": "call_126y2fbwMnvgnRQS5l1oJj5N",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-initial"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:53:02.606Z",
+      "call_id": "call_pQxV1cOFFNY0pNfM5htmdskD",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-initial"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:56:30.937Z",
+      "call_id": "call_YZGbIFqkkAMKE4Z2Qp3QaCrZ",
+      "tool": "exec_command",
+      "matched": [
+        "--suite replay"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:57:33.781Z",
+      "call_id": "call_EtI6W3AtXLmb8RdhmNssFNGx",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-final"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:57:55.987Z",
+      "call_id": "call_Ux5ivStjsXGrr2WZqXzdqcR6",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-final"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:58:23.987Z",
+      "call_id": "call_VnMsxv9vSqCPZwrPOcOfaEn2",
+      "tool": "exec_command",
+      "matched": [
+        "--suite full"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:58:46.452Z",
+      "call_id": "call_taunjiNVCaKH2RptrIpsxxNM",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-final"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T12:59:34.565Z",
+      "call_id": "call_VUOZk6MHshfnuC96sx5Ess5A",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-final"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T13:00:21.607Z",
+      "call_id": "call_m5u8u2HcqivpJhRIgbyfbjEb",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-final"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T13:00:47.788Z",
+      "call_id": "call_sE9NyHdHMMS4jDXUOZElmazA",
+      "tool": "exec_command",
+      "matched": [
+        "--suite replay",
+        "corrupt-snapshot-control"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T13:01:16.849Z",
+      "call_id": "call_Q0BvQbo5dLIhaLGFCQJBJhZy",
+      "tool": "exec_command",
+      "matched": [
+        "targeted-final",
+        "corrupt-snapshot-control"
+      ]
+    },
+    {
+      "timestamp": "2026-12-05T13:02:51.154Z",
+      "call_id": "call_h44jjUZbEHG3E04u7eTzxUZG",
+      "tool": "exec_command",
+      "matched": [
+        "git merge --no-ff",
+        "targeted-initial",
+        "targeted-final",
+        "--suite full",
+        "--suite replay",
+        "corrupt-snapshot-control"
+      ]
+    }
+  ]
+}

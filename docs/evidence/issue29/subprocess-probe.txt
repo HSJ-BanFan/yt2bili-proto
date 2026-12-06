@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import subprocess; subprocess.run(['curl.exe', 'https://example.invalid'])
+                       ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\02_Dev\Tools\Python\cpython-3.14-windows-x86_64-none\Lib\subprocess.py", line 555, in run
+    with Popen(*popenargs, **kwargs) as process:
+         ~~~~~^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\99_Temp\yt2bili-issue29-offline-gzpj850v\sitecustomize.py", line 13, in __init__
+    raise RuntimeError('Issue29 offline remote subprocess guard')
+RuntimeError: Issue29 offline remote subprocess guard

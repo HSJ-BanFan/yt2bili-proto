@@ -1,0 +1,25 @@
+E           yt2bili_proto.config.ConfigError: sync: expected 0 < min_tempo <= 1 <= comfort_tempo <= max_tempo
+E           assert 0 == 4800
+E           RuntimeError: Audio placement failed for cue IDs [1]; complete cue WAVs preserved
+E       AssertionError: assert 73200 == (1800 * 48)
+FAILED tests/test_sync_collision_35.py::test_large_actual_collision_fails_with_both_affected_ids[971]
+FAILED tests/test_sync_collision_35.py::test_large_actual_collision_fails_with_both_affected_ids[1220]
+FAILED tests/test_sync_collision_35.py::test_large_actual_collision_fails_with_both_affected_ids[1186]
+FAILED tests/test_sync_collision_35.py::test_voiced_tail_is_preserved_and_no_stale_master_survives
+FAILED tests/test_sync_collision_35.py::test_locked_start_is_fixed_and_collision_cannot_be_hidden_by_manual_status
+FAILED tests/test_sync_collision_35.py::test_only_exact_zero_tail_can_be_trimmed[0.0]
+FAILED tests/test_sync_collision_35.py::test_fixed_internal_boundary_is_not_crossed_to_rescue_audio
+FAILED tests/test_sync_collision_35.py::test_group_and_scene_limits_cannot_be_extended_for_complete_speech[extra0]
+FAILED tests/test_sync_collision_35.py::test_group_and_scene_limits_cannot_be_extended_for_complete_speech[extra1]
+FAILED tests/test_sync_collision_35.py::test_failed_placement_records_failed_pipeline_stage
+FAILED tests/test_sync_collision_35.py::test_pairwise_collision_reporting_includes_nonadjacent_cues
+FAILED tests/test_fixed_text_timing_37.py::test_ordinary_timing_keeps_text_and_synthesizes_once[1800]
+FAILED tests/test_fixed_text_timing_37.py::test_real_ffmpeg_fixed_text_replay[1800]
+FAILED tests/test_fixed_text_timing_37.py::test_source_uncertain_stops_rewrites_and_remains_reviewable
+FAILED tests/test_fixed_text_timing_37.py::test_exceptional_rejected_candidate_reviewed_once_and_never_synthesized
+FAILED tests/test_fixed_text_timing_37.py::test_both_routes_share_call_budget_and_no_unreviewed_text_committed[0]
+FAILED tests/test_fixed_text_timing_37.py::test_both_routes_share_call_budget_and_no_unreviewed_text_committed[1]
+FAILED tests/test_fixed_text_timing_37.py::test_elapsed_budget_stops_candidate_review_and_new_tts
+FAILED tests/test_fixed_text_timing_37.py::test_zero_max_rewrites_keeps_existing_disable_semantics
+FAILED tests/test_fixed_text_timing_37.py::test_locked_text_cannot_fit_tail_is_rejected_before_canvas
+20 failed, 83 passed, 3 skipped in 27.92s

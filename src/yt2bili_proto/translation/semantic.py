@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -17,9 +18,10 @@ from ..profiles import ToneCardConfig
 from ..utils import read_json, sha256_obj, write_json
 from . import prompts
 from .tier1 import _group_contiguous_cues
-from .coherence import check_group_coherence, validate_translation_cues
+from .coherence import check_adjacent_cue_coherence, validate_translation_cues
+from ..source_captions import confirmed_evidence
 
-SEMANTIC_REVIEW_POLICY = "evidence-bound-groups-v1"
+SEMANTIC_REVIEW_POLICY = "evidence-bound-groups-v3-local-captions"
 ReviewStatus = Literal["pass", "corrected", "source_uncertain", "request_failure", "skipped"]
 
 
@@ -71,10 +73,10 @@ def _payload(groups, index, glossary_data, target_field, context):
                 "source_uncertain": bool(c.get("source_uncertain")),
                 "low_conf_words": deepcopy(c.get("low_conf_words") or []),
                 "exact_identifiers": deepcopy(c.get("exact_identifiers") or []),
-                "confirmed_source_evidence": [deepcopy(e) for e in c.get("confirmed_source_evidence", [])
-                    if isinstance(e, dict) and e.get("confirmed") is True
-                    and isinstance(e.get("text"), str) and e["text"].strip()
-                    and isinstance(e.get("source"), str) and e["source"].strip()]}
+                "start_ms": c.get("start_ms", 0), "end_ms": c.get("end_ms", 0),
+                "source_caption_identity": sha256_obj({name: c.get(name) for name in (
+                    "source_caption_status", "source_caption_digest", "source_caption_references", "words")}),
+                "confirmed_source_evidence": confirmed_evidence(c)}
                for c in group]
     neighbors = []
     for neighbor in (index - 1, index + 1):
@@ -89,58 +91,148 @@ def _payload(groups, index, glossary_data, target_field, context):
             "draft_hash": sha256_obj(entries)}
 
 
-def _validate_response(raw: str, batch: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    obj = json.loads(raw)
+class _ReviewError(ValueError):
+    def __init__(self, category: str):
+        self.category = category
+        super().__init__(category)
+
+
+def _parse_response(raw: str) -> list[Any]:
+    # Only a single whole-response JSON fence is normalized. Never extract from prose.
+    text = raw.strip() if isinstance(raw, str) else ""
+    fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text, re.DOTALL)
+    if fence:
+        text = fence[1]
+    try:
+        obj = json.loads(text)
+    except (ValueError, RecursionError):
+        raise _ReviewError("json_parse") from None
     if not isinstance(obj, dict) or set(obj) != {"groups"} or not isinstance(obj["groups"], list):
-        raise ValueError("Invalid semantic review envelope")
+        raise _ReviewError("invalid_envelope")
+    return obj["groups"]
+
+
+def _validate_group(item: Any, group: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(item, dict) or set(item) != {"group_id", "draft_hash", "status", "reason", "corrections"}:
+        raise _ReviewError("invalid_fields")
+    if item["draft_hash"] != group["draft_hash"]:
+        raise _ReviewError("stale_draft")
+    if item["status"] not in ("pass", "corrected", "source_uncertain"):
+        raise _ReviewError("invalid_status")
+    if not isinstance(item["reason"], str) or not item["reason"].strip():
+        raise _ReviewError("missing_reason")
+    corrections = item["corrections"]
+    if not isinstance(corrections, list) or bool(corrections) != (item["status"] == "corrected"):
+        raise _ReviewError("invalid_corrections")
+    by_id = {c["cue_id"]: c for c in group["cues"]}
+    changed = set()
+    for correction in corrections:
+        if not isinstance(correction, dict) or set(correction) != {"cue_id", "source_quote", "original_target", "target", "error_category", "reason"}:
+            raise _ReviewError("invalid_correction_fields")
+        cid = correction["cue_id"]
+        if type(cid) is not int or cid not in by_id or cid in changed:
+            raise _ReviewError("invalid_correction_id")
+        cue = by_id[cid]
+        if cue["locked"]:
+            raise _ReviewError("human_locked")
+        if correction["original_target"] != cue["target"]:
+            raise _ReviewError("stale_target")
+        for field in ("target", "source_quote", "reason"):
+            if not isinstance(correction[field], str) or not correction[field].strip():
+                raise _ReviewError("empty_evidence")
+        if correction["target"] == cue["target"] or correction["error_category"] not in (
+            "negation", "condition", "order", "subject_object", "identity", "omission", "addition", "duplication", "meaning"):
+            raise _ReviewError("invalid_correction_category")
+        sources = [group["raw_en"], group["en_clean"]]
+        sources.extend(e["text"] for c in group["cues"] for e in c["confirmed_source_evidence"])
+        if not any(correction["source_quote"] in source for source in sources):
+            raise _ReviewError("unbound_source_quote")
+        changed.add(cid)
+    if any(c["source_uncertain"] and not c["confirmed_source_evidence"] for c in group["cues"]):
+        if item["status"] != "source_uncertain":
+            raise _ReviewError("unresolved_source_uncertainty")
+    return item
+
+
+def _failure(gid: str, category: str, stage: str) -> dict[str, Any]:
+    return {"status": "request_failure", "reason": f"category={category};stage={stage};group_id={gid}", "corrections": []}
+
+
+def _validate_response(raw: str, batch: list[dict[str, Any]], stage: str = "review") -> dict[str, dict[str, Any]]:
+    items = _parse_response(raw)
     expected = {g["group_id"]: g for g in batch}
+    by_group: dict[str, list[Any]] = {gid: [] for gid in expected}
+    unbound = False
+    for item in items:
+        gid = item.get("group_id") if isinstance(item, dict) else None
+        if not isinstance(gid, str) or gid not in expected:
+            unbound = True
+            continue
+        by_group[gid].append(item)
+    # Replaced IDs fail their missing slots. Extra unbound rows fail the envelope.
+    if unbound and all(by_group.values()):
+        return {gid: _failure(gid, "unknown_group", stage) for gid in expected}
     results = {}
-    for item in obj["groups"]:
-        if not isinstance(item, dict) or set(item) != {"group_id", "draft_hash", "status", "reason", "corrections"}:
-            raise ValueError("Invalid semantic review fields")
-        gid = item["group_id"]
-        if not isinstance(gid, str) or gid not in expected or gid in results:
-            raise ValueError("Unknown or duplicate semantic group")
-        group = expected[gid]
-        if item["draft_hash"] != group["draft_hash"]:
-            raise ValueError("Stale semantic draft")
-        if item["status"] not in ("pass", "corrected", "source_uncertain"):
-            raise ValueError("Invalid semantic status")
-        if not isinstance(item["reason"], str) or not item["reason"].strip():
-            raise ValueError("Missing semantic reason")
-        corrections = item["corrections"]
-        if not isinstance(corrections, list) or bool(corrections) != (item["status"] == "corrected"):
-            raise ValueError("Invalid semantic corrections")
-        by_id = {c["cue_id"]: c for c in group["cues"]}
-        changed = set()
-        for correction in corrections:
-            if not isinstance(correction, dict) or set(correction) != {"cue_id", "source_quote", "original_target", "target", "error_category", "reason"}:
-                raise ValueError("Invalid correction fields")
-            cid = correction["cue_id"]
-            if type(cid) is not int or cid not in by_id or cid in changed:
-                raise ValueError("Unknown or duplicate correction cue")
-            cue = by_id[cid]
-            if cue["locked"] or correction["original_target"] != cue["target"]:
-                raise ValueError("Locked or stale correction")
-            for key in ("target", "source_quote", "reason"):
-                if not isinstance(correction[key], str) or not correction[key].strip():
-                    raise ValueError("Empty correction evidence")
-            if correction["target"] == cue["target"] or correction["error_category"] not in (
-                "negation", "condition", "order", "subject_object", "identity", "omission", "addition", "duplication", "meaning"):
-                raise ValueError("Invalid correction category or unchanged target")
-            sources = [group["raw_en"], group["en_clean"]]
-            sources.extend(e["text"] for c in group["cues"] for e in c["confirmed_source_evidence"])
-            if not any(correction["source_quote"] in source for source in sources):
-                raise ValueError("Unbound source quote")
-            changed.add(cid)
-        # Explicit source uncertainty cannot be promoted to semantic success without confirmed evidence.
-        if any(c["source_uncertain"] and not c["confirmed_source_evidence"] for c in group["cues"]):
-            if item["status"] != "source_uncertain":
-                raise ValueError("Unresolved source uncertainty")
-        results[gid] = item
-    if set(results) != set(expected):
-        raise ValueError("Missing semantic group")
+    for gid, rows in by_group.items():
+        if len(rows) != 1:
+            category = "duplicate_group" if rows else "unknown_group" if unbound else "missing_group"
+            results[gid] = _failure(gid, category, stage)
+            continue
+        try:
+            results[gid] = _validate_group(rows[0], expected[gid])
+        except _ReviewError as exc:
+            results[gid] = _failure(gid, exc.category, stage)
     return results
+
+
+def _request_review(batch, *, llm_config, llm_client, tracker, system_prompt, stage,
+                    remaining_seconds=None):
+    count = sum(len(p["cues"]) for p in batch)
+    kwargs = stage_call_kwargs(llm_config, "semantic_review", count)
+    kwargs["retries"] = min(3, max(1, kwargs["retries"]))
+    prompt = json.dumps({"groups": batch}, ensure_ascii=False)
+    if remaining_seconds is not None:
+        remaining = remaining_seconds()
+        if remaining <= 0:
+            return {p["group_id"]: _failure(p["group_id"], "rewrite_budget_exhausted", stage)
+                    for p in batch}, False
+        kwargs["timeout"] = min(kwargs["timeout"], remaining)
+        kwargs["retries"] = 1
+    try:
+        raw = invoke_llm_transport(llm_client, prompt,
+            system_prompt=system_prompt, llm_config=llm_config, **kwargs,
+            tier="tier2", stage="semantic_review", cue_count=count, tracker=tracker)
+    except Exception:
+        return {p["group_id"]: _failure(p["group_id"], "transport", stage) for p in batch}, False
+    try:
+        return _validate_response(raw, batch, stage), False
+    except _ReviewError as exc:
+        return {p["group_id"]: _failure(p["group_id"], exc.category, stage) for p in batch}, True
+
+
+def _review_with_recovery(batch, **kwargs):
+    decisions, unparsed = _request_review(batch, **kwargs)
+    if unparsed:
+        for payload in batch:
+            recovered, _ = _request_review([payload], **dict(kwargs, stage=kwargs["stage"] + "_recovery"))
+            decisions.update(recovered)
+    return decisions
+
+
+def _validate_proposal(proposed, groups, index, glossary_data, tone, target_field, context):
+    candidates = [dict(c, zh_initial=_target(c, target_field)) for c in proposed]
+    previous = groups[index - 1][-1] if index else ((context or {}).get("prev_context_cues") or [None])[-1]
+    if index:
+        previous = dict(previous, final_zh=_target(previous, target_field))
+    validate_translation_cues(candidates, glossary_data, previous_cue=previous, tone=tone)
+    if index + 1 < len(groups):
+        right = groups[index + 1][0]
+        ok, _ = check_adjacent_cue_coherence(
+            [str(proposed[-1].get("text_en") or ""), str(right.get("text_en") or "")],
+            [_target(proposed[-1], target_field), _target(right, target_field)],
+            protected_cues=[False, True], check_single_cues=False)
+        if not ok:
+            raise _ReviewError("deterministic_gate")
 
 
 def review_cues(
@@ -149,11 +241,15 @@ def review_cues(
     tracker: LLMCallTracker | None = None, tone: ToneCardConfig | None = None,
     cache_path: Path | None = None, review_group_ids: set[str] | None = None,
     context: dict[str, Any] | None = None,
+    remaining_seconds: Callable[[], float] | None = None,
 ) -> SemanticReviewResult:
-    """Review complete groups with at most one correction round and one verification per group.
+    """Review groups independently with one correction and bounded parse recovery.
 
-    Unverified corrections never alter returned text. Cache entries contain responses,
-    which are rebound and validated on replay rather than trusting stored success flags.
+    A batch gets one singleton recovery pass only if its envelope cannot be parsed.
+    A correction gets one verification and one parse retry. Repeated identities,
+    including failures, reuse cache entries; responses are rebound on every replay.
+    remaining_seconds is a runtime deadline query, checked before every new transport.
+    It does not participate in content identity or prevent reuse of bound cache entries.
     """
     output = deepcopy(cues)
     if any(type(c["id"]) is not int for c in output):
@@ -172,51 +268,70 @@ def review_cues(
             and accepted.get("context_binding") == group_binding(output, target_field)):
             agent_decisions[gid] = {"status": "pass", "reason": accepted["reason"], "corrections": [],
                 "group_id": gid, "draft_hash": next(p["draft_hash"] for p in payloads if p["group_id"] == gid)}
-    key = sha256_obj({"policy": SEMANTIC_REVIEW_POLICY, "groups": payloads,
+    system_prompt = prompts.build_semantic_review_system_prompt(tone)
+    identity = {"policy": SEMANTIC_REVIEW_POLICY,
         "glossary": glossary_data, "tone": asdict(tone) if tone else None,
         "config": sanitize_llm_config_for_report(llm_config) if llm_config else None,
         "endpoint": llm_config.base_url if llm_config else None,
         "extra_body": llm_config.extra_body if llm_config else None,
-        "system_prompt": prompts.build_semantic_review_system_prompt(tone)})
-    cached = {}
+        "model": llm_config.model if llm_config else None,
+        "stage_params": asdict(resolve_stage_params(llm_config, "semantic_review")) if llm_config else None,
+        "target_field": target_field, "system_prompt": system_prompt}
+    key = sha256_obj({**identity, "groups": payloads})
+    group_keys = {p["group_id"]: sha256_obj({**identity, "phase": "review", "group": p}) for p in payloads}
+    entries = {}
     if cache_path and cache_path.exists() and llm_config is not None:
         try:
             record = read_json(cache_path)
-            if record.get("cache_key") == key and record.get("policy") == SEMANTIC_REVIEW_POLICY:
-                cached = record.get("responses", {})
+            if record.get("policy") == SEMANTIC_REVIEW_POLICY and record.get("schema") == 2:
+                entries = record["entries"]
+                if not isinstance(entries, dict):
+                    raise ValueError("Invalid cache entries")
+                # Keep the previous responses field authoritative for the latest group identities.
+                for gid, entry_key in record["group_keys"].items():
+                    if entry_key in entries and isinstance(entries[entry_key], dict):
+                        entries[entry_key]["responses"] = record["responses"].get(gid, [])
         except (OSError, ValueError, AttributeError):
-            pass
+            entries = {}
+        except (KeyError, TypeError):
+            entries = {}
     outcomes = []
-    responses = {}
     selected = [p for p in payloads if (review_group_ids is None or p["group_id"] in review_group_ids)
         and p["group_id"] not in agent_decisions]
-    cap = max(1, int(resolve_stage_params(llm_config, "semantic_review").max_batch_size or 6)) if llm_config else 6
+    cap = min(6, max(1, int(resolve_stage_params(llm_config, "semantic_review").max_batch_size or 6))) if llm_config else 6
     decisions = dict(agent_decisions)
-    for offset in range(0, len(selected), cap):
-        batch = selected[offset:offset + cap]
-        if llm_config is None:
+    pending = []
+    for payload in selected if llm_config else []:
+        gid = payload["group_id"]
+        entry = entries.get(group_keys[gid])
+        if entry is None:
+            pending.append(payload)
             continue
         try:
-            if all(p["group_id"] in cached for p in batch):
-                for p in batch:
-                    raw = cached[p["group_id"]][0]
-                    decisions.update(_validate_response(raw, [p]))
+            if entry.get("failure_stage") == "review":
+                decisions[gid] = _failure(gid, "cached_failure", "cache_review")
             else:
-                raw = invoke_llm_transport(llm_client, json.dumps({"groups": batch}, ensure_ascii=False),
-                    system_prompt=prompts.build_semantic_review_system_prompt(tone), llm_config=llm_config,
-                    **stage_call_kwargs(llm_config, "semantic_review", sum(len(p["cues"]) for p in batch)),
-                    tier="tier2", stage="semantic_review", cue_count=sum(len(p["cues"]) for p in batch), tracker=tracker)
-                decisions.update(_validate_response(raw, batch))
-        except Exception as exc:
-            for p in batch:
-                decisions[p["group_id"]] = {"status": "request_failure", "reason": type(exc).__name__, "corrections": []}
+                decisions.update(_validate_response(entry["responses"][0], [payload], "cache_review"))
+        except (_ReviewError, KeyError, IndexError, TypeError, AttributeError):
+            decisions[gid] = _failure(gid, "invalid_cache", "cache_review")
+            entries[group_keys[gid]] = {"responses": [], "failure_stage": "review"}
+    for offset in range(0, len(pending), cap):
+        batch = pending[offset:offset + cap]
+        decisions.update(_review_with_recovery(batch, llm_config=llm_config, llm_client=llm_client,
+            tracker=tracker, system_prompt=system_prompt, stage="review",
+            remaining_seconds=remaining_seconds))
+        for payload in batch:
+            gid = payload["group_id"]
+            decision = decisions[gid]
+            entries[group_keys[gid]] = {"responses": [] if decision["status"] == "request_failure" else
+                [json.dumps({"groups": [decision]}, ensure_ascii=False)]}
+            if decision["status"] == "request_failure":
+                entries[group_keys[gid]]["failure_stage"] = "review"
     for i, payload in enumerate(payloads):
         gid = payload["group_id"]
         decision = decisions.get(gid, {"status": "skipped", "reason": "tier2_not_configured" if llm_config is None else "group_not_selected", "corrections": []})
         status, reason = decision["status"], decision["reason"]
         corrections = decision["corrections"]
-        if status in ("pass", "corrected", "source_uncertain"):
-            responses[gid] = [json.dumps({"groups": [decision]}, ensure_ascii=False)]
         if status == "corrected":
             proposed = deepcopy(groups[i])
             by_id = {c["id"]: c for c in proposed}
@@ -225,34 +340,39 @@ def review_cues(
             proposed_groups = list(groups)
             proposed_groups[i] = proposed
             check = _payload(proposed_groups, i, glossary_data, target_field, context)
+            verification_key = sha256_obj({**identity, "phase": "correction_verification", "group": check})
+            entry = entries[group_keys[gid]]
             try:
-                if gid in cached and len(cached[gid]) == 2:
-                    raw = cached[gid][1]
+                if entry.get("verification_key") == verification_key:
+                    if entry.get("failure_stage") == "correction_verification":
+                        verified = _failure(gid, "cached_failure", "correction_verification")
+                    else:
+                        verified = _validate_response(entry["responses"][1], [check], "cache_verification")[gid]
                 else:
-                    if llm_config is None:
-                        raise ValueError("Correction verification requires a configured reviewer")
-                    raw = invoke_llm_transport(llm_client, json.dumps({"groups": [check]}, ensure_ascii=False),
-                        system_prompt=prompts.build_semantic_review_system_prompt(tone), llm_config=llm_config,
-                        **stage_call_kwargs(llm_config, "semantic_review", len(proposed)),
-                        tier="tier2", stage="semantic_review", cue_count=len(proposed), tracker=tracker)
-                verified = _validate_response(raw, [check])[gid]
-                if verified["status"] != "pass":
+                    verified = _review_with_recovery([check], llm_config=llm_config, llm_client=llm_client,
+                        tracker=tracker, system_prompt=system_prompt, stage="correction_verification",
+                        remaining_seconds=remaining_seconds)[gid]
+                    entry["verification_key"] = verification_key
+                    entry.pop("failure_stage", None)
+                    entry["responses"] = entry["responses"][:1]
+                    if verified["status"] == "request_failure":
+                        entry["failure_stage"] = "correction_verification"
+                    else:
+                        entry["responses"].append(json.dumps({"groups": [verified]}, ensure_ascii=False))
+                if verified["status"] == "request_failure":
+                    status, reason = "request_failure", verified["reason"]
+                elif verified["status"] != "pass":
                     status, reason = "source_uncertain", "correction_not_verified: " + verified["reason"]
                 else:
-                    raw_sources = [str(c.get("text_en") or c.get("en_clean") or "") for c in proposed]
-                    targets = [_target(c, target_field) for c in proposed]
-                    ok, issues = check_group_coherence(raw_sources, targets, glossary_data=glossary_data, tone=tone,
-                        source_windows_ms=[int(c.get("end_ms", 0)) - int(c.get("start_ms", 0)) for c in proposed])
-                    if not ok:
-                        raise ValueError("Deterministic group gate: " + ",".join(issues))
-                    all_candidates = [dict(c, zh_initial=_target(c, target_field)) for group in proposed_groups for c in group]
-                    previous = (context or {}).get("prev_context_cues") or []
-                    validate_translation_cues(all_candidates, glossary_data, previous_cue=previous[-1] if previous else None, tone=tone)
+                    _validate_proposal(proposed, groups, i, glossary_data, tone, target_field, context)
                     for original, changed in zip(groups[i], proposed):
                         original[target_field] = changed[target_field]
-                    responses[gid].append(raw)
-            except Exception as exc:
-                status, reason = "request_failure", "correction_verification: " + type(exc).__name__
+            except _ReviewError as exc:
+                status, reason = "request_failure", _failure(gid, exc.category, "correction_verification")["reason"]
+            except ValueError:
+                status, reason = "request_failure", _failure(gid, "deterministic_gate", "correction_verification")["reason"]
+            except (KeyError, IndexError, TypeError):
+                status, reason = "request_failure", _failure(gid, "invalid_cache", "cache_verification")["reason"]
         if gid in agent_decisions:
             all_candidates = [dict(c, zh_initial=_target(c, target_field)) for c in output]
             try:
@@ -270,8 +390,9 @@ def review_cues(
             cue["semantic_review"] = asdict(outcome)
             if not outcome.accepted and status != "skipped":
                 cue["needs_review"] = True
-        if not outcome.accepted:
-            responses.pop(gid, None)
     if cache_path and llm_config is not None:
-        write_json(cache_path, {"policy": SEMANTIC_REVIEW_POLICY, "cache_key": key, "responses": responses})
+        latest = {p["group_id"]: group_keys[p["group_id"]] for p in selected}
+        write_json(cache_path, {"schema": 2, "policy": SEMANTIC_REVIEW_POLICY, "cache_key": key,
+            "entries": entries, "group_keys": latest,
+            "responses": {gid: entries[entry_key]["responses"] for gid, entry_key in latest.items()}})
     return SemanticReviewResult(output, outcomes, key)

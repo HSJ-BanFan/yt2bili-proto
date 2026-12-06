@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import socket; socket.create_connection(('127.0.0.1', 9))
+                   ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+  File "C:\Users\33308\AppData\Local\Temp\yt2bili-issue37-20261205\checked-head\guard\sitecustomize.py", line 3, in blocked
+    raise RuntimeError('Issue37 verification forbids sockets')
+RuntimeError: Issue37 verification forbids sockets

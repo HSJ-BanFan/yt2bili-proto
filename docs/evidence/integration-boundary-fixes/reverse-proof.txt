@@ -1,0 +1,14 @@
+Traceback (most recent call last):
+  File "C:\Users\33308\AppData\Local\Temp\yt2bili-integration-boundary-fixes-20261205\reverse-proofs\proof.py", line 154, in <module>
+    result = dict(requantization=zero_tail_requantization(),
+                                 ~~~~~~~~~~~~~~~~~~~~~~~~^^
+  File "C:\Users\33308\AppData\Local\Temp\yt2bili-integration-boundary-fixes-20261205\reverse-proofs\proof.py", line 47, in zero_tail_requantization
+    result, master = sync_cues_and_assemble([cue], chunk_dir=work, chunk_duration_ms=1000,
+                     ~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        glossary={}, tts_adapter=ExactTTS(), rewrite_hooks=hooks(), max_rewrites=0,
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        max_tempo=1.0, max_slide_ms=0)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\02_Dev\Workbenches\Orca\yt2bili-proto\sync-integration-35-37\src\yt2bili_proto\dubbing\sync.py", line 1398, in sync_cues_and_assemble
+    raise RuntimeError(f"Audio placement failed for cue IDs {affected}; complete cue WAVs preserved")
+RuntimeError: Audio placement failed for cue IDs [1]; complete cue WAVs preserved

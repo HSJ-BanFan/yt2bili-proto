@@ -472,7 +472,7 @@ def test_speaker_mapping_persists_through_timing_rewrites(monkeypatch, tmp_path,
     synced, _ = dubber.sync_cues_and_assemble(cues, chunk_dir=tmp_path, chunk_duration_ms=2500,
         glossary={}, tts_adapter=unused_default, voice="tech", tts_provider="fish-audio",
         speaker_voices={"SPEAKER_00": "tech", "SPEAKER_01": "female"}, tts_adapter_factory=factory,
-        timing_rewriter=rewriter, max_rewrites=1, max_slide_ms=0,
+        timing_rewriter=rewriter, max_rewrites=1, max_slide_ms=0, timing_rewrite_enabled=True,
         rewrite_hooks=dubber.SyncRewriteHooks(review_cues=passing_semantic_review),
         tier2_config=LLMConfig(model="synthetic") if tier2 else None)
     assert [cue["final_zh"] for cue in synced] == ["简短的译文", "简短的译文"]

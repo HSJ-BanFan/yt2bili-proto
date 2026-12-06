@@ -67,10 +67,13 @@ def test_correction_stays_pending_and_does_not_masquerade_as_human_lock(tmp_path
     assert record["accepted_groups"] == {}
 
 
-@pytest.mark.parametrize("fault", ["duplicate", "unknown", "missing", "stale", "auto_confirmed", "locked"])
-def test_invalid_agent_import_never_changes_inputs(tmp_path, fault):
+@pytest.mark.parametrize("existing_record", [False, True])
+@pytest.mark.parametrize("fault", ["duplicate", "unknown", "extra_unknown", "missing", "stale", "auto_confirmed", "locked"])
+def test_invalid_agent_import_never_changes_inputs(tmp_path, fault, existing_record):
     from yt2bili_proto.quality.repair import prepare_repair, import_repair
     chunk = repair_job(tmp_path)
+    if existing_record:
+        import_repair(tmp_path, "chunk_000", response(prepare_repair(tmp_path, "chunk_000")))
     if fault == "locked":
         edits = read_json(chunk / "cues_editable.json"); edits[0]["human_locked"] = True
         write_json(chunk / "cues_editable.json", edits)
@@ -78,6 +81,7 @@ def test_invalid_agent_import_never_changes_inputs(tmp_path, fault):
     answer = response(packet)
     if fault == "duplicate": answer["groups"] *= 2
     if fault == "unknown": answer["groups"][0]["group_id"] = "unknown"
+    if fault == "extra_unknown": answer["groups"].append(dict(answer["groups"][0], group_id="unknown"))
     if fault == "missing": answer["groups"] = []
     if fault == "stale": answer["packet_hash"] = "old"
     if fault == "auto_confirmed":
@@ -88,8 +92,10 @@ def test_invalid_agent_import_never_changes_inputs(tmp_path, fault):
         answer["groups"][0]["corrections"] = [{"cue_id": 1, "source_quote": "Do not delete", "original_target": "删除这个文件。",
             "target": "不要删除这个文件。", "error_category": "negation", "reason": "Negation."}]
     before = (chunk / "cues_editable.json").read_bytes()
+    record_path = chunk / "agent_repair.json"
+    record_before = record_path.read_bytes() if existing_record else None
     with pytest.raises(ValueError): import_repair(tmp_path, "chunk_000", answer)
-    assert not (chunk / "agent_repair.json").exists()
+    assert (record_path.read_bytes() if record_path.exists() else None) == record_before
     assert (chunk / "cues_editable.json").read_bytes() == before
 
 
@@ -204,6 +210,60 @@ def test_packet_rejects_mutated_direct_local_source(tmp_path):
         import_repair(tmp_path, "chunk_000", response(packet))
 
 
+@pytest.mark.parametrize("caption_file", ["source_caption_track.json", "chunks/chunk_000/source_caption_audit.json"])
+def test_caption_changes_invalidate_packet_and_require_upstream_reanalysis(tmp_path, caption_file):
+    from yt2bili_proto.quality.repair import prepare_repair, import_repair
+    from yt2bili_proto.quality.gate import seal_chunk
+    chunk = repair_job(tmp_path)
+    path = tmp_path / caption_file
+    write_json(path, {"status": "verified_manual", "raw_digest": "original"})
+    packet = prepare_repair(tmp_path, "chunk_000")
+    write_json(path, {"status": "missing", "raw_digest": ""})
+    with pytest.raises(ValueError, match="[Ss]tale"):
+        import_repair(tmp_path, "chunk_000", response(packet))
+    import_repair(tmp_path, "chunk_000", response(prepare_repair(tmp_path, "chunk_000")))
+    seal_chunk(tmp_path, chunk, variants=("zh_single",))
+    write_json(path, {"status": "verified_auto", "raw_digest": "replacement"})
+    with pytest.raises(ValueError, match="[Cc]aption.*changed"):
+        prepare_repair(tmp_path, "chunk_000")
+
+
+def test_caption_identity_change_cannot_reuse_accepted_agent_judgment(tmp_path):
+    from yt2bili_proto.quality.repair import prepare_repair, import_repair, apply_repair
+    from yt2bili_proto.translation.semantic import review_cues
+    chunk = repair_job(tmp_path)
+    import_repair(tmp_path, "chunk_000", response(prepare_repair(tmp_path, "chunk_000")))
+    cues, _, record = apply_repair(tmp_path, chunk, read_json(chunk / "polished_cues.json")["cues"])
+    cues[0].update(source_caption_status="missing", source_caption_digest="changed")
+    assert not review_cues(cues, glossary_data={}, llm_config=None, context={"agent_review": record}).accepted
+
+
+@pytest.mark.parametrize("valid_local_reference", [False, True])
+def test_import_respects_local_caption_verification(tmp_path, valid_local_reference):
+    from yt2bili_proto.quality.repair import prepare_repair, import_repair
+    chunk = repair_job(tmp_path)
+    ref = {"text": "Do not delete the file.", "source": "verified_manual", "provenance": "manual",
+        "confirmed": True, "locally_verified": True, "start_ms": 0, "end_ms": 1000,
+        "raw_digest": "current" if valid_local_reference else "stale"}
+    for name in ("polished_cues.json", "synced_cues.json"):
+        data = read_json(chunk / name)
+        cues = data["cues"] if isinstance(data, dict) else data
+        cues[0].update(source_uncertain=True, source_caption_status="verified_manual",
+            source_caption_digest="current", source_caption_references=[deepcopy(ref)],
+            confirmed_source_evidence=[deepcopy(ref)], words=[
+                {"word": word, "start_ms": index * 200, "end_ms": (index + 1) * 200}
+                for index, word in enumerate(("Do", "not", "delete", "the", "file."))])
+        write_json(chunk / name, data)
+    packet = prepare_repair(tmp_path, "chunk_000")
+    assert bool(packet["groups"][0]["cues"][0]["confirmed_source_evidence"]) is valid_local_reference
+    if valid_local_reference:
+        assert import_repair(tmp_path, "chunk_000", response(packet))["ok"]
+    else:
+        with pytest.raises(ValueError, match="evidence-bound"):
+            import_repair(tmp_path, "chunk_000", response(packet))
+        assert not (chunk / "agent_repair.json").exists()
+
+
 def test_imported_timing_is_consumed_without_cumulative_drift(tmp_path):
     from yt2bili_proto.quality.repair import prepare_repair, import_repair, apply_repair
     from yt2bili_proto.dubbing import sync_cues_and_assemble
@@ -239,6 +299,15 @@ def test_confirmed_audio_evidence_can_resolve_source_uncertainty(tmp_path):
     changed, _, record = apply_repair(tmp_path, chunk, items["cues"])
     assert changed[0]["confirmed_source_evidence"][0]["confirmed"] is True
     assert record["accepted_groups"]["1:2"]["reviewer"] == "synthetic reviewer"
+    from yt2bili_proto.translation.semantic import review_cues
+    from yt2bili_proto.config import LLMConfig
+    import json
+    def audio_evidence_reviewer(prompt, **kwargs):
+        payload = json.loads(prompt)["groups"][0]
+        assert payload["cues"][0]["confirmed_source_evidence"][0]["provenance"] == "direct_audio_review"
+        return json.dumps({"groups": [{"group_id": payload["group_id"], "draft_hash": payload["draft_hash"],
+            "status": "pass", "reason": "Direct audio evidence checked.", "corrections": []}]})
+    assert review_cues(changed, glossary_data={}, llm_config=LLMConfig(), llm_client=audio_evidence_reviewer).accepted
     # A subsequent current packet reuses the confirmed evidence even before regeneration.
     followup = prepare_repair(tmp_path, "chunk_000")
     import_repair(tmp_path, "chunk_000", response(followup))

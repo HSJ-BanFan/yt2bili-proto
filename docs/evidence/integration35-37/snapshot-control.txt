@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "D:\02_Dev\Workbenches\Orca\yt2bili-proto\sync-integration-35-37\scripts\verify_sync_integration_35_37.py", line 106, in <module>
+    raise SystemExit(main())
+                     ~~~~^^
+  File "D:\02_Dev\Workbenches\Orca\yt2bili-proto\sync-integration-35-37\scripts\verify_sync_integration_35_37.py", line 48, in main
+    raise RuntimeError("Instruction snapshot hash mismatch: " + entry["relative_path"])
+RuntimeError: Instruction snapshot hash mismatch: skills/yt2bili-produce/SKILL.md

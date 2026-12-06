@@ -111,6 +111,9 @@ class SyncProfileConfig:
     max_tempo: float = 1.18
     max_slide_ms: int = 350
     pause_preserve_ms: int = 450
+    timing_rewrite_enabled: bool = False
+    rewrite_call_budget: int = 2
+    rewrite_budget_seconds: float = 30.0
 
     def __post_init__(self) -> None:
         _number(self.min_fill_ratio, 0.01, 1, "sync.min_fill_ratio")
@@ -121,6 +124,10 @@ class SyncProfileConfig:
             raise ProfileConfigError("sync: expected min_tempo <= comfort_tempo <= max_tempo")
         _number(self.max_slide_ms, 0, 5000, "sync.max_slide_ms", integer=True)
         _number(self.pause_preserve_ms, 0, 5000, "sync.pause_preserve_ms", integer=True)
+        if not isinstance(self.timing_rewrite_enabled, bool):
+            raise ProfileConfigError("sync.timing_rewrite_enabled must be boolean")
+        _number(self.rewrite_call_budget, 0, 100, "sync.rewrite_call_budget", integer=True)
+        _number(self.rewrite_budget_seconds, 0, 3600, "sync.rewrite_budget_seconds")
 
 
 @dataclass(frozen=True)
@@ -178,6 +185,8 @@ class SubtitleProfileConfig:
     enable_term_notes: bool = True
     note_anchor: str = "top_left"
     note_margin_r: int = 540
+    reading_cps: float = 0.0
+    max_hold_ms: int = 800
 
     def __post_init__(self) -> None:
         _choice(self.mode, ("zh_single", "bilingual", "both", "none"), "subtitle.mode")
@@ -193,6 +202,10 @@ class SubtitleProfileConfig:
         for name in ("sub_box", "enable_term_notes"):
             _boolean(getattr(self, name), f"subtitle.{name}")
         _choice(self.note_anchor, ("top_left", "top_right", "off"), "subtitle.note_anchor")
+        _number(self.reading_cps, 0, 60, "subtitle.reading_cps")
+        if 0 < self.reading_cps < 1:
+            raise ProfileConfigError("subtitle.reading_cps must be 0 or at least 1")
+        _number(self.max_hold_ms, 0, 800, "subtitle.max_hold_ms", integer=True)
 
 
 @dataclass(frozen=True)

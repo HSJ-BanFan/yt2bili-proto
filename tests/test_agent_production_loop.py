@@ -71,6 +71,14 @@ def test_agent_correction_requires_current_review_and_real_regeneration(tmp_path
         stream.write(b"changed media")
     code, stale = invoke(monkeypatch, capsys, tmp_path, "quality-validate", "--job", "demo")
     assert code == 2 and not stale["ok"]
+    # Caption changes require upstream analysis, not a repair-only regeneration.
+    write_json(job / "source_caption_track.json", {"status": "missing", "identity": "disabled"})
+    from yt2bili_proto.quality.repair import prepare_repair
+    with pytest.raises(ValueError, match="[Cc]aption.*changed"):
+        prepare_repair(job, "chunk_000")
+    with pytest.raises(ValueError, match="[Cc]aption.*changed"):
+        invoke(monkeypatch, capsys, tmp_path, "re-render", "--job", "demo", "--bgm-mode", "none")
+    (job / "source_caption_track.json").unlink()
     # Re-render is not permission to reuse stale source analysis after source replacement.
     with (chunk / "source.mp4").open("ab") as stream:
         stream.write(b"changed source bytes")

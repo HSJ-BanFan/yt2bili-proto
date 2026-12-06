@@ -1,0 +1,115 @@
+{
+  "cues": [
+    {
+      "id": 22,
+      "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_007\\tts_synced\\cue_0022.wav",
+      "sha256": "55c7e8e35e4093dbd071f17f5176d3fd59d4896b49dd27cb05603713569faa2c",
+      "window_ms": 4139,
+      "counts": {
+        "semantic_transport": 1,
+        "tts": 1
+      },
+      "failed": false,
+      "master_exists": true,
+      "cue": {
+        "final_tts_ms": 1715,
+        "applied_tempo": 1.0,
+        "actual_start_sample": 0,
+        "actual_end_sample": 82330,
+        "needs_review": true,
+        "infeasible_reason": "underflow:41%(-2424ms)",
+        "timing_underflow": true,
+        "timing_adaptation": {
+          "policy": "fixed-text-silence-tempo-v2",
+          "text_changed": false,
+          "state": "fixed_text",
+          "stop_reason": "",
+          "calls_used": 0,
+          "call_budget": 2,
+          "budget_seconds": 30.0,
+          "inflight_cancellation": false,
+          "output_ms": 1715
+        },
+        "tail_overflow_ms": 0
+      },
+      "decoded_files": [
+        "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\replay-final\\replay\\22\\tts_synced\\cue_0022.wav",
+        "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\replay-final\\replay\\22\\dub_master.wav"
+      ]
+    },
+    {
+      "id": 29,
+      "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_007\\tts_synced\\cue_0029.wav",
+      "sha256": "7c77708ce0b01bba653cf676ee877175c3f2a3b3cd99b9ad587b4a782ba7c899",
+      "window_ms": 1200,
+      "counts": {
+        "semantic_transport": 1,
+        "tts": 1
+      },
+      "failed": false,
+      "master_exists": true,
+      "cue": {
+        "final_tts_ms": 684,
+        "applied_tempo": 1.0,
+        "actual_start_sample": 0,
+        "actual_end_sample": 32827,
+        "needs_review": true,
+        "infeasible_reason": "underflow:57%(-516ms)",
+        "timing_underflow": true,
+        "timing_adaptation": {
+          "policy": "fixed-text-silence-tempo-v2",
+          "text_changed": false,
+          "state": "fixed_text",
+          "stop_reason": "",
+          "calls_used": 0,
+          "call_budget": 2,
+          "budget_seconds": 30.0,
+          "inflight_cancellation": false,
+          "output_ms": 684
+        },
+        "tail_overflow_ms": 0
+      },
+      "decoded_files": [
+        "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\replay-final\\replay\\29\\tts_synced\\cue_0029.wav",
+        "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\replay-final\\replay\\29\\dub_master.wav"
+      ]
+    },
+    {
+      "id": 31,
+      "source": "C:\\Users\\33308\\Videos\\yt2bili\\hX7yG1KVYhI-main-20261205\\jobs\\hX7yG1KVYhI_latest\\chunks\\chunk_007\\tts_synced\\cue_0031.wav",
+      "sha256": "86f11607e91ae01588fb63fc7bcab00d74ca0d478b0a3be47678d21248b7c7a2",
+      "window_ms": 1762,
+      "counts": {
+        "semantic_transport": 1,
+        "tts": 1
+      },
+      "failed": true,
+      "master_exists": false,
+      "cue": {
+        "final_tts_ms": 2081,
+        "applied_tempo": 1.18,
+        "actual_start_sample": 0,
+        "actual_end_sample": 99904,
+        "needs_review": true,
+        "infeasible_reason": "overflow:2456ms>1762ms@1.18x; placement_boundary:cue=31,end_sample=99904,limit_sample=84576; tail_overflow:320ms",
+        "timing_underflow": false,
+        "timing_adaptation": {
+          "policy": "fixed-text-silence-tempo-v2",
+          "text_changed": false,
+          "state": "cannot_fit",
+          "stop_reason": "",
+          "calls_used": 0,
+          "call_budget": 2,
+          "budget_seconds": 30.0,
+          "inflight_cancellation": false,
+          "output_ms": 2081
+        },
+        "tail_overflow_ms": 320
+      },
+      "decoded_files": [
+        "C:\\Users\\33308\\AppData\\Local\\Temp\\yt2bili-integration-boundary-fixes-20261205\\replay-final\\replay\\31\\tts_synced\\cue_0031.wav"
+      ]
+    }
+  ],
+  "limitation": "Single cues use their original window with local time origin; not original multi-cue geometry, live synthesis, semantic truth, or listening acceptance"
+}

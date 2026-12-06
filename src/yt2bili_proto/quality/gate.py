@@ -11,18 +11,18 @@ import json
 import math
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, Sequence
 
 from ..subtitle_variants import CHUNK_FILENAMES, chunk_output_for_variant
 from ..utils import ffprobe_media
 
 __all__ = ["validate_production", "seal_chunk", "seal_stitch"]
 
-_JOB_INPUTS = ("meta.json", "chunks.json", "glossary.json", "agent_repair.json", "full_source.mp4")
+_JOB_INPUTS = ("meta.json", "chunks.json", "glossary.json", "agent_repair.json", "full_source.mp4", "source_caption_track.json")
 _CHUNK_INPUTS = (
     "polished_cues.json", "translated_cues.json", "cues_editable.json", "cues.json",
     "asr_words.json", "scenes.json", "source_meta.json", "source.mp4", "agent_repair.json",
-    "audio_16k.wav", "bgm_profile.json", "glossary.json",
+    "audio_16k.wav", "bgm_profile.json", "glossary.json", "source_caption_audit.json",
 )
 _CHUNK_OUTPUTS = (
     "semantic_review.json", "synced_cues.json", "dub_master.wav", "mix_final.wav",
@@ -116,9 +116,22 @@ def _chunk_snapshot(job: Path, directory: Path, variants: tuple[str, ...]) -> di
     paths = [job / name for name in _JOB_INPUTS]
     paths.extend(directory / name for name in (*_CHUNK_INPUTS, *_CHUNK_OUTPUTS))
     paths.extend(media)
-    from .repair import analysis_source_binding, source_binding
+    from .repair import analysis_source_binding, caption_source_binding, source_binding
+    from ..pipeline.manifest import content_digest
+    from ..translation.memory import load_story_context
+    index = 0
+    plan_path = job / "chunks.json"
+    for planned in _load(plan_path, list) if plan_path.exists() else []:
+        if planned["chunk_id"] == directory.name:
+            index = int(planned.get("chunk_index", index))
+            break
+        index += 1
+        previous = job / "chunks" / planned["chunk_id"]
+        paths.extend(previous / name for name in ("synced_cues.json", "polished_cues.json", "translated_cues.json"))
     return {"schema_version": 1, "chunk": _relative(job, directory), "variants": list(variants),
             "analysis_source_binding": analysis_source_binding(job, directory),
+            "caption_source_binding": caption_source_binding(job, directory),
+            "semantic_context_binding": content_digest(load_story_context(job / "story_state.json", index)),
             "semantic_input_binding": source_binding(job, directory),
             "media_paths": [_relative(job, p) for p in media], "artifacts": _snapshot(job, paths)}
 
@@ -128,6 +141,45 @@ def seal_chunk(job_dir: Path, chunk_dir: Path, *, variants: tuple[str, ...]) -> 
     job = Path(job_dir).resolve()
     directory = _path(job, chunk_dir)
     _write_seal(directory / "production_binding.json", _chunk_snapshot(job, directory, _variants(variants)))
+
+
+def refresh_cached_chunk_seal(job_dir: Path, chunk_dir: Path, *, retained: dict | None = None) -> dict | None:
+    """Guard a glossary-only audit refresh before and after its report writes.
+
+    The first call captures proof from an existing seal, permitting only a Job
+    glossary change. The second call permits only the audit report/HTML writes;
+    it never creates a missing seal or blesses changed retained evidence.
+    """
+    job = Path(job_dir).resolve()
+    try:
+        directory = _path(job, chunk_dir)
+        path = directory / "production_binding.json"
+        seal = _load(path)
+        _schema(seal, "production_binding")
+        snapshot = _chunk_snapshot(job, directory, _variants(seal.get("variants")))
+        if retained is None:
+            ignored_fields = {"artifacts", "semantic_input_binding"}
+            if ({k: v for k, v in seal.items() if k not in ignored_fields}
+                != {k: v for k, v in snapshot.items() if k not in ignored_fields}):
+                return None
+            if ({k: v for k, v in seal["artifacts"].items() if k != "glossary.json"}
+                != {k: v for k, v in snapshot["artifacts"].items() if k != "glossary.json"}):
+                return None
+            return {"seal": seal, "snapshot": snapshot}
+        if seal != retained["seal"]:
+            return None
+        before = retained["snapshot"]
+        refreshed = {_relative(job, directory / name) for name in ("sync_report.json", "review.html")}
+        if ({k: v for k, v in before.items() if k != "artifacts"}
+            != {k: v for k, v in snapshot.items() if k != "artifacts"}):
+            return None
+        if ({k: v for k, v in before["artifacts"].items() if k not in refreshed}
+            != {k: v for k, v in snapshot["artifacts"].items() if k not in refreshed}):
+            return None
+        _write_seal(path, snapshot)
+        return snapshot
+    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def _plan(job: Path) -> list[dict]:
@@ -408,7 +460,7 @@ def _external(job: Path, selected: list[Path] | None, probe_fn, checks: dict, wa
     warn("external_judgment_limitation", "external_media_review", "External evidence is attested Agent judgment, not programmatic proof of content or source truth.")
 
 
-def validate_production(job_dir: Path, *, video_paths: list[Path] | None = None, ffprobe_fn=None) -> dict:
+def validate_production(job_dir: Path, *, video_paths: Sequence[str | Path] | None = None, ffprobe_fn=None) -> dict:
     """Audit current production evidence without writing or trusting success JSON."""
     job = Path(job_dir).resolve()
     violations: list[dict] = []

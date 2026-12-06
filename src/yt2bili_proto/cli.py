@@ -467,6 +467,7 @@ def _add_llm_flags(p: argparse.ArgumentParser) -> None:
 
 
 def _add_render_flags(p: argparse.ArgumentParser) -> None:
+    _add_caption_flags(p)
     p.add_argument(
         "--diarizer",
         default=None,
@@ -508,6 +509,13 @@ def _add_render_flags(p: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_caption_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--source-caption", default=None, help="Explicit local source-language SRT/VTT/JSON3 sidecar")
+    p.add_argument("--caption-provenance", choices=("manual", "auto"), default=None,
+                   help="Declared sidecar provenance; omitted defaults to auto")
+    p.add_argument("--no-source-caption", action="store_true", help="Disable optional source caption acquisition")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="yt2bili-proto",
@@ -522,6 +530,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_plan.add_argument("source", help="YouTube URL or local video path")
     p_plan.add_argument("--job", required=True)
+    _add_caption_flags(p_plan)
     p_plan.add_argument("--target-chunk-sec", type=int, default=180)
     p_plan.add_argument("--max-chunk-sec", type=int, default=300)
     p_plan.add_argument(
