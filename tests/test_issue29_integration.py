@@ -157,6 +157,22 @@ def test_public_resume_caption_changes_invalidate_cues_without_rerunning_asr(tmp
     assert read_json(job / "chunks/chunk_000/cues.json")[0]["source_caption_digest"] != old
 
 
+def test_public_caption_resume_retires_stale_agent_repair_without_reusing_acceptance(tmp_path):
+    from yt2bili_proto.quality.repair import prepare_repair, import_repair
+    from test_agent_repair_interface import response
+    args, job, calls, transport, fetcher, adapter, deps = job_fixture(tmp_path)
+    run(args, deps)
+    chunk = job / "chunks/chunk_000"
+    import_repair(job, "chunk_000", response(prepare_repair(job, "chunk_000")))
+    fetcher.mode = "auto"
+    assert run(args, deps)["ok"]
+    assert prepare_repair(job, "chunk_000")["groups"]
+    assert not (chunk / "agent_repair.json").exists()
+    assert len(list(chunk.glob("agent_repair.superseded.*.json"))) == 1
+    assert all((c.get("semantic_review") or {}).get("judgment_basis")
+        != "agent_attestation_with_validated_response_binding" for c in read_json(chunk / "synced_cues.json"))
+
+
 def test_public_layout_only_keeps_translation_tts_audio(tmp_path, monkeypatch):
     args, job, calls, transport, fetcher, adapter, deps = job_fixture(tmp_path)
     run(args, deps)

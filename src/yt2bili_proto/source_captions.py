@@ -358,6 +358,13 @@ def attach_source_caption(cues: list[dict[str, Any]], track: VerifiedSourceCapti
 
 
 def _caption_evidence(entry: Any) -> bool:
+    # Imported attestations have a separate, strict contract from local caption references.
+    if (isinstance(entry, dict)
+        and set(entry) == {"cue_id", "text", "source", "provenance", "confirmed", "reason"}
+        and entry.get("provenance") in ("direct_audio_review", "verified_manual_caption")
+        and type(entry.get("cue_id")) is int and type(entry.get("confirmed")) is bool
+        and all(isinstance(entry.get(k), str) and entry[k].strip() for k in ("text", "source", "reason"))):
+        return False
     return isinstance(entry, dict) and ("provenance" in entry or "caption" in str(entry.get("source", ""))
                                      or entry.get("source") in ("verified_auto", "verified_manual", "auto", "platform_auto", "platform_manual"))
 

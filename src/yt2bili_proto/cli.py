@@ -616,6 +616,19 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Stitch bilingual hardsub outputs (output_dub_bilingual.mp4)",
     )
 
+    for command in ("quality-prepare", "quality-import", "quality-validate"):
+        p = sub.add_parser(command, help="Evidence-bound Agent repair and production acceptance")
+        p.add_argument("--job", required=True)
+        p.add_argument("--json", action="store_true", help="One JSON object on stdout (also the default)")
+        if command != "quality-validate":
+            p.add_argument("--chunk", type=int, default=0)
+            p.add_argument("--profile", default=None)
+            p.add_argument("--config", default=None, help="Hermetic TOML configuration path")
+        if command == "quality-prepare":
+            p.add_argument("--output", default=None, help="Save the review packet to this JSON file")
+        elif command == "quality-import":
+            p.add_argument("--input", required=True, help="Agent response JSON file")
+
     p_glossary = sub.add_parser(
         "glossary",
         help="Inspect and promote confirmed Job Glossary entries into persistent Glossary Packs",
@@ -784,6 +797,25 @@ def main() -> None:
             print(f"Wrote promoted Glossary Pack: {out['written_path']}")
         if not out.get("ok"):
             print(f"Error: {out.get('error', 'glossary promotion failed')}", file=sys.stderr)
+            raise SystemExit(2)
+        return
+    if args.cmd in ("quality-prepare", "quality-import", "quality-validate"):
+        from .quality.commands import execute_quality
+
+        logs = io.StringIO()
+        with contextlib.redirect_stdout(logs), contextlib.redirect_stderr(logs):
+            try:
+                out = execute_quality(args)
+            except Exception as exc:
+                # Contract errors are safe, authored diagnostics; never echo raw OS/provider errors.
+                message = str(exc) if type(exc) is ValueError else "Required input could not be processed."
+                out = {"ok": False, "command": args.cmd, "status": "blocked",
+                    "violations": [{"code": "invalid_input", "field": "quality", "message": message}],
+                    "next_action": "Inspect current Job inputs and prepare a fresh repair packet."}
+        if logs.getvalue():
+            print(publish_flow.sanitize_report(logs.getvalue()), file=sys.stderr)
+        print(json.dumps(publish_flow.sanitize_report(out), ensure_ascii=True, allow_nan=False))
+        if not out.get("ok"):
             raise SystemExit(2)
         return
     if args.cmd in (

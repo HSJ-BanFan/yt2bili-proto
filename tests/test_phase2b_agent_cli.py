@@ -14,7 +14,9 @@ from urllib import request
 import pytest
 from PIL import Image
 
+from production_fixtures import complete_localized_production, synthetic_media_probe
 from yt2bili_proto import cli
+from yt2bili_proto.quality import gate as production_gate
 from yt2bili_proto.bilibili.publisher import BiliupCliPublisher, PublishAttemptResult
 from yt2bili_proto.bilibili.web_client import HumanVerificationRequiredError
 from yt2bili_proto.config import AppConfig, resolve_runtime_config
@@ -122,8 +124,10 @@ def invoke(monkeypatch, capsys, job, command, *flags):
 
 
 @pytest.fixture
-def prepared_job(legacy_job, prepare_adapters):
+def prepared_job(legacy_job, prepare_adapters, monkeypatch):
     flow.publish_prepare(legacy_job, resolve_runtime_config(AppConfig()), skip_keyframes=True)
+    complete_localized_production(legacy_job)
+    monkeypatch.setattr(production_gate, "ffprobe_media", synthetic_media_probe)
     return legacy_job
 
 

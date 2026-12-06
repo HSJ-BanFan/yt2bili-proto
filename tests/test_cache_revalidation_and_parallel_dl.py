@@ -87,6 +87,8 @@ def completed_job(
                     ),
                 ],
             )
+        from yt2bili_proto.pipeline.captions import chunk_caption
+        chunk_caption(kw["meta"], chunk, read_json(cd / "asr_words.json"), cd)
         (cd / "audio_16k.wav").write_bytes(b"audio" * 1000)
         (cd / "source.mp4").write_bytes(b"video" * 20000)
         config = chunk_flow._cli_stage_config(
@@ -239,6 +241,75 @@ def test_unrelated_glossary_increment_revalidates_without_media_work(tmp_path):
         report = read_json(cd / "sync_report.json")
         assert report["generation_glossary_fingerprint"] == generation_fp
         assert report["revalidated_glossary_fingerprint"] != generation_fp
+
+
+def test_glossary_only_resume_refreshes_production_seal_without_media_work(tmp_path):
+    import hashlib
+
+    args, job, chunks, calls, deps = completed_job(tmp_path)
+    cd = job / "chunks" / chunks[0]["chunk_id"]
+    before = read_json(cd / "production_binding.json")
+    gd = read_json(job / "glossary.json")
+    gd["glossary"]["Unrelated term"] = "无关术语"
+    write_json(job / "glossary.json", ensure_glossary_schema(gd))
+
+    out = runner.cmd_run_all(args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
+
+    assert out["skipped"] == 1
+    assert calls["llm"] == calls["tts"] == calls["mix"] == calls["encode"] == 0
+    after = read_json(cd / "production_binding.json")
+    assert after["artifacts"]["glossary.json"] == hashlib.sha256((job / "glossary.json").read_bytes()).hexdigest()
+    report_key = "chunks/chunk_000/sync_report.json"
+    assert after["artifacts"][report_key] == hashlib.sha256((cd / "sync_report.json").read_bytes()).hexdigest()
+    assert after["artifacts"][report_key] != before["artifacts"][report_key]
+    for name in ("dub_master.wav", "mix_final.wav", "output_dub_sub.mp4", "semantic_review.json", "source.mp4"):
+        key = "chunks/chunk_000/" + name
+        assert after["artifacts"][key] == before["artifacts"][key]
+    assert after["analysis_source_binding"] == before["analysis_source_binding"]
+    assert after["caption_source_binding"] == before["caption_source_binding"]
+    assert after["semantic_input_binding"] != before["semantic_input_binding"]
+
+
+@pytest.mark.parametrize("mutation", ["semantic_review", "media", "source", "caption", "missing_seal", "invalid_seal"])
+def test_glossary_resume_does_not_reseal_changed_retained_evidence(tmp_path, mutation):
+    from dataclasses import replace
+
+    args, job, chunks, calls, deps = completed_job(tmp_path)
+    cd = job / "chunks" / chunks[0]["chunk_id"]
+    seal_path = cd / "production_binding.json"
+    if mutation == "semantic_review":
+        semantic = read_json(cd / "semantic_review.json")
+        semantic["changed_review"] = "not regenerated"
+        write_json(cd / "semantic_review.json", semantic)
+    elif mutation == "media":
+        (cd / "output_dub_sub.mp4").write_bytes(b"replacement" * 6000)
+    elif mutation == "source":
+        Path(read_json(job / "meta.json")["source"]).write_bytes(b"replacement source")
+    elif mutation == "caption":
+        from types import SimpleNamespace
+        from yt2bili_proto.source_captions import RawSourceCaption
+
+        deps = replace(deps, source_caption_fetcher=SimpleNamespace(fetch=lambda *a, **kw:
+            RawSourceCaption("1\n00:00:00,000 --> 00:00:01,000\nChanged caption.", "en", "manual", "srt")))
+    elif mutation == "missing_seal":
+        seal_path.unlink()
+    else:
+        seal_path.write_text("{}", encoding="utf-8")
+    expected = seal_path.read_bytes() if seal_path.exists() else None
+    gd = read_json(job / "glossary.json")
+    gd["glossary"]["Unrelated term"] = "无关术语"
+    write_json(job / "glossary.json", ensure_glossary_schema(gd))
+
+    def regeneration_required(*args, **kwargs):
+        raise RuntimeError("Regeneration boundary reached")
+
+    deps = replace(deps, prepare_chunk_stage=regeneration_required, execute_chunk_stage=regeneration_required)
+    try:
+        runner.cmd_run_all(args, audio_config=AudioMixConfig(bgm_mode="none"), deps=deps)
+    except (ValueError, RuntimeError) as exc:
+        assert "Regeneration boundary reached" in str(exc) or "Source bytes changed" in str(exc)
+    assert (seal_path.read_bytes() if seal_path.exists() else None) == expected
+    assert calls["llm"] == calls["tts"] == calls["mix"] == calls["encode"] == 0
 
 
 def test_policy_upgrade_revalidates_and_does_not_trust_old_report(tmp_path):

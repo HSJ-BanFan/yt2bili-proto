@@ -269,6 +269,8 @@ def revalidate_cached_chunk(
     review = deps.audit_final_cues(
         cues, gd, tone=tone, previous_cue=previous[-1] if previous else None
     )
+    from ..quality.gate import refresh_cached_chunk_seal
+    retained_seal = refresh_cached_chunk_seal(manifest.job_dir, chunk_dir)
     deps.refresh_cached_review(chunk_dir, gd, cues, review, current)
     if review["hard_violations"]:
         manifest.set_state(
@@ -311,7 +313,10 @@ def revalidate_cached_chunk(
         )
     save_chunk_identities(manifest, chunk_dir, config, deps)
     manifest.save()
-    return not manifest.stale_stages(specs)
+    fresh = not manifest.stale_stages(specs)
+    if fresh and retained_seal is not None:
+        refresh_cached_chunk_seal(manifest.job_dir, chunk_dir, retained=retained_seal)
+    return fresh
 
 
 def save_chunk_identities(

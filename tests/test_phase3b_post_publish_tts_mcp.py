@@ -20,6 +20,8 @@ from urllib import request
 import numpy as np
 import pytest
 from semantic_fixtures import passing_semantic_review
+from production_fixtures import attest_external_media, synthetic_media_probe
+from yt2bili_proto.quality import gate as production_gate
 
 from test_bilibili_publish import FakePublisher, FakeWeb
 from test_phase1b_pipeline import OfflinePipeline
@@ -66,7 +68,7 @@ def offline(monkeypatch):
 
 
 @pytest.fixture
-def job(tmp_path):
+def job(tmp_path, monkeypatch):
     job = tmp_path / "synthetic_job"
     job.mkdir()
     write(job, "meta.json", {"title": "Offline tutorial", "webpage_url": "https://www.youtube.com/watch?v=synthetic"})
@@ -75,6 +77,8 @@ def job(tmp_path):
             {"title": "Start", "platform_from_sec": 0, "platform_to_sec": 30},
             {"title": "End", "platform_from_sec": 30, "platform_to_sec": 60}]})
     (job / "stitched_dub_sub.mp4").write_bytes(b"synthetic-video")
+    attest_external_media(job, [job / "stitched_dub_sub.mp4"])
+    monkeypatch.setattr(production_gate, "ffprobe_media", synthetic_media_probe)
     flow.publish_prepare(job, resolve_runtime_config(AppConfig()), skip_keyframes=True)
     plan = read(job, "publish_plan.json")
     plan.update(human_type2=1011, collection={"season_id": 1, "section_id": 2, "episode_ids": [3]})
@@ -215,6 +219,28 @@ def upload_adapters(monkeypatch, status="succeeded"):
     monkeypatch.setattr(flow, "BiliWebClient", lambda ref: web)
     monkeypatch.setattr(flow.CoverBuilderRegistry, "default", lambda **kw: registry)
     return web, publisher
+
+
+def test_uncertain_upload_reconciles_even_when_local_quality_is_stale(job, config):
+    write(job, "publish_receipt.json", {"schema_version": 1, "status": "uncertain", "attempt_title": "Prior title",
+        "attempt_source": "https://example.invalid/source", "attempt_started_unix": 123})
+    (job / "stitched_dub_sub.mp4").write_bytes(b"changed after upload")
+    publisher = SimpleNamespace(
+        reconcile_uncertain_upload=Mock(return_value=PublishAttemptResult("succeeded", aid=7, bvid="BVsynthetic")),
+        upload=Mock(side_effect=AssertionError("A stale Job must not upload.")))
+    result = flow.publish(job, runtime(config), exec=True, publisher=publisher)
+    assert result["status"] == "succeeded"
+    publisher.reconcile_uncertain_upload.assert_called_once()
+    publisher.upload.assert_not_called()
+    assert read(job, "publish_receipt.json")["status"] == "succeeded"
+
+
+def test_public_release_blocks_stale_production_before_remote_calls(job, config):
+    (job / "stitched_dub_sub.mp4").write_bytes(b"changed after upload")
+    web, publisher = FakeWeb(), FakePublisher()
+    result = flow.post_publish(job, runtime(config), exec=True, confirm_public=True, web_client=web, publisher=publisher)
+    assert result["status"] == "blocked"
+    assert web.calls == [] and publisher.calls == []
 
 
 def test_publish_chaining_cli(monkeypatch, capsys, job, config):

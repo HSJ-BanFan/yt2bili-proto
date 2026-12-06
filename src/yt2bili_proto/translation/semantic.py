@@ -33,6 +33,8 @@ class GroupReviewOutcome:
     draft_hash: str
     reason: str
     corrections: tuple[dict[str, Any], ...] = ()
+    judgment_basis: str = "model_review_with_validated_response_binding"
+    reviewer: str | None = None
 
     @property
     def accepted(self) -> bool:
@@ -51,7 +53,7 @@ class SemanticReviewResult:
 
     def report(self) -> dict[str, Any]:
         return {"policy": SEMANTIC_REVIEW_POLICY, "cache_key": self.cache_key,
-                "judgment_basis": "model_review_with_validated_response_binding",
+                "judgment_basis": sorted({o.judgment_basis for o in self.outcomes}),
                 "limitation": "Source binding is validated; semantic judgment and source truth are not proven by code.",
                 "groups": [asdict(o) for o in self.outcomes]}
 
@@ -256,6 +258,16 @@ def review_cues(
         raise ValueError("Duplicate input cue ID")
     groups = _group_contiguous_cues(output)
     payloads = [_payload(groups, i, glossary_data, target_field, context) for i in range(len(groups))]
+    from ..quality.repair import group_binding
+    agent_record = (context or {}).get("agent_review") or {}
+    agent_decisions = {}
+    for group in groups:
+        gid = ":".join(str(c["id"]) for c in group)
+        accepted = agent_record.get("accepted_groups", {}).get(gid)
+        if (accepted and accepted.get("target_binding") == group_binding(group, target_field)
+            and accepted.get("context_binding") == group_binding(output, target_field)):
+            agent_decisions[gid] = {"status": "pass", "reason": accepted["reason"], "corrections": [],
+                "group_id": gid, "draft_hash": next(p["draft_hash"] for p in payloads if p["group_id"] == gid)}
     system_prompt = prompts.build_semantic_review_system_prompt(tone)
     identity = {"policy": SEMANTIC_REVIEW_POLICY,
         "glossary": glossary_data, "tone": asdict(tone) if tone else None,
@@ -284,9 +296,10 @@ def review_cues(
         except (KeyError, TypeError):
             entries = {}
     outcomes = []
-    selected = [p for p in payloads if review_group_ids is None or p["group_id"] in review_group_ids]
+    selected = [p for p in payloads if (review_group_ids is None or p["group_id"] in review_group_ids)
+        and p["group_id"] not in agent_decisions]
     cap = min(6, max(1, int(resolve_stage_params(llm_config, "semantic_review").max_batch_size or 6))) if llm_config else 6
-    decisions = {}
+    decisions = dict(agent_decisions)
     pending = []
     for payload in selected if llm_config else []:
         gid = payload["group_id"]
@@ -360,8 +373,18 @@ def review_cues(
                 status, reason = "request_failure", _failure(gid, "deterministic_gate", "correction_verification")["reason"]
             except (KeyError, IndexError, TypeError):
                 status, reason = "request_failure", _failure(gid, "invalid_cache", "cache_verification")["reason"]
+        if gid in agent_decisions:
+            all_candidates = [dict(c, zh_initial=_target(c, target_field)) for c in output]
+            try:
+                validate_translation_cues(all_candidates, glossary_data, tone=tone)
+            except ValueError as exc:
+                status, reason = "request_failure", "agent_deterministic_gate: " + type(exc).__name__
+        imported = agent_record.get("accepted_groups", {}).get(gid) if gid in agent_decisions else None
+        basis = "agent_attestation_with_validated_response_binding" if imported else (
+            "unreviewed" if status == "skipped" else "model_review_with_validated_response_binding")
         outcome = GroupReviewOutcome(gid, tuple(c["id"] for c in groups[i]), status,
-                                     payload["draft_hash"], reason, tuple(corrections))
+                                     payload["draft_hash"], reason, tuple(corrections), basis,
+                                     imported.get("reviewer") if imported else None)
         outcomes.append(outcome)
         for cue in groups[i]:
             cue["semantic_review"] = asdict(outcome)

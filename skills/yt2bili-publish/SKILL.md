@@ -8,6 +8,8 @@ description: Prepare, edit, validate, and execute a Job's Bilibili Publish Plan 
 This workflow is portable across Claude Code, Codex, Agy, and Pi. Run commands
 from the installed CLI or from the repository with `uv run yt2bili-proto`.
 Use an existing Job and its local file contracts as the shared editing surface.
+For a source video or a Job needing production or translation/dubbing-sync repair,
+complete [the production Skill](../yt2bili-produce/SKILL.md) before this workflow.
 
 Before publishing work, read `GLOSSARY.md` and these accepted contracts:
 
@@ -39,14 +41,20 @@ Before publishing work, read `GLOSSARY.md` and these accepted contracts:
    Completion requires `ok: true` and exit code 0. Correct every violation;
    inspect warnings, particularly missing cover builds and visual review requests.
    This Gate is offline and does not modify the Job's image or plan contracts.
+   It also enforces current production evidence, semantic/timing quality, full-plan
+   PCM coverage, and actual media clocks. Missing/stale generation bindings require
+   production repair, re-render, and re-stitch; editing saved reports cannot waive them.
 5. Run `yt2bili-proto publish --job JOB --jobs-root JOBS --dry-run --json`.
    This is also the default without `--exec`. Review the structured result before
-   requesting authorization. Dry-run opens no cookies, invokes no subprocess,
-   builds no cover, and makes no network writes.
+   requesting authorization. Dry-run opens no cookies, builds no cover, and makes
+   no network writes; production validation may invoke local ffprobe.
 6. Ask the human for explicit confirmation of this Job's upload before adding
    `--exec`. Ask separately for public release before adding `--confirm-public`.
    The Visibility Gate sends `is_only_self=1` even when the editable plan requests
    public visibility. Only authorized `--confirm-public` sends `is_only_self=0`.
+   Production quality is rechecked before upload and a separately confirmed public
+   release. Uncertain-upload readback remains available even when local quality is
+   stale; a new upload after `not_found` still requires all validation gates.
    A human may explicitly authorize both boundaries for a single run.
 7. Run `yt2bili-proto publish --job JOB --jobs-root JOBS --channel NAME --exec --json`
    after confirmation. Add `--confirm-public` only with its separate authorization.

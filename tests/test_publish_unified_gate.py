@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 from PIL import Image
+from production_fixtures import attest_external_media, synthetic_media_probe
+from yt2bili_proto.quality import gate as production_gate
 
 from yt2bili_proto.config import AppConfig, resolve_runtime_config
 from yt2bili_proto.pipeline import publish_flow as flow
@@ -102,7 +104,7 @@ def sample_glossary() -> dict:
 
 
 @pytest.fixture
-def job_with_glossary(tmp_path: Path, sample_glossary: dict) -> Path:
+def job_with_glossary(tmp_path: Path, sample_glossary: dict, monkeypatch) -> Path:
     job = tmp_path / "godot_tutorial_job"
     job.mkdir()
     _write_json(
@@ -164,6 +166,8 @@ def job_with_glossary(tmp_path: Path, sample_glossary: dict) -> Path:
         },
     )
     _write_json(job / "glossary.json", sample_glossary)
+    attest_external_media(job, [job / "stitched_dub_sub.mp4"])
+    monkeypatch.setattr(production_gate, "ffprobe_media", synthetic_media_probe)
     return job
 
 

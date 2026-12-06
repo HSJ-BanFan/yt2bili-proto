@@ -707,6 +707,15 @@ def publish_validate(job_dir: Path, runtime: RuntimeConfig) -> dict:
         gate.add("video_asset_invalid", "video_path", "Upload requires existing media files inside the Job workspace.")
         checks["video_assets"] = False
     checks["terminology_consistency"] = _validate_job_terminology(job_dir, documents, gate)
+    from ..quality.gate import validate_production
+    videos = plan.get("video_paths", plan.get("videos", plan.get("files", plan.get("video_path"))))
+    videos = [videos] if isinstance(videos, str) else videos
+    quality = validate_production(job_dir, video_paths=videos if isinstance(videos, list) else [])
+    checks["production_quality"] = quality["ok"]
+    for issue in quality["violations"]:
+        gate.add("production_" + issue["code"], issue["field"], issue["message"])
+    for issue in quality["warnings"]:
+        gate.add("production_" + issue["code"], issue["field"], issue["message"], warning=True)
     return _validation_report(job_dir, gate, checks)
 
 
@@ -768,7 +777,9 @@ def publish(job_dir: Path, runtime: RuntimeConfig, *, exec: bool = False,
     validation = publish_validate(job_dir, runtime)
     base = {"command": "publish", "job": job_dir.name, "warnings": validation["warnings"],
             "violations": validation["violations"], "is_only_self": 0 if confirm_public else 1}
-    if not validation["ok"]:
+    previous = _read(job_dir, "publish_receipt.json", optional=True) if exec else {}
+    recovery_pending = previous.get("status") in {"uncertain", "awaiting_human", "running"}
+    if not validation["ok"] and not recovery_pending:
         return base | {"ok": False, "status": "blocked", "next_action": validation["next_action"]}
     if not exec:
         result = base | {"ok": True, "status": "dry_run", "cover_build": "planned",
@@ -797,14 +808,9 @@ def publish(job_dir: Path, runtime: RuntimeConfig, *, exec: bool = False,
 
 
 def _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_registry):
-    validation = publish_validate(job_dir, runtime)
-    if not validation["ok"]:
-        return base | {"ok": False, "status": "blocked", "violations": validation["violations"],
-                       "next_action": validation["next_action"]}
-    contract_paths = [_job_file(job_dir, name) for name in (*PLAN_FILES, "timeline_map.json")]
-    validated_fp = input_fingerprint(contract_paths)
-    plan = _read(job_dir, "publish_plan.json")
+    # Readback of a previous uncertain write is independent of local production freshness.
     previous = _read(job_dir, "publish_receipt.json", optional=True)
+    plan = _read(job_dir, "publish_plan.json", optional=True)
     adapter = publisher if publisher is not None else BiliupCliPublisher()
     cookie_ref = runtime.channel.cookie_file
     if previous.get("upload_status", previous.get("status")) == "succeeded":
@@ -814,7 +820,7 @@ def _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_regist
     if previous.get("status") in {"uncertain", "awaiting_human", "running"}:
         try:
             recovered = adapter.reconcile_uncertain_upload(
-                previous.get("attempt_title", plan["title"]), cookie_file=cookie_ref,
+                previous.get("attempt_title") or plan.get("title", ""), cookie_file=cookie_ref,
                 source_url=previous.get("attempt_source", plan.get("source")),
                 since_unix=previous.get("attempt_started_unix"))
         except HumanVerificationRequiredError:
@@ -823,6 +829,13 @@ def _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_regist
             return _attempt_report(job_dir, runtime, base, previous, PublishAttemptResult("uncertain"))
         if recovered.status != "not_found" or not recovered.retry_permitted:
             return _attempt_report(job_dir, runtime, base, previous, recovered)
+    validation = publish_validate(job_dir, runtime)
+    if not validation["ok"]:
+        return base | {"ok": False, "status": "blocked", "violations": validation["violations"],
+                       "next_action": validation["next_action"]}
+    contract_paths = [_job_file(job_dir, name) for name in (*PLAN_FILES, "timeline_map.json")]
+    validated_fp = input_fingerprint(contract_paths)
+    plan = _read(job_dir, "publish_plan.json")
     spec = CoverSpec.read(_job_file(job_dir, "cover_spec.json"))
     if cover_backend:
         spec = replace(spec, backend=cover_backend)
@@ -856,6 +869,10 @@ def _publish_exec(job_dir, runtime, base, cover_backend, publisher, cover_regist
         return base | {"ok": False, "status": "blocked", "next_action": "Cover build failed; inspect local renderer availability and cover inputs."}
     if input_fingerprint(contract_paths) != validated_fp:
         return base | {"ok": False, "status": "blocked", "next_action": "Plan files changed during cover build; run publish-validate --json and review the edits before retry."}
+    final_validation = publish_validate(job_dir, runtime)
+    if not final_validation["ok"]:
+        return base | {"ok": False, "status": "blocked", "violations": final_validation["violations"],
+            "next_action": "Production inputs or media changed during preparation; regenerate and validate before upload."}
     upload_plan = dict(plan)
     upload_plan["cover"] = str(output)
     for name in ("video_path", "video_paths", "videos", "files"):
@@ -965,6 +982,13 @@ def _post_publish_run(job_dir, runtime, receipt, *, exec, confirm_public, only_s
                 "Reconcile the upload with publish --exec before running post-publish."}
             _record(job_dir, runtime, "post_publish", "blocked", result, substeps=receipt.get("substeps", {}))
             return result
+        selected = set(SUBSTEPS) if only_substeps is None else set(only_substeps)
+        if confirm_public and "visibility_public" in selected:
+            from ..quality.gate import validate_production
+            quality = validate_production(job_dir)
+            if not quality["ok"]:
+                return base | {"ok": False, "status": "blocked", "violations": quality["violations"],
+                    "next_action": "Current production evidence must pass before public release."}
         receipt.setdefault("upload_status", "succeeded")
         web_client = web_client if web_client is not None else BiliWebClient(cookie_ref)
         publisher = publisher if publisher is not None else BiliupCliPublisher()

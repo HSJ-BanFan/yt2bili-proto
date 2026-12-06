@@ -14,6 +14,10 @@ Default five canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, 
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
 
+### Agent-First production & quality repair
+
+For creating or resuming a localization Job, or repairing translation quality, dubbing sync, or audio mix, follow [the portable production skill](skills/yt2bili-produce/SKILL.md). Use `quality-prepare` / `quality-import` for Agent verdicts and bounded acoustic timing proposals, regenerate affected media, then require `quality-validate --json` before publishing handoff; production command success alone is not quality acceptance.
+
 ### Terminology & Glossary Packs
 
 For localization prompts, `Style Profile` bindings, or terminology rules, read [ADR 0001](docs/adr/0001-orthogonal-style-profile-and-channel.md) and [ADR 0004](docs/adr/0004-composable-glossary-packs-and-chinese-prompt-kernel.md).
