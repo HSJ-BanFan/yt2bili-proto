@@ -21,7 +21,7 @@ from .tier1 import _group_contiguous_cues
 from .coherence import check_adjacent_cue_coherence, validate_translation_cues
 from ..source_captions import confirmed_evidence
 
-SEMANTIC_REVIEW_POLICY = "evidence-bound-groups-v3-local-captions"
+SEMANTIC_REVIEW_POLICY = "evidence-bound-groups-v4-cue-attribution"
 ReviewStatus = Literal["pass", "corrected", "source_uncertain", "request_failure", "skipped"]
 
 
@@ -35,6 +35,7 @@ class GroupReviewOutcome:
     corrections: tuple[dict[str, Any], ...] = ()
     judgment_basis: str = "model_review_with_validated_response_binding"
     reviewer: str | None = None
+    correction_scope: Literal["cue", "group_redistribution"] = "cue"
 
     @property
     def accepted(self) -> bool:
@@ -113,7 +114,8 @@ def _parse_response(raw: str) -> list[Any]:
 
 
 def _validate_group(item: Any, group: dict[str, Any]) -> dict[str, Any]:
-    if not isinstance(item, dict) or set(item) != {"group_id", "draft_hash", "status", "reason", "corrections"}:
+    fields = {"group_id", "draft_hash", "status", "reason", "corrections"}
+    if not isinstance(item, dict) or set(item) not in (fields, fields | {"correction_scope"}):
         raise _ReviewError("invalid_fields")
     if item["draft_hash"] != group["draft_hash"]:
         raise _ReviewError("stale_draft")
@@ -124,6 +126,9 @@ def _validate_group(item: Any, group: dict[str, Any]) -> dict[str, Any]:
     corrections = item["corrections"]
     if not isinstance(corrections, list) or bool(corrections) != (item["status"] == "corrected"):
         raise _ReviewError("invalid_corrections")
+    scope = item.get("correction_scope", "cue")
+    if scope not in ("cue", "group_redistribution") or (scope == "group_redistribution" and item["status"] != "corrected"):
+        raise _ReviewError("invalid_correction_scope")
     by_id = {c["cue_id"]: c for c in group["cues"]}
     changed = set()
     for correction in corrections:
@@ -140,14 +145,23 @@ def _validate_group(item: Any, group: dict[str, Any]) -> dict[str, Any]:
         for field in ("target", "source_quote", "reason"):
             if not isinstance(correction[field], str) or not correction[field].strip():
                 raise _ReviewError("empty_evidence")
-        if correction["target"] == cue["target"] or correction["error_category"] not in (
+        if (scope == "cue" and correction["target"] == cue["target"]) or correction["error_category"] not in (
             "negation", "condition", "order", "subject_object", "identity", "omission", "addition", "duplication", "meaning"):
             raise _ReviewError("invalid_correction_category")
-        sources = [group["raw_en"], group["en_clean"]]
-        sources.extend(e["text"] for c in group["cues"] for e in c["confirmed_source_evidence"])
+        if scope == "group_redistribution":
+            sources = [group["raw_en"], group["en_clean"]]
+            sources.extend(e["text"] for c in group["cues"] for e in c["confirmed_source_evidence"])
+        else:
+            sources = [cue["raw_en"], cue["en_clean"]]
+            sources.extend(e["text"] for e in cue["confirmed_source_evidence"])
         if not any(correction["source_quote"] in source for source in sources):
             raise _ReviewError("unbound_source_quote")
         changed.add(cid)
+    if scope == "group_redistribution":
+        if changed != set(by_id):
+            raise _ReviewError("incomplete_group_redistribution")
+        if all(c["target"] == by_id[c["cue_id"]]["target"] for c in corrections):
+            raise _ReviewError("unchanged_group_redistribution")
     if any(c["source_uncertain"] and not c["confirmed_source_evidence"] for c in group["cues"]):
         if item["status"] != "source_uncertain":
             raise _ReviewError("unresolved_source_uncertainty")
@@ -384,7 +398,8 @@ def review_cues(
             "unreviewed" if status == "skipped" else "model_review_with_validated_response_binding")
         outcome = GroupReviewOutcome(gid, tuple(c["id"] for c in groups[i]), status,
                                      payload["draft_hash"], reason, tuple(corrections), basis,
-                                     imported.get("reviewer") if imported else None)
+                                     imported.get("reviewer") if imported else None,
+                                     decision.get("correction_scope", "cue"))
         outcomes.append(outcome)
         for cue in groups[i]:
             cue["semantic_review"] = asdict(outcome)

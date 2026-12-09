@@ -26,6 +26,7 @@ PACKET 必须是 Job 外尚不存在的 scratch 文件；读取返回的 `packet
 
 - `pass`：核对完整源意义、当前译文及邻组后填写具体 `reason`。
 - `corrected`：给出 `corrections`，每项包含 `cue_id`、`source_quote`、`original_target`、非空 `target`、`error_category`、`reason`。源引用必须来自该 Cue；只改有证据支持的事实/表达，保留冻结术语和句组意义。
+  整组重分配时显式设置组字段 `correction_scope="group_redistribution"`，才可引用整组 raw/clean 源文或各 Cue 的已接受确认依据。`corrections` 必须按准确整数 ID 覆盖全部 Cue，保持原样的目标也列出，至少一项目标实际改变；完整保留整组信息，禁止遗漏或重复，人工锁仍不可改。省略该字段或设置 `"cue"` 时只能使用命名 Cue 自己的证据。修正仍需针对新目标重新审核并通过确定性门禁。
 - `source_uncertain`：没有足够源依据时保留阻断，不猜原话。
 - 源证据项包含 `cue_id`、`text`、`source`、`provenance`、布尔 `confirmed`、`reason`。出处可为 `verified_manual_caption`、`direct_audio_review`、`auto_caption`、`asr_reference`；后两者不能提交 `confirmed: true`。前两者是有归属的核验声明，不是程序证明。
 

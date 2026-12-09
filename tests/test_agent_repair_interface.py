@@ -67,6 +67,43 @@ def test_correction_stays_pending_and_does_not_masquerade_as_human_lock(tmp_path
     assert record["accepted_groups"] == {}
 
 
+@pytest.mark.parametrize("quote,accepted", [("Do not delete", True), ("Keep it here.", False)])
+def test_agent_import_binds_quote_to_named_cue_without_partial_writes(tmp_path, quote, accepted):
+    from yt2bili_proto.quality.repair import prepare_repair, import_repair
+    chunk = repair_job(tmp_path)
+    packet = prepare_repair(tmp_path, "chunk_000")
+    answer = response(packet, "corrected")
+    answer["groups"][0]["corrections"] = [{"cue_id": 1, "source_quote": quote,
+        "original_target": "删除这个文件。", "target": "不要删除这个文件。",
+        "error_category": "negation", "reason": "Preserve negation."}]
+    before = {p.name: p.read_bytes() for p in chunk.iterdir() if p.is_file()}
+    if accepted:
+        assert import_repair(tmp_path, "chunk_000", answer)["pending_corrections"] == 1
+    else:
+        with pytest.raises(ValueError, match="evidence-bound semantic validation"):
+            import_repair(tmp_path, "chunk_000", answer)
+        assert not (chunk / "agent_repair.json").exists()
+    assert {name: (chunk / name).read_bytes() for name in before} == before
+
+
+def test_agent_import_supports_explicit_complete_group_redistribution(tmp_path):
+    from yt2bili_proto.quality.repair import prepare_repair, import_repair, apply_repair
+    chunk = repair_job(tmp_path)
+    packet = prepare_repair(tmp_path, "chunk_000")
+    answer = response(packet, "corrected")
+    row = answer["groups"][0]
+    row["correction_scope"] = "group_redistribution"
+    row["corrections"] = [dict(cue_id=c["cue_id"], source_quote=packet["groups"][0]["raw_en"],
+        original_target=c["target"], target=target, error_category="meaning",
+        reason="Redistribute the complete sentence and preserve negation.")
+        for c, target in zip(packet["groups"][0]["cues"], ("不要删除", "这个文件，留在这里。"))]
+    assert import_repair(tmp_path, "chunk_000", answer)["pending_corrections"] == 1
+    changed, _, record = apply_repair(tmp_path, chunk, read_json(chunk / "polished_cues.json")["cues"])
+    assert "".join(c["zh_initial"] for c in changed) == "不要删除这个文件，留在这里。"
+    assert not any(c.get("human_locked") for c in changed)
+    assert record["accepted_groups"] == {}
+
+
 @pytest.mark.parametrize("existing_record", [False, True])
 @pytest.mark.parametrize("fault", ["duplicate", "unknown", "extra_unknown", "missing", "stale", "auto_confirmed", "locked"])
 def test_invalid_agent_import_never_changes_inputs(tmp_path, fault, existing_record):
