@@ -80,6 +80,9 @@ Before publishing work, read `GLOSSARY.md` and these accepted contracts:
     Preserve receipts across `awaiting_human` and `uncertain` results, resolve
     challenges in a normal browser, then rerun to resume from remote readback.
     Completed substeps are skipped, including previously posted comments.
+    If the platform explicitly denies chapters because the video is at most one
+    minute, the runner records chapters as skipped and continues to the pinned
+    Seek Directory. Other permission failures remain blocked.
 11. For a human-authorized combined run, add `--post-publish` (and optionally
     `--only SUBSTEPS`) to `publish --exec --confirm-public --json`. Upload must
     succeed before enrichment starts; blocked, uncertain, or awaiting-human

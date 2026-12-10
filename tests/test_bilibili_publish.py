@@ -6,6 +6,7 @@ import copy
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -348,6 +349,14 @@ class WebClientTests(unittest.TestCase):
         self.assertFalse(client.get_archive_status("av7")["chapter_can_edit"])
         self.assertEqual(parse_qs(urlsplit(self.transport.requests[0].full_url).query), {"aid": ["7"]})
 
+    def test_archive_normalizes_live_taxonomy_and_preserves_chapter_denial(self):
+        archive = {"aid": 7, "human_type2": {"id": 1011, "name": "人工智能"},
+                   "chapter": {"can_edit": False, "can_edit_msg": "仅支持时长超过1分钟的视频添加章节"}}
+        status = self.client([{"code": 0, "data": {"archive": archive}}]).get_archive_status("av7")
+        self.assertEqual(status["human_type2"], 1011)
+        self.assertEqual(status["chapter_can_edit_reason"], archive["chapter"]["can_edit_msg"])
+        self.assertEqual(status["raw_archive"]["human_type2"], archive["human_type2"])
+
     def test_chapter_submit_is_not_live_until_poll_state_one(self):
         client = self.client([{"code": 0}, allcards(0, chapters()), allcards(1, chapters())])
         client.submit_native_chapters(7, 8, chapters())
@@ -436,6 +445,37 @@ class WebClientTests(unittest.TestCase):
 
 
 class PublisherTests(unittest.TestCase):
+    def test_utf8_subprocess_readback_under_windows_default_encoding(self):
+        def windows_runner(command, **options):
+            options.setdefault("encoding", "cp936")
+            return subprocess.run(command, **options)
+        publisher = BiliupCliPublisher(runner=windows_runner)
+        title = "大肥鱼 Live2D 后续优化"
+        payload = json.dumps({"aid": 7, "bvid": "BVsynthetic", "title": title}, ensure_ascii=False).encode("utf-8")
+        result = publisher._run([sys.executable, "-c", f"import sys; sys.stdout.buffer.write({payload!r})"])
+        self.assertEqual(publisher._decode(result.stdout)["title"], title)
+
+    def test_rust_info_prefix_allows_reconciliation_without_new_upload(self):
+        title = "大肥鱼 Live2D 后续优化"
+        prefix = "2026-12-10 19:54:42  INFO biliup_cli::uploader: user: synthetic-user\n"
+        publisher = self.publisher([
+            subprocess.CompletedProcess([], 0, prefix + f"BVsynthetic\t{title}\t开放浏览\n", ""),
+            subprocess.CompletedProcess([], 0, prefix + json.dumps({"archive": {
+                "aid": 7, "bvid": "BVsynthetic", "title": title, "source": "", "ctime": 100}}, ensure_ascii=False), ""),
+        ])
+        result = publisher.reconcile_uncertain_upload(title, cookie_file="synthetic.json", source_url="", since_unix=99)
+        self.assertEqual((result.status, result.aid, result.bvid), ("succeeded", 7, "BVsynthetic"))
+        self.assertEqual([call.args[0][3] for call in self.runner.call_args_list], ["list", "show"])
+
+    def test_info_prefix_does_not_hide_truncated_or_log_only_list(self):
+        prefix = "2026-12-10 19:54:42  INFO biliup_cli::uploader: user: synthetic-user\n"
+        for output in (prefix, prefix + "BVother\tOther\tpublished\ntruncated row"):
+            with self.subTest(output=output):
+                result = self.publisher([subprocess.CompletedProcess([], 0, output, "")]).reconcile_uncertain_upload(
+                    "Missing title", cookie_file="synthetic.json")
+                self.assertEqual(result.status, "uncertain")
+                self.assertFalse(result.retry_permitted)
+
     def publisher(self, responses):
         self.runner = Mock(side_effect=responses)
         self.clock = Clock()
@@ -815,6 +855,28 @@ class PostPublishTests(unittest.TestCase):
                 self.assertEqual(self.run_steps(only_substeps={"native_chapters"})["status"], "blocked")
                 self.web.status[key] = original
         self.assertNotIn("submit", self.web.calls)
+
+    def test_short_video_chapter_denial_continues_to_pinned_directory(self):
+        self.web.status.update(chapter_can_edit=False,
+                               chapter_can_edit_reason="仅支持时长超过1分钟的视频添加章节")
+        result = self.run_steps()
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(result["substeps"]["native_chapters"]["status"], "skipped")
+        self.assertEqual(result["substeps"]["pinned_comment"]["status"], "succeeded")
+        self.assertNotIn("submit", self.web.calls)
+        self.assertNotIn("cards_read", self.web.calls)
+        self.assertEqual(self.web.calls.count("post_comment"), 1)
+        self.assertEqual(self.run_steps()["status"], "succeeded")
+        self.assertEqual(self.web.calls.count("post_comment"), 1)
+
+    def test_short_video_denial_does_not_waive_long_video_or_uncertain_submission(self):
+        self.web.status.update(is_only_self=0, chapter_can_edit=False,
+                               chapter_can_edit_reason="仅支持时长超过1分钟的视频添加章节")
+        self.plan["duration_sec"] = 61
+        self.assertEqual(self.run_steps(only_substeps={"native_chapters"})["status"], "blocked")
+        self.plan["duration_sec"] = 20
+        self.receipt["substeps"]["native_chapters"] = {"status": "uncertain", "phase": "submit"}
+        self.assertEqual(self.run_steps(only_substeps={"native_chapters"})["status"], "blocked")
 
     def test_chapter_poll_failure_resume_never_resubmits(self):
         self.web.fail_poll = BiliApiError(-702)
