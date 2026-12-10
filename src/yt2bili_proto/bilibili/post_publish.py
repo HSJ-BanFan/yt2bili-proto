@@ -190,6 +190,14 @@ class _PostPublishRunner:
             return
         status = self.public_archive()
         if status.get("chapter_can_edit") is not True:
+            entry = self.receipt["substeps"][self.step]
+            reason = status.get("chapter_can_edit_reason")
+            if (reason == "仅支持时长超过1分钟的视频添加章节"
+                    and isinstance(self.duration, (int, float)) and not isinstance(self.duration, bool)
+                    and 0 < self.duration <= 60
+                    and entry.get("status") not in {"uncertain", "awaiting_human"}):
+                self.record("skipped", reason=reason)
+                return
             raise _Stop("blocked", "Native Chapters require chapter.can_edit=True.")
         if not status.get("aid") or not status.get("cid"):
             raise _Stop("blocked", "Native Chapters require verified aid and cid.")

@@ -168,6 +168,7 @@ class BiliupCliPublisher:
                 self.sleeper(wait)
         self._last_call = self.clock()
         return self.runner(command, capture_output=True, text=True,
+                           encoding="utf-8",
                            timeout=self.timeout_sec if timeout_sec is None else timeout_sec, check=False)
 
     def _decode(self, output):
@@ -234,6 +235,10 @@ class BiliupCliPublisher:
         output = re.sub(r"\x1b\[[0-9;]*m", "", output).strip("\r\n")
         if not output:
             return [], True
+        output = "\n".join(line for line in output.splitlines() if not re.fullmatch(
+            r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s+INFO biliup_cli::uploader: user: [^\t]*", line))
+        if not output:
+            return [], False
         try:
             data = json.loads(output)
         except ValueError:

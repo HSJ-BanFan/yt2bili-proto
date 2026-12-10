@@ -187,6 +187,9 @@ class BiliWebClient:
         if videos and "videos" not in archive:
             archive["videos"] = copy.deepcopy(videos)
         chapter = data.get("chapter", archive.get("chapter", {})) or {}
+        human_type2 = archive.get("human_type2")
+        if isinstance(human_type2, dict):
+            human_type2 = human_type2.get("id")
         return {
             "aid": archive.get("aid", data.get("aid")),
             "bvid": archive.get("bvid", data.get("bvid")),
@@ -194,8 +197,9 @@ class BiliWebClient:
             "state": archive.get("state"),
             "is_only_self": archive.get("is_only_self"),
             "xcode_state": archive.get("xcode_state", data.get("xcode_state")),
-            "human_type2": archive.get("human_type2"),
+            "human_type2": human_type2,
             "chapter_can_edit": chapter.get("can_edit") is True or chapter.get("can_edit") == 1,
+            "chapter_can_edit_reason": chapter.get("can_edit_msg"),
             "raw_archive": archive,
         }
 
